@@ -902,9 +902,9 @@ extension Model {
     }
 
     /// Same coefficient counts, residual matrix and normalization as the ε-only fit.
-    /// `slope` is the total P/Q budget in dB/octave, split equally between P and Q.
+    /// `slope` bounds P and Q individually in dB/octave.
     /// For R=P,Q, impose R>=ε and ℓR ± 2(1-t)R_t>=0 on [-1,1], where
-    /// ℓ=slope*ln(10)/(20*ln(2)). This is conservative near Nyquist.
+    /// ℓ=slope*ln(10)/(10*ln(2)). This is conservative near Nyquist.
     /// Four additional Gram matrices certify the slopes; QR removes their equalities.
     /// `rcond` is the smallest observed 1-norm reciprocal condition estimate
     /// of the equilibrated equality QR's triangular factor, computed every iteration.
@@ -932,7 +932,7 @@ extension Model {
         let B² = max(p * p, q * q)
         let nc = 3 * n
         let ν = 3 * n
-        let ℓ = slope * log(10) / (20 * log(2))
+        let ℓ = slope * log(10) / (10 * log(2))
         precondition(lda >= m && a.count >= (n - 1) * lda + m)
         precondition(ε.isFinite && 0 < ε && ε < 1)
         precondition(ℓ.isFinite && ℓ > 0)
@@ -1348,9 +1348,9 @@ extension Model {
         }
     }
 
-    /// Fits positive power polynomials with a total P/Q slope budget in dB/octave.
-    /// The slope budget is split equally between P and Q; certification is
-    /// conservative near Nyquist. `count` specifies their polynomial degrees.
+    /// Fits positive power polynomials with an individual slope limit in dB/octave.
+    /// The same limit applies separately to P and Q; certification is conservative
+    /// near Nyquist. `count` specifies their polynomial degrees.
     /// Returns the minimum reciprocal condition estimate from the equality QR,
     /// or NaN if no estimate was computed.
     @inlinable

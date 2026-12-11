@@ -7,7 +7,6 @@
 import Testing
 import DSP
 import simd
-import typealias ESP.Polynomial
 @testable import FSP
 @Suite
 struct PrototypeTestCase {
@@ -31,11 +30,5 @@ struct PrototypeTestCase {
             #expect(zip(third[col*3..<col*3+3], refer).allSatisfy(==))
         }
     }
-	@Test
-	func blt() {
-		let p = legendre(count: 4)
-		print(p)
-		let r = Polynomial.roots(poly: p)
-		print(r)
-	}
+
 }

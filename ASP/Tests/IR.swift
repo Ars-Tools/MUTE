@@ -32,9 +32,15 @@ struct IR {
                             r.period)
             vvsqrt(R.start, R.start, withUnsafePointer(to: Int32(R.period), \.self))
         }
-        let mag = minimum(mag: UnsafeBufferPointer(start: R.start, count: R.period / 2))
-        let sos = FSP.fit(response: mag, with: 32)
-        print(sos.map { ($1.x, $1.y, $1.z, $0.x, $0.y, $0.z) })
+        let mag = ESP.Hilbert.MinimumPhase(response: UnsafeBufferPointer(start: R.start, count: R.period / 2))
+        let direct = Model.fit(x: (r: Array(repeating: 1.0, count: mag.count),
+                                   i: Array(repeating: 0.0, count: mag.count)),
+                               y: (r: mag.map(\.real), i: mag.map(\.imag)),
+                               frequency: (0..<mag.count).map { Float64($0) / Float64(mag.count) },
+                               weight: Array(repeating: 1.0, count: mag.count),
+                               count: (64, 64))
+        let sos = Model.Cascade(decompose: direct)
+        print(sos.map { ($0.a.x, $0.a.y, $0.a.z, $0.b.x, $0.b.y, $0.b.z) })
     
     }
     @Test

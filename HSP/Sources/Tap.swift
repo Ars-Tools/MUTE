@@ -10,8 +10,8 @@ final class Tap: RawRepresentable, AudioObjectProtocol, Sendable {
     @usableFromInline
     let rawValue: AudioObjectID
     @inlinable
-    init(rawValue: AudioObjectID) {
-        self.rawValue = rawValue
+    init(rawValue objectID: AudioObjectID) {
+        rawValue = objectID
     }
     @inlinable
     deinit {
@@ -23,22 +23,25 @@ final class Tap: RawRepresentable, AudioObjectProtocol, Sendable {
         }
     }
 }
-
 extension Tap {
     @inlinable
-    convenience init(description: CATapDescription) throws {
+    convenience init(description: CATapDescription) throws (Error) {
         var handle = kAudioObjectUnknown as AudioObjectID
         switch AudioHardwareCreateProcessTap(description, &handle) {
         case noErr where handle != kAudioObjectUnknown:
             self.init(rawValue: handle)
         case let status:
-            throw Error(status: status)
+            throw.init(status: status)
         }
+    }
+    @inlinable
+    var hardware: AudioHardwareTap {
+        .init(id: rawValue)
     }
     @inlinable
     var format: AudioStreamBasicDescription {
         get throws {
-            try AudioHardwareTap(id: rawValue).format
+            try hardware.format
         }
     }
 }

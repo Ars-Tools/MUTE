@@ -7,14 +7,6 @@
 import Testing
 import ASP
 import CoreAudioKit
-extension AUParameterGroup {
-	public convenience init(x: Int) {
-		self.init()
-//		withUnsafePointer(to: self) {
-//			UnsafeMutablePointer(mutating: $0).pointee = AUParameterTree.createGroupTemplate([])
-//		}
-	}
-}
 @Suite
 struct X {
 	@Test

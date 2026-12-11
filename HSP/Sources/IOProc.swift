@@ -17,7 +17,7 @@ final class IOProcResource: Sendable {
     init(
         device: AggregateDevice,
         proc block: @escaping AudioDeviceIOBlock
-    ) throws {
+    ) throws (Error) {
         self.device = device
         var handle = .none as Optional<AudioDeviceIOProcID>
         switch AudioDeviceCreateIOProcIDWithBlock(
@@ -29,7 +29,7 @@ final class IOProcResource: Sendable {
         case noErr where handle != nil:
             rawValue = handle.unsafelyUnwrapped
         case let status:
-            throw Error(status: status)
+            throw.init(status: status)
         }
     }
 
@@ -50,11 +50,14 @@ struct IOProc {
     @usableFromInline
     let resource: IOProcResource
     @inlinable
-    init(stream: AggregateStream, proc block: @escaping AudioDeviceIOBlock) throws {
-        try self.init(stream: stream, resource: IOProcResource(
-            device: stream.device,
-            proc: block
-        ))
+    init(stream: AggregateStream, proc block: @escaping AudioDeviceIOBlock) throws (Error) {
+        try self.init(
+            stream: stream,
+            resource: IOProcResource(
+                device: stream.device,
+                proc: block
+            )
+        )
         try start()
     }
     @inlinable
@@ -63,21 +66,21 @@ struct IOProc {
         self.resource = resource
     }
     @inlinable
-    func start() throws {
+    func start() throws (Error) {
         switch AudioDeviceStart(stream.deviceID, resource.rawValue) {
         case noErr:
             break
         case let status:
-            throw Error(status: status)
+            throw.init(status: status)
         }
     }
     @inlinable
-    func stop() throws {
+    func stop() throws (Error) {
         switch AudioDeviceStop(stream.deviceID, resource.rawValue) {
         case noErr:
             break
         case let status:
-            throw Error(status: status)
+            throw.init(status: status)
         }
     }
 }

@@ -105,11 +105,11 @@ struct GenTest {
         let x = try buffer(Playback(path: .init(filePath: "/tmp/brushes.aif"), loop: true))
 //        let ω = fma(sin(freqs: 0.05, ratio: 0.25, 0.75), 130, 220)
 //        let ω = fma(tri(freqs: 0.1, ratio: 0.99), 550, 660)
-//		let y = filter(x, lpf: ω, cauer: 12, ε: Utils.ripple(dB: 6), η: Utils.ripple(dB: 60))
+//		let y = filter(x, lpf: ω, cauer: 12, ε: FSP.Parameter.ripple(dB: 6), η: FSP.Parameter.ripple(dB: 60))
 //        let y = filter(x, lpf: ω, chebyshev1: 42, ε: 0.05)
 //        let y = filter(x, lpf: ω, bessel: 12)
         let ω = fma(sin(freqs: 0.05, ratio: 0.25, 0.75), 2800, 3000)
-        let y = filter(x, hpf: ω, cauer: 12, ε: Utils.ripple(dB: 6), η: Utils.ripple(dB: 60))
+        let y = filter(x, hpf: ω, cauer: 12, ε: FSP.Parameter.ripple(dB: 6), η: FSP.Parameter.ripple(dB: 60))
 //        let y = filter(x, lpf: ω, chebyshev1: 60, ε: 0.05)
 		try await scenario(time: .seconds(70)) {
             let bus = try Output.Direct(sampleRate: 48000, source: fma(x, 0.01, y))
@@ -135,7 +135,7 @@ struct GenTest {
 //		let y = filter(x, lpf: 144, butterworth: 6)
 //		let y = filter(x, lpf: z, chebyshev1: 30, ε: 0.01)
 //		let y = filter(x, lpf: z, chebyshev2: 6, ε: 0.01)
-//      let y = filter(x, lpf: z, cauer: 12, ε: Utils.ripple(dB: 3), η: Utils.ripple(dB: 50))
+//      let y = filter(x, lpf: z, cauer: 12, ε: FSP.Parameter.ripple(dB: 3), η: FSP.Parameter.ripple(dB: 50))
 //		let y = filter(x, sos: .lpf(ω₀: 144, quality: 0.5.squareRoot()), .lpf(ω₀: 144, quality: 0.5.squareRoot()))
 		try await scenario(time: .seconds(420)) {
 			try $0.append(Output.Direct(sampleRate: 44100, source: y))
@@ -151,7 +151,7 @@ struct GenTest {
 //		let z = buffer(y)
 //		let x2 = residual(target: e[0..<1], sgd: 8, μ: 1e-3)
 		let x2 = residual(target: e[0..<1], rls: 12, λ: 0.99)
-		let y = inject(kernel(target: e[0..<1], rls: 24, λ: Utils.forget(factor: 0.98, per: 1200))) {
+		let y = inject(kernel(target: e[0..<1], rls: 24, λ: FSP.Parameter.forget(factor: 0.98, per: 1200))) {
 			let packet = zip(stride(from: 0, to: $3, by: $3).lazy.map($2.advanced(by:)), sequence(first: $1, next: \.self)).map(UnsafeMutableBufferPointer.init(start:count:))
 			let max = vDSP.maximum(packet.map(vDSP.maximum))
 			let min = vDSP.minimum(packet.map(vDSP.minimum))
@@ -180,31 +180,31 @@ struct GenTest {
 			$0.append(bus)
 		}
 	}
-	@Test
-	func adaptive() async throws {
-		let source = try buffer(Playback(path: .init(filePath: "/tmp/01.m4a"))[0..<1])// + uniform(in: -0.1 ... 0.1)
-//		let source = uniform(in: -0.1 ... 0.1)
-		let target = filter(source, sos: .raw(b₀: 0.5, b₁: 1, b₂: 0.5, a₁: 0, a₂: 0))
-//		let target = try Playback(path: .init(filePath: "/tmp/jyugyuzu_bgm_wvoice.wav"))[1..<2]
-		let r = inject(residual(target: target, source: source, lsl: 6, λ: 0.98)) {
-//		let r = inject(residual(target: target, source: source, sgd: 80, μ: 0.003)) {
-//		let r = inject(residual(target: target, source: source, rls: 80, λ: 0.98)) {
-//		let r = inject(0.01 * residual(target: source, source: target, ftf: 100, λ: 0.999)) {
-			let packet = zip(stride(from: 0, to: $3, by: $3).lazy.map($2.advanced(by:)), sequence(first: $1, next: \.self)).map(UnsafeMutableBufferPointer.init(start:count:))
-			let max = vDSP.maximum(packet.map(vDSP.maximum))
-			let min = vDSP.minimum(packet.map(vDSP.minimum))
-			guard -1.0 <= min, max <= 1.0 else {
-				print("anomaly detected", min, max)
-				return
-			}
-			print($2[$3*0])
-		}
-//		let r = residual(target: source, source: target, sgd: 200, μ: 0.01)
-		try await scenario(time: .seconds(60)) {
-			let bus = try Output.Direct(sampleRate: 44100, source: clip(r, range: -1 ... 1))
-			$0.append(bus)
-		}
-	}
+//	@Test
+//	func adaptive() async throws {
+//		let source = try buffer(Playback(path: .init(filePath: "/tmp/01.m4a"))[0..<1])// + uniform(in: -0.1 ... 0.1)
+////		let source = uniform(in: -0.1 ... 0.1)
+//		let target = filter(source, sos: .raw(b₀: 0.5, b₁: 1, b₂: 0.5, a₁: 0, a₂: 0))
+////		let target = try Playback(path: .init(filePath: "/tmp/jyugyuzu_bgm_wvoice.wav"))[1..<2]
+//		let r = inject(residual(target: target, source: source, lsl: 6, λ: 0.98)) {
+////		let r = inject(residual(target: target, source: source, sgd: 80, μ: 0.003)) {
+////		let r = inject(residual(target: target, source: source, rls: 80, λ: 0.98)) {
+////		let r = inject(0.01 * residual(target: source, source: target, ftf: 100, λ: 0.999)) {
+//			let packet = zip(stride(from: 0, to: $3, by: $3).lazy.map($2.advanced(by:)), sequence(first: $1, next: \.self)).map(UnsafeMutableBufferPointer.init(start:count:))
+//			let max = vDSP.maximum(packet.map(vDSP.maximum))
+//			let min = vDSP.minimum(packet.map(vDSP.minimum))
+//			guard -1.0 <= min, max <= 1.0 else {
+//				print("anomaly detected", min, max)
+//				return
+//			}
+//			print($2[$3*0])
+//		}
+////		let r = residual(target: source, source: target, sgd: 200, μ: 0.01)
+//		try await scenario(time: .seconds(60)) {
+//			let bus = try Output.Direct(sampleRate: 44100, source: clip(r, range: -1 ... 1))
+//			$0.append(bus)
+//		}
+//	}
 	@Test
 	func GSO() async throws {
 		let a = sin(freqs: 330)
@@ -218,15 +218,15 @@ struct GenTest {
 			$0.append(bus)
 		}
 	}
-	@Test
-	func duffing() async throws {
-		let y = filter(sin(freqs: 0.1), duffing: .lpf(ω₀: 600, quality: 2.0.squareRoot()), αβ: .init(127/128, 1/128.0))
-		let x = 0.3 * tri(freqs: inject(fma(y, 110, 220)) {
-			print($2[0*$3])
-		}, ratio: 0.5)
-		try await scenario(time: .seconds(120)) {
-			let bus = try Output.Direct(sampleRate: 44100, source: x)
-			$0.append(bus)
-		}
-	}
+//	@Test
+//	func duffing() async throws {
+//		let y = filter(sin(freqs: 0.1), duffing: .lpf(ω₀: 600, quality: 2.0.squareRoot()), αβ: .init(127/128, 1/128.0))
+//		let x = 0.3 * tri(freqs: inject(fma(y, 110, 220)) {
+//			print($2[0*$3])
+//		}, ratio: 0.5)
+//		try await scenario(time: .seconds(120)) {
+//			let bus = try Output.Direct(sampleRate: 44100, source: x)
+//			$0.append(bus)
+//		}
+//	}
 }

@@ -6,7 +6,7 @@
 //
 import Testing
 import DSP
-import MIDI
+import WSP
 @testable import ASP
 @preconcurrency import AVFoundation
 @Suite
@@ -75,9 +75,8 @@ struct MIDITestCase {
 		engine.attach(sub)
 		engine.attach(pub)
 		engine.attach(dsp)
-		
-		engine.connectMIDI(sub, to: pub, format: .init(sampleRate: 44100, discreteChannels: 1))
-		engine.connectMIDI(pub, to: dsp, format: .init(sampleRate: 44100, discreteChannels: 1))
+        engine.connectMIDI(sub, to: pub, format: .init(standardFormatWithSampleRate: 44100, channels: 1), eventListProvider: .none)
+        engine.connectMIDI(pub, to: dsp, format: .init(standardFormatWithSampleRate: 44100, channels: 1), eventListProvider: .none)
 		engine.connect(dsp, to: engine.mainMixerNode, format: dsp.outputFormat(forBus: 0))
 		engine.connect(engine.mainMixerNode, to: engine.outputNode, format: engine.outputNode.inputFormat(forBus: 0))
 		

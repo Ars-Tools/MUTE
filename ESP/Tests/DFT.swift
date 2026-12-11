@@ -28,13 +28,13 @@ struct DFTTestCases {
         }
     }
     @Test(
-        arguments: [3 * 5 * 7 * 11, 3 * 5 * 7 * 64, 1 << 12]
+        arguments: [3 * 5 * 7 * 11, 3 * 5 * 7 * 64, 1 << 12] as Array<Int>
     )
     func dense_vs_dfs(count: Int) throws {
         compare(a: DFT.DFS(dense: count), b: DFT.DFS(count: count))
     }
     @Test(
-        arguments: [3 * 5 * 7 * 11, 3 * 5 * 7 * 64, 1 << 12]
+        arguments: [3 * 5 * 7 * 11, 3 * 5 * 7 * 64, 1 << 12] as Array<Int>
     )
     func dense_vs_bfs(count: Int) throws {
         compare(a: DFT.DFS(dense: count), b: DFT.BFS(count: count))

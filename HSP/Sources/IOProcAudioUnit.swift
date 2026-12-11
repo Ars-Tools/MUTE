@@ -121,7 +121,7 @@ final class OutputAudioUnit: AUAudioUnit, @unchecked Sendable {
     @usableFromInline
     var buffers: [AVAudioPCMBuffer] = []
     @usableFromInline
-    var context: IOCycle?
+    var context: Optional<IOCycle> = .none
 
     @usableFromInline
     override var inputBusses: AUAudioUnitBusArray {

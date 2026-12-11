@@ -285,7 +285,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [64, 128 * 35, 1023, 1024]
+        arguments: [64, 128 * 35, 1023, 1024] as Array<Int>
     )
     func bdft_vec_acc(count: Int) {
         let x = repeatElement(-1.0 ... 1.0, count: count).map(Float64.random(in:)).map(Complex128.init)
@@ -327,7 +327,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [64, 128 * 35, 1023, 1024]
+        arguments: [64, 128 * 35, 1023, 1024] as Array<Int>
     )
     func bdft_mat_acc(count: Int) {
         let nrhs = 5
@@ -373,7 +373,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [64, 105, 127]
+        arguments: [64, 105, 127] as Array<Int>
     )
     func bdft_split_vec_acc(count: Int) {
         let x = UnsafeMutablePointer<Complex128>.allocate(capacity: count)
@@ -429,7 +429,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [64, 105, 127]
+        arguments: [64, 105, 127] as Array<Int>
     )
     func bdft_split_strided_vec_acc(count: Int) {
         let incx = 2
@@ -491,7 +491,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [64, 105, 127]
+        arguments: [64, 105, 127] as Array<Int>
     )
     func bdft_split_mat_acc(count: Int) {
         let nrhs = 3
@@ -564,7 +564,7 @@ struct DFTTestCase {
     // Measure prepare and operation
     @Test(
 //        arguments: [1024, 1024 * 15, 5 * 7 * 11]
-        arguments: [1024 * 7 * 5 * 3]
+        arguments: [1024 * 7 * 5 * 3] as Array<Int>
     )
     func compare_whole_time(count: Int) {
         let x = repeatElement(-1.0 ... 1.0, count: count).map(Float64.random(in:)).map(Complex128.init)
@@ -608,7 +608,7 @@ struct DFTTestCase {
     }
     // Measure operation only
     @Test(
-        arguments: [16384, 1024 * 15, 5 * 7 * 11 * 13]
+        arguments: [16384, 1024 * 15, 5 * 7 * 11 * 13] as Array<Int>
     )
     func compare_compute_time_vec(count: Int) {
         let x = repeatElement(-1.0 ... 1.0, count: count).map(Float64.random(in:)).map(Complex128.init)
@@ -651,7 +651,7 @@ struct DFTTestCase {
         }
     }
     @Test(
-        arguments: [1<<17,  3 * 5 * 7 * 1024, 5 * 7 * 11 * 13 * 17]
+        arguments: [1<<17,  3 * 5 * 7 * 1024, 5 * 7 * 11 * 13 * 17] as Array<Int>
     )
     func compare_compute_time_mat(count: Int) {
         let nrhs = 11
@@ -667,9 +667,9 @@ struct DFTTestCase {
                 os_log(.debug, "dfs: %lfs", CFAbsoluteTimeGetCurrent() - s)
             }
             dft_forward(dft, .DFT_SCALE_ONE, nrhs,
-                        .init(x), count,
-                        .init(y), count,
-                        .some(.init(w)))
+                        OpaquePointer(x), count,
+                        OpaquePointer(y), count,
+                        .some(OpaquePointer(w)))
         }
         do {
             let dft = bdft_create(count)
@@ -679,9 +679,9 @@ struct DFTTestCase {
                 os_log(.debug, "bfs: %lfs", CFAbsoluteTimeGetCurrent() - s)
             }
             dft_forward(dft, .DFT_SCALE_ONE, nrhs,
-                        .init(x), count,
-                        .init(y), count,
-                        .some(.init(w)))
+                        OpaquePointer(x), count,
+                        OpaquePointer(y), count,
+                        .some(OpaquePointer(w)))
         }
         do {
             let s = CFAbsoluteTimeGetCurrent()
@@ -689,9 +689,9 @@ struct DFTTestCase {
                 os_log(.debug, "jit: %lfs", CFAbsoluteTimeGetCurrent() - s)
             }
             dft_forward(count, nrhs,
-                        .init(x), count,
-                        .init(y), count,
-                        .some(.init(w)))
+                        OpaquePointer(x), count,
+                        OpaquePointer(y), count,
+                        .some(OpaquePointer(w)))
         }
     }
 }

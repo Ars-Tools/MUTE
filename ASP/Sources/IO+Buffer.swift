@@ -89,13 +89,11 @@ extension Buffer {
         }
         converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
         converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
-        var error: NSError?
-        let cursor = Atomic<Int>(0)
+        var error = .none as Optional<NSError>
+        var fetch = 0
         let status = converter.convert(to: target, error: &error) {
-            let range = switch cursor.add(.init($0), ordering: .acquiring) {
-            case(let old, let new):
-                Swift.min(old, period)..<Swift.min(new, period)
-            }
+            let range = Swift.min(fetch, period)..<Swift.min(fetch + .init($0), period)
+            fetch += .init($0)
             switch range.isEmpty ? .none : AVAudioPCMBuffer(pcmFormat: input, length: range.count, target: start.advanced(by: range.lowerBound), stride: period) {
             case.some(let source):
                 source.frameLength = .init(range.count)
@@ -106,7 +104,7 @@ extension Buffer {
                 return.none
             }
         }
-        if case.some(let error) = error {
+        if let error {
             os_log(.error, log: .default, "%{public}@", String(describing: error))
             return false
         } else {

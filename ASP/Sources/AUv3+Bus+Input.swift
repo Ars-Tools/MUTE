@@ -164,21 +164,22 @@ extension Input.WithConverter: DSP.Stream {
 			}
 		return {
 			let (b, c) = withExtendedLifetime(cancel) { syntax.withLock(\.self) }
-			guard let target = AVAudioPCMBuffer(pcmFormat: c.outputFormat, length: $1, target: $2, stride: $3) else {
+            guard case.some(let target) = AVAudioPCMBuffer(pcmFormat: c.outputFormat, length: $1, target: $2, stride: $3) else {
 				utility_clear(.init(c.outputFormat.channelCount), $1, $2, $3)
 				return os_log(.error, log: type(of: self).subsystem, "no buffer allocated")
 			}
-			var e: NSError?
-            let t = Atomic($0.convertScale(.init(c.inputFormat.sampleRate), method: .roundTowardPositiveInfinity).value)
+            var e = .none as Optional<NSError>
+            var t = $0.convertScale(.init(c.inputFormat.sampleRate), method: .roundTowardPositiveInfinity).value
 			let factor = c.inputFormat.sampleRate / c.outputFormat.sampleRate
 			let status = c.convert(to: target, error: &e) { [unowned self] in
-                var a = AudioTimeStamp(mSampleTime: .init(t.add(.init($0), ordering: .acquiringAndReleasing).oldValue),
+                var a = AudioTimeStamp(mSampleTime: .init(t + .init($0)),
 									   mHostTime: latest.1.mHostTime,
 									   mRateScalar: latest.1.mRateScalar * factor,
 									   mWordClockTime: latest.1.mWordClockTime,
 									   mSMPTETime: latest.1.mSMPTETime,
 									   mFlags: latest.1.mFlags,
 									   mReserved: latest.1.mReserved)
+                t += .init($0)
 				b.frameLength = $0
 				switch latest.2(&latest.0, &a, $0, index, b.mutableAudioBufferList) {
 				case kAudio_NoError:

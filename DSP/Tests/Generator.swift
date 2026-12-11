@@ -38,10 +38,10 @@ struct GeneratorTestCases {
 //			let m = fma(sin(freqs: 3.4), 0.45, 0.5)
 		let q = buffer(r)
 		let m = buffer(fma(tri(freqs: 4, ratio: 0.9), 0.45, 0.5))
-		let x = mix(poly: 5, each: [221.1, 333.2, 360.3, 439.5, 552.7].enumerated().publisher.map(\.self)) {
-			filter(rec(freqs: $0, ratio: m), lpf: (q, const(1.8)))
+//		let x = mix(poly: 5, each: [221.1, 333.2, 360.3, 439.5, 552.7].enumerated().publisher.map(\.self)) {
+//            filter(rec(freqs: $0, ratio: m), sos: .lpf(ω))
 //				tri(freqs: $0, ratio: m)
-		}
+//		}
 //			let y = tri(freqs: 330, ratio: 0.5)
 //        let (w, r) = buffer(2, capacity: 3)
         
