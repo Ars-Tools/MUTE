@@ -4,7 +4,7 @@
 //
 //  Created by Kota on 10/8/26.
 //
-@preconcurrency import typealias Combine.Just
+import Signal
 import protocol Accelerate.AccelerateBuffer
 import typealias Accelerate.vDSP
 import typealias CLK.CMTime
@@ -102,13 +102,13 @@ extension Model.AR: DSP.Filter.TransferFunction {
     public typealias Scalar = Float64
     public typealias B = CollectionOfOne<Float64>
     public typealias A = RawValue
-    public typealias TransferFunctionCoefficients = Just<(b: B, a: A)>
+    public typealias TransferFunctionCoefficients = JustSignal<(b: B, a: A)>
     @inlinable
     public var counts: SIMD2<Int> {
         .init(1, rawValue.count)
     }
     @inlinable
     public func coefficients(for Tₛ: CMTime) -> TransferFunctionCoefficients {
-        Just((B(1), rawValue))
+        JustSignal((B(1), rawValue))
     }
 }

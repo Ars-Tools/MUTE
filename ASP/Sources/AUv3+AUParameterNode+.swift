@@ -4,6 +4,8 @@
 //
 //  Created by Kota on 7/4/R7.
 //
+@preconcurrency import typealias Foundation.NSObject
+@preconcurrency import typealias Foundation.NSKeyValueObservation
 @preconcurrency import typealias Foundation.NSNumber
 @preconcurrency import typealias AudioUnit.AudioUnitParameterUnit
 @preconcurrency import typealias AudioUnit.AudioUnitParameterOptions
@@ -15,11 +17,11 @@
 @preconcurrency import typealias AudioUnit.AUParameterTree
 @preconcurrency import typealias AudioUnit.AUParameterObserver
 @preconcurrency import typealias AudioUnit.AUParameterObserverToken
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
 @preconcurrency import typealias AUExtension.AUParameter
 @preconcurrency import typealias AUExtension.AUParameterGroup
 @preconcurrency import Observation
+import Synchronization
+import Signal
 @dynamicMemberLookup
 public protocol AUParameterNodeDynamicMemberLookup: AUParameterNode {
 	func value(forKey: String) -> Optional<Any>
@@ -39,12 +41,154 @@ extension AUParameterNodeDynamicMemberLookup {
 }
 extension AUParameterNode: @retroactive Observable {}
 extension AUParameterNode: AUParameterNodeDynamicMemberLookup {}
-extension AUParameter: @retroactive Publisher {
-	public typealias Output = AUValue
-	public typealias Failure = Never
+extension AUParameter: @retroactive @unchecked Sendable {}
+
+/// Multiplexes a single `AUParameterObserverToken` across arbitrarily many `MUCE.Signal` subscribers
+/// (e.g. polyphonic DSP voice closures + UI observers) and unregisters when the last subscriber cancels.
+@usableFromInline
+final class AUParameterSignalHub: Sendable {
+	private struct Entry {
+		weak var parameter: AUParameter?
+		var tokenBits: Int = 0
+		var kvoObservation: NSKeyValueObservation?
+		var lastValueBits: UInt32 = 0
+		var nextSubID: UInt64 = 1
+		var subscribers: [(id: UInt64, yield: @Sendable (AUValue) -> Void)] = []
+	}
+
+	@usableFromInline
+	static let shared = AUParameterSignalHub()
+	private let table = Mutex<[ObjectIdentifier: Entry]>([:])
+
+	@usableFromInline
+	func addSubscriber(
+		to param: AUParameter,
+		emitInitial: Bool = true,
+		yield: @escaping @Sendable (AUValue) -> Void
+	) -> any CancellableToken {
+		let initialValue = param.value
+		if emitInitial {
+			yield(initialValue)
+		}
+		let key = ObjectIdentifier(param)
+		let subID: UInt64 = table.withLock { map in
+			if var existing = map[key], existing.parameter != nil {
+				let id = existing.nextSubID
+				existing.nextSubID &+= 1
+				existing.subscribers.append((id: id, yield: yield))
+				map[key] = existing
+				return id
+			} else {
+				let id: UInt64 = 1
+				var fresh = Entry(
+					parameter: param,
+					tokenBits: 0,
+					kvoObservation: nil,
+					lastValueBits: initialValue.bitPattern,
+					nextSubID: 2,
+					subscribers: [(id: id, yield: yield)]
+				)
+				let kvo = param.observe(\.value, options: [.new]) { [weak self] target, change in
+					let v = change.newValue ?? target.value
+					self?.broadcast(key: key, value: v)
+				}
+				let tok = param.token(byAddingParameterObserver: { [weak self] _, newValue in
+					self?.broadcast(key: key, value: newValue)
+				})
+				fresh.kvoObservation = kvo
+				fresh.tokenBits = Int(bitPattern: tok)
+				map[key] = fresh
+				return id
+			}
+		}
+		return SubscriptionToken { [weak self] in
+			self?.removeSubscriber(key: key, subID: subID)
+		}
+	}
+
+	private func broadcast(key: ObjectIdentifier, value: AUValue) {
+		let bits = value.bitPattern
+		let listeners = table.withLock { map -> [@Sendable (AUValue) -> Void] in
+			guard var entry = map[key] else { return [] }
+			guard entry.lastValueBits != bits else { return [] }
+			entry.lastValueBits = bits
+			map[key] = entry
+			return entry.subscribers.map(\.yield)
+		}
+		for fn in listeners {
+			fn(value)
+		}
+	}
+
+	private func removeSubscriber(key: ObjectIdentifier, subID: UInt64) {
+		let toRemove: (AUParameter?, Int, NSKeyValueObservation?)? = table.withLock { map in
+			guard var entry = map[key] else { return nil }
+			entry.subscribers.removeAll { $0.id == subID }
+			if entry.subscribers.isEmpty {
+				map.removeValue(forKey: key)
+				return (entry.parameter, entry.tokenBits, entry.kvoObservation)
+			} else {
+				map[key] = entry
+				return nil
+			}
+		}
+		if let cleanup = toRemove {
+			cleanup.2?.invalidate()
+			if let p = cleanup.0, cleanup.1 != 0, let tok = AUParameterObserverToken(bitPattern: cleanup.1) {
+				p.removeParameterObserver(tok)
+			}
+		}
+	}
+}
+
+extension AUParameter: @retroactive Signal {
+	public typealias Element = AUValue
 	@inlinable
-	public func receive(subscriber: some Subscriber<Output, Failure>) {
-		publisher(for: \.value, options: [.initial, .new]).receive(subscriber: subscriber)
+	@discardableResult
+	public func subscribe(_ yield: @escaping @Sendable (AUValue) -> Void) -> any CancellableToken {
+		AUParameterSignalHub.shared.addSubscriber(to: self, emitInitial: true, yield: yield)
+	}
+}
+
+public struct KVOSignal<Root: NSObject, Value: Sendable>: Signal, @unchecked Sendable {
+	public typealias Element = Value
+	@usableFromInline nonisolated(unsafe) let object: Root
+	@usableFromInline nonisolated(unsafe) let keyPath: KeyPath<Root, Value>
+	@usableFromInline let emitInitial: Bool
+
+	@inlinable
+	public init(object: Root, keyPath: KeyPath<Root, Value>, emitInitial: Bool = true) {
+		self.object = object
+		self.keyPath = keyPath
+		self.emitInitial = emitInitial
+	}
+
+	@discardableResult
+	public func subscribe(_ yield: @escaping @Sendable (Value) -> Void) -> any CancellableToken {
+		nonisolated(unsafe) let obj = object
+		nonisolated(unsafe) let kp = keyPath
+		if emitInitial {
+			yield(obj[keyPath: kp])
+		}
+		let obs = obj.observe(kp, options: [.new]) { target, change in
+			if let v = change.newValue {
+				yield(v)
+			} else {
+				yield(target[keyPath: kp])
+			}
+		}
+		return SubscriptionToken {
+			obs.invalidate()
+		}
+	}
+}
+
+public protocol KVOSignalObservable: NSObject {}
+extension NSObject: KVOSignalObservable {}
+extension KVOSignalObservable {
+	@inlinable
+	public func kvoSignal<Value: Sendable>(for keyPath: KeyPath<Self, Value>, emitInitial: Bool = true) -> KVOSignal<Self, Value> {
+		KVOSignal(object: self, keyPath: keyPath, emitInitial: emitInitial)
 	}
 }
 extension AUParameter {

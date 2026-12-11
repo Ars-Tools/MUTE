@@ -4,8 +4,7 @@
 //
 //  Created by Kota on 10/8/26.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import typealias CoreMedia.CMTime
 import protocol DSP.Frequency
 import protocol DSP.Stream
@@ -13,8 +12,8 @@ import func DSP.`repeat`
 import func DSP.filter
 import typealias DSP.Filter
 // Linkwitz-Riley cross-over filters
-public func filter(_ source: Stream, xof M: Array<some Publisher<Frequency, Never>>) -> some Stream {
-    let Q = Just(0.5.squareRoot())
+public func filter(_ source: Stream, xof M: Array<some Signal<Frequency>>) -> some Stream {
+    let Q = JustSignal(0.5.squareRoot())
     return filter(`repeat`(source, count: M.count+1), sos: (0..<M.count+1).map { channel in
         Model.Cascade.Rn(rawValue: (0..<M.count).reduce(into: Array<Model.Cascade.Rn.Section>()) { accum, index in
             if channel < index {
@@ -32,7 +31,7 @@ public func filter(_ source: Stream, xof M: Array<some Publisher<Frequency, Neve
 }
 @inlinable
 public func filter(_ source: Stream, xof model: some Collection<Frequency>) -> some Stream {
-    filter(source, xof: model.map(Just.init))
+    filter(source, xof: model.map(JustSignal.init))
 }
 @inlinable@_disfavoredOverload
 public func filter(_ source: Stream, xof model: Frequency...) -> some Stream {

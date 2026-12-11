@@ -10,14 +10,12 @@ import protocol DSP.Stream
 import typealias DSP.Filter
 import typealias DSP.Instance
 import func KSP.duffing_filter_convolve_static
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.Just
+import Signal
 extension Filter {
     @usableFromInline
     enum Duffing {
         @usableFromInline
-        struct Kr<Signal: Publisher<SIMD2<Float64>, Never> & Sendable, Biquad: Filter.BiquadSeries<Float64>> {
+        struct Kr<Signal: SignalProtocol<SIMD2<Float64>>, Biquad: Filter.BiquadSeries<Float64>> {
             @usableFromInline let source: Stream
             @usableFromInline let design: Biquad
             @usableFromInline let signal: Signal
@@ -75,23 +73,23 @@ extension Filter.Duffing.Kr: Stream {
         }
     }
 }
-public func filter(_ source: Stream, sos sections: some Filter.BiquadSeries<Float64>, duffing αβ: some Publisher<SIMD2<Float64>, Never> & Sendable) -> some Stream {
+public func filter(_ source: Stream, sos sections: some Filter.BiquadSeries<Float64>, duffing αβ: some Signal<SIMD2<Float64>>) -> some Stream {
     Filter.Duffing.Kr(source: source, design: sections, signal: αβ)
 }
 public func filter(_ source: Stream, sos sections: some Filter.BiquadSeries<Float64>, duffing αβ: SIMD2<Float64>) -> some Stream {
-    Filter.Duffing.Kr(source: source, design: sections, signal: Just(αβ))
+    Filter.Duffing.Kr(source: source, design: sections, signal: JustSignal(αβ))
 }
-public func filter(_ source: Stream, sos sections: some Sequence<Model.Cascade.Rn.Section>, duffing αβ: some Publisher<SIMD2<Float64>, Never> & Sendable) -> some Stream {
+public func filter(_ source: Stream, sos sections: some Sequence<Model.Cascade.Rn.Section>, duffing αβ: some Signal<SIMD2<Float64>>) -> some Stream {
     filter(source, sos: Model.Cascade.Rn(rawValue: .init(sections)), duffing: αβ)
 }
 public func filter(_ source: Stream, sos sections: some Sequence<Model.Cascade.Rn.Section>, duffing αβ: SIMD2<Float64>) -> some Stream {
-    filter(source, sos: Model.Cascade.Rn(rawValue: .init(sections)), duffing: Just(αβ))
+    filter(source, sos: Model.Cascade.Rn(rawValue: .init(sections)), duffing: JustSignal(αβ))
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, sos sections: Model.Cascade.Rn.Section..., duffing αβ: some Publisher<SIMD2<Float64>, Never> & Sendable) -> some Stream {
+public func filter(_ source: Stream, sos sections: Model.Cascade.Rn.Section..., duffing αβ: some Signal<SIMD2<Float64>>) -> some Stream {
     filter(source, sos: Model.Cascade.Rn(rawValue: sections), duffing: αβ)
 }
 @_disfavoredOverload
 public func filter(_ source: Stream, sos sections: Model.Cascade.Rn.Section..., duffing αβ: SIMD2<Float64>) -> some Stream {
-    filter(source, sos: Model.Cascade.Rn(rawValue: sections), duffing: Just(αβ))
+    filter(source, sos: Model.Cascade.Rn(rawValue: sections), duffing: JustSignal(αβ))
 }

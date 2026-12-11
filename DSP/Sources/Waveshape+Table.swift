@@ -4,14 +4,13 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import typealias Synchronization.Mutex
 import func KSP.periodic_lookup_with_static
 import func KSP.periodic_lookup_with_active
 @usableFromInline
 enum Table {
 	@usableFromInline
-	struct Kr<Table: Sequence<Float64>, Signal: Publisher<(Int, Table), Never> & Sendable> {
+	struct Kr<Table: Sequence<Float64> & Sendable, Signal: SignalProtocol<(Int, Table)>> {
 		@usableFromInline let phasor: Stream
 		@usableFromInline let signal: Signal
 	}
@@ -82,14 +81,14 @@ extension Table.Ar: Stream {
 		}
 	}
 }
-public func wavetable(_ source: Stream, table signal: some Publisher<(Int, some Sequence<Float64>), Never> & Sendable) -> some Stream {
+public func wavetable(_ source: Stream, table signal: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
 	Table.Kr(phasor: source, signal: signal)
 }
-public func wavetable(_ source: Stream, table: some Publisher<some Sequence<Float64>, Never>) -> some Stream {
+public func wavetable(_ source: Stream, table: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
 	wavetable(source, table: table.repeat(count: source.count))
 }
 public func wavetable(_ source: Stream, table: some Sequence<Float64>) -> some Stream {
-	wavetable(source, table: `repeat`(table, count: source.count))
+	wavetable(source, table: `repeat`(Array(table), count: source.count))
 }
 @_disfavoredOverload
 public func wavetable(_ source: Stream, table: Float64...) -> some Stream {
@@ -99,5 +98,5 @@ public func wavetable(_ source: Stream, table: Stream) -> some Stream {
 	Table.Ar(phasor: source, stream: table)
 }
 public func wavetable(_ source: Stream, table: Buffer) -> some Stream {
-	wavetable(source, table: table.unsafeMutableBufferPointer.prefix(count: source.count))
+	wavetable(source, table: table.unsafeMutableBufferPointer.map(Array.init).prefix(count: source.count))
 }

@@ -9,12 +9,11 @@ import typealias CoreMedia.CMTimeRange
 import func CoreMedia.CMTimeMultiply
 import func CoreMedia.CMTimeSubtract
 import typealias Accelerate.vDSP
-@preconcurrency import protocol Combine.Publisher
 import CLK
 @usableFromInline
 enum Click {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, CMTime), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, CMTime)>> {
 		@usableFromInline let trigger: Signal
 		@usableFromInline let count: Int
 	}
@@ -63,21 +62,21 @@ extension Click.Kr: Stream {
 		}
 	}
 }
-public func click(trigger signal: some Publisher<(Int, CMTime), Never> & Sendable, count: Int) -> some Stream {
+public func click(trigger signal: some Signal<(Int, CMTime)>, count: Int) -> some Stream {
 	Click.Kr(trigger: signal, count: count)
 }
-public func click(trigger signal: some Publisher<CMTime, Never>) -> some Stream {
+public func click(trigger signal: some Signal<CMTime>) -> some Stream {
 	Click.Kr(trigger: signal.map{(0,$0)}, count: 1)
 }
-public func click(trigger signal: some Publisher<(), Never>) -> some Stream {
+public func click(trigger signal: some Signal<()>) -> some Stream {
 	Click.Kr(trigger: signal.map{(0, 0)}, count: 1)
 }
 public func click(trigger signal: some AsyncSequence<(Int, CMTime), Never> & Sendable, count: Int) -> some Stream {
-	click(trigger: signal.publisher, count: count)
+	click(trigger: signal.signal, count: count)
 }
 public func click(trigger signal: some AsyncSequence<CMTime, Never> & Sendable) -> some Stream {
-	click(trigger: signal.publisher)
+	click(trigger: signal.signal)
 }
 public func click(trigger signal: some AsyncSequence<(), Never> & Sendable) -> some Stream {
-	click(trigger: signal.publisher)
+	click(trigger: signal.signal)
 }

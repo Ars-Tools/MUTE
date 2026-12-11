@@ -18,9 +18,7 @@ import typealias WSP.Proxy
 import typealias CoreMIDI.MIDIEventList
 import func CoreMIDI.MIDIEventListInit
 import func CoreMIDI.MIDIEventListAdd
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.PassthroughSubject
-@preconcurrency import typealias Combine.AnyCancellable
+import Signal
 import os.log
 //
 // (P      ) -> A : Generator
@@ -36,15 +34,15 @@ import os.log
 open class Universal: AUAudioUnit {
 	var bus: (i: Array<Input.`Protocol`>, o: Array<Output.`Protocol`>) = (.init(), .init())
 	var midi: Array<(i: WSP.Proxy, o: WSP.Proxy)> = .init()
-	let timeSignaturePublisher: PassthroughSubject<SIMD2<Float64>, Never> = .init()
-	let beatPublisher: PassthroughSubject<SIMD2<Float64>, Never> = .init()
-	private(set) var cancellables: Set<AnyCancellable> = .init()
+	let timeSignaturePublisher: Relay<SIMD2<Float64>> = .init()
+	let beatPublisher: Relay<SIMD2<Float64>> = .init()
+	private(set) var cancellables: SubscriptionBag = .init()
 }
 extension Universal {
-	public var timeSignature: some Publisher<(Float64, Float64), Never> {
+	public var timeSignature: some Signal<(Float64, Float64)> {
 		timeSignaturePublisher.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
 	}
-	public var beat: some Publisher<(Float64, Float64), Never> {
+	public var beat: some Signal<(Float64, Float64)> {
 		beatPublisher.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
 	}
 }
@@ -109,16 +107,20 @@ extension Universal {
 		for o in bus.o where o.isEnabled {
 			try o.allocate()
 		}
+		cancellables.cancel()
+		cancellables = .init()
 		for (index, cable) in midi.enumerated() {
-			cable.o.sink { [audioUnitMIDIProtocol, midiOutputEventListBlock] timestamp, msg in
+			let midiProtocol = audioUnitMIDIProtocol
+			nonisolated(unsafe) let midiOutputBlock = midiOutputEventListBlock
+			let tok = cable.o.sink { timestamp, msg in
 				withUnsafeTemporaryAllocation(byteCount: MemoryLayout<MIDIEventList>.size, alignment: MemoryLayout<UInt32>.alignment) {
 					let length = $0.count
 					let target = $0.baseAddress.unsafelyUnwrapped.assumingMemoryBound(to: MIDIEventList.self)
 					let cursor = msg.withUnsafeBufferPointer {
-						MIDIEventListAdd(target, length, MIDIEventListInit(target, audioUnitMIDIProtocol), timestamp, $0.count, $0.baseAddress.unsafelyUnwrapped)
+						MIDIEventListAdd(target, length, MIDIEventListInit(target, midiProtocol), timestamp, $0.count, $0.baseAddress.unsafelyUnwrapped)
 					}
 					assert(Int(bitPattern: cursor) != .zero)
-					switch midiOutputEventListBlock?(AUEventSampleTimeImmediate, .init(index), target) {
+					switch midiOutputBlock?(AUEventSampleTimeImmediate, .init(index), target) {
 					case.some(.zero):
 						break
 					case.some:
@@ -128,11 +130,13 @@ extension Universal {
 					}
 					
 				}
-			}.store(in: &cancellables)
+			}
+			cancellables.insert(tok)
 		}
 	}
 	public override func deallocateRenderResources() {
-		cancellables.removeAll()
+		cancellables.cancel()
+		cancellables = .init()
 		for o in bus.o where o.isEnabled {
 			o.deallocate()
 		}

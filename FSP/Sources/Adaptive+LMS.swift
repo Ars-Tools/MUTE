@@ -12,7 +12,7 @@
 //
 import func DSP.`repeat`
 import typealias CoreMedia.CMTime
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import protocol DSP.Stream
 import typealias DSP.Instance
 import func KSP.lms_filter_create
@@ -24,7 +24,7 @@ import typealias Auxiliary.Autorelease
 @usableFromInline
 enum LMS {
 	@usableFromInline
-	struct Residual<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Residual<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let target: Stream
 		@usableFromInline let source: Stream
 		@usableFromInline let signal: Signal
@@ -106,7 +106,7 @@ extension LMS.Residual: Stream {
 		}
 	}
 }
-public func residual(target: Stream, source: Stream, sgd order: Int, μ: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func residual(target: Stream, source: Stream, sgd order: Int, μ: some Signal<(Int, Float64)>) -> some Stream {
 	LMS.Residual(target: target, source: source, signal: μ, order: order)
 }
 public func residual(target: Stream, source: Stream, sgd order: Int, μ: Float64) -> some Stream {

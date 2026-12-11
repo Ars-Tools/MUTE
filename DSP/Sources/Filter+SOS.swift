@@ -5,8 +5,6 @@
 //  Created by Kota on 7/11/R7.
 //
 @preconcurrency import protocol Accelerate.AccelerateBuffer
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
 import typealias Synchronization.Mutex
 import typealias Accelerate.vDSP
 import func Accelerate.vecLib.vDSP_biquadm_CreateSetupD
@@ -56,12 +54,12 @@ extension SIMD3: @retroactive AccelerateBuffer<Scalar> {
 }
 extension Filter {
 //    public protocol Biquad<Scalar>: TransferFunction where B == SIMD3<Scalar>, A == SIMD3<Scalar>, Scalar: SIMDScalar {
-//        associatedtype BiquadCoefficient: Publisher<(b: SIMD3<Scalar>, a: SIMD3<Scalar>), Never>
+//        associatedtype BiquadCoefficient: Signal<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>
 //        func coefficients(for Tₛ: CMTime) -> BiquadCoefficient
 //    }
-    public protocol BiquadSeries<Scalar>: TransferFunction where Scalar: SIMDScalar {
-        associatedtype BiquadSeriesCollection: Collection<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>
-        associatedtype BiquadSeriesCoefficients: Publisher<(Range<Int>, BiquadSeriesCollection), Never>
+    public protocol BiquadSeries<Scalar>: TransferFunction where Scalar: SIMDScalar, SIMD3<Scalar>: Sendable {
+        associatedtype BiquadSeriesCollection: Collection<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)> & Sendable
+        associatedtype BiquadSeriesCoefficients: Signal<(Range<Int>, BiquadSeriesCollection)>
         @inlinable
         func coefficients(for Tₛ: CMTime) -> BiquadSeriesCoefficients
         @inlinable
@@ -74,7 +72,7 @@ extension Filter {
 //        .init(3, 3)
 //    }
 //    @inlinable
-//    public func coefficients(for Tₛ: CMTime) -> Publishers.Map<BiquadCoefficient, (b: Array<Scalar>, a: Array<Scalar>)> {
+//    public func coefficients(for Tₛ: CMTime) -> MapSignal<BiquadCoefficient, (b: Array<Scalar>, a: Array<Scalar>)> {
 //        (coefficients(for: Tₛ) as BiquadCoefficient).map {(
 //            b: withUnsafeBytes(of: $0.b) {
 //                $0.withMemoryRebound(to: Scalar.self, Array.init)
@@ -87,7 +85,7 @@ extension Filter {
 //}
 extension Filter.BiquadSeries {
     @inlinable
-    func scan(for Tₛ: CMTime) -> Publishers.Scan<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>> {
+    func scan(for Tₛ: CMTime) -> ScanSignal<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>> {
         coefficients(for: Tₛ).scan(Array(repeating: (
             b: .init(x: 1, y: 0, z: 0),
             a: .init(x: 1, y: 0, z: 0)
@@ -98,7 +96,7 @@ extension Filter.BiquadSeries {
         }
     }
     @inlinable
-    public func serialized(for Tₛ: CMTime) -> some Publisher<Array<Scalar>, Never> {
+    public func serialized(for Tₛ: CMTime) -> some Signal<Array<Scalar>> {
         scan(for: Tₛ).map { sections in
                 .init(unsafeUninitializedCapacity: 6 * sections.count) {
                     $1 = $0.startIndex
@@ -123,7 +121,7 @@ extension Filter.BiquadSeries {
 }
 extension Filter.BiquadSeries where Scalar == Float64 {
     @inlinable
-    public func coefficients(for Tₛ: CMTime) -> Publishers.Map<Publishers.Scan<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>>, (b: Array<Scalar>, a: Array<Scalar>)> {
+    public func coefficients(for Tₛ: CMTime) -> MapSignal<ScanSignal<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>>, (b: Array<Scalar>, a: Array<Scalar>)> {
         scan(for: Tₛ).map {
             $0.reduce((Array<Scalar>(arrayLiteral: 1), Array<Scalar>(arrayLiteral: 1))) {
                 switch ($0, $1) {
@@ -151,7 +149,7 @@ extension Filter.BiquadSeries where Scalar == Float64 {
 }
 extension Filter.BiquadSeries where Scalar == Float32 {
     @inlinable
-    public func coefficients(for Tₛ: CMTime) -> Publishers.Map<Publishers.Scan<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>>, (b: Array<Scalar>, a: Array<Scalar>)> {
+    public func coefficients(for Tₛ: CMTime) -> MapSignal<ScanSignal<BiquadSeriesCoefficients, Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>>, (b: Array<Scalar>, a: Array<Scalar>)> {
         scan(for: Tₛ).map {
             $0.reduce((Array<Scalar>(arrayLiteral: 1), Array<Scalar>(arrayLiteral: 1))) {
                 switch ($0, $1) {
@@ -181,7 +179,7 @@ extension Filter {
     @usableFromInline
     enum SOS {
         @usableFromInline
-        struct Kr<Signal: Publisher<(Int, Biquad), Never> & Sendable, Biquad: BiquadSeries<Float64>> {
+        struct Kr<Signal: SignalProtocol<(Int, Biquad)>, Biquad: BiquadSeries<Float64>> {
             @usableFromInline let source: Stream
             @usableFromInline let design: Signal
             @usableFromInline let stages: Int
@@ -355,11 +353,11 @@ extension Filter.SOS.Ar: DSP.Stream {
 }
 // MARK: filter functions
 @_disfavoredOverload
-public func filter(_ source: Stream, sos biquad: some Publisher<(Int, some Filter.BiquadSeries<Float64>), Never> & Sendable, count stages: Int) -> some Stream {
+public func filter(_ source: Stream, sos biquad: some Signal<(Int, some Filter.BiquadSeries<Float64>)>, count stages: Int) -> some Stream {
     Filter.SOS.Kr(source: source, design: biquad, stages: stages)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, sos biquad: some Publisher<some Filter.BiquadSeries<Float64>, Never>, count stages: Int) -> some Stream {
+public func filter(_ source: Stream, sos biquad: some Signal<some Filter.BiquadSeries<Float64>>, count stages: Int) -> some Stream {
     Filter.SOS.Kr(source: source, design: biquad.repeat(count: source.count), stages: stages)
 }
 @_disfavoredOverload
@@ -472,7 +470,7 @@ public func filter(_ source: Stream, sos design: Stream...) -> some Stream { // 
 //}
 //extension BiquadFilter {
 //	@usableFromInline
-//	struct Kr<Signal: Publisher<(Int, (Int, BiquadFilter.Design)), Never> & Sendable> {
+//	struct Kr<Signal: SignalProtocol<(Int, (Int, BiquadFilter.Design))>> {
 //		@usableFromInline let source: Stream
 //		@usableFromInline let design: Signal
 //		@usableFromInline let length: Int
@@ -515,16 +513,16 @@ public func filter(_ source: Stream, sos design: Stream...) -> some Stream { // 
 //		}
 //	}
 //}
-//public func filter(_ source: Stream, sos design: some Publisher<(Int, (Int, BiquadFilter.Design)), Never> & Sendable, length: Int) -> some Stream {
+//public func filter(_ source: Stream, sos design: some Signal<(Int, (Int, BiquadFilter.Design))>, length: Int) -> some Stream {
 //	BiquadFilter.Kr(source: source, design: design, length: length)
 //}
-//public func filter(_ source: Stream, sos design: some Publisher<(Int, BiquadFilter.Design), Never>, length: Int) -> some Stream {
+//public func filter(_ source: Stream, sos design: some Signal<(Int, BiquadFilter.Design)>, length: Int) -> some Stream {
 //	filter(source, sos: design.repeat(count: source.count), length: length)
 //}
-//public func filter(_ source: Stream, sos design: some Publisher<(Int, some Collection<BiquadFilter.Design>), Never>, length: Int) -> some Stream {
-//	filter(source, sos: design.flatMap { (key, value) in value.enumerated().publisher.map { (key, $0) } }, length: length)
+//public func filter(_ source: Stream, sos design: some Signal<(Int, some Collection<BiquadFilter.Design> & Sendable)>, length: Int) -> some Stream {
+//	filter(source, sos: design.flatMapSequence { (key, value) in value.enumerated().map { (key, ($0.offset, $0.element)) } }, length: length)
 //}
-//public func filter(_ source: Stream, sos design: some Publisher<some Collection<BiquadFilter.Design>, Never>, length: Int) -> some Stream {
+//public func filter(_ source: Stream, sos design: some Signal<some Collection<BiquadFilter.Design> & Sendable>, length: Int) -> some Stream {
 //	filter(source, sos: design.repeat(count: source.count), length: length)
 //}
 //public func filter(_ source: Stream, sos design: some Collection<BiquadFilter.Design>) -> some Stream {

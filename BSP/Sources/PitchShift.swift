@@ -4,8 +4,7 @@
 //
 //  Created by Kota on 10/12/25.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import typealias CoreMedia.CMTime
 import protocol DSP.Stream
 import typealias DSP.Instance
@@ -22,7 +21,7 @@ import typealias ESP.DFT
 @usableFromInline
 enum PitchShift {
     @usableFromInline
-    struct Kr<Rate: Publisher<Float64, Never> & Sendable> {
+    struct Kr<Rate: Signal<Float64>> {
         @usableFromInline let source: Stream
         @usableFromInline let window: Framewise.Window
         @usableFromInline let span: Float64
@@ -364,9 +363,9 @@ extension PitchShift.Kr: DSP.Stream {
 //        }
 //    }
 }
-public func pitchshift(_ source: Stream, rate: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func pitchshift(_ source: Stream, rate: some Signal<Float64>) -> some Stream {
     PitchShift.Kr(source: source, window: .hanning(4096 as Samples), span: 1, rate: rate)
 }
 public func pitchshift(_ source: Stream, rate: Float64) -> some Stream {
-    pitchshift(source, rate: Just(rate))
+    pitchshift(source, rate: JustSignal(rate))
 }

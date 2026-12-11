@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
@@ -48,10 +47,10 @@ public func pulse(phase phasor: Stream) -> some Stream {
 public func pulse(freqs: Stream) -> some Stream {
 	pulse(phase: phasor(freqs: freqs))
 }
-public func pulse(freqs: some Publisher<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {
+public func pulse(freqs: some Signal<(Int, Frequency)>, count: Int) -> some Stream {
 	pulse(phase: phasor(freqs: freqs, count: count))
 }
-public func pulse(freqs: some Publisher<Frequency, Never>) -> some Stream {
+public func pulse(freqs: some Signal<Frequency>) -> some Stream {
 	pulse(phase: phasor(freqs: freqs))
 }
 public func pulse(freqs: some AsyncSequence<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {

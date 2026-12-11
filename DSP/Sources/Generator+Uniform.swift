@@ -4,14 +4,13 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
 import func KSP.uniform_rng
 @usableFromInline
 enum Uniform {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, ClosedRange<Float64>), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, ClosedRange<Float64>)>> {
 		@usableFromInline let range: Signal
 		@usableFromInline let count: Int
 	}
@@ -62,20 +61,20 @@ extension Uniform.Kr: Stream {
 		}
 	}
 }
-public func uniform(in range: some Publisher<(Int, ClosedRange<Float64>), Never> & Sendable, count: Int) -> some Stream {
+public func uniform(in range: some Signal<(Int, ClosedRange<Float64>)>, count: Int) -> some Stream {
 	Uniform.Kr(range: range, count: count)
 }
-public func uniform(in range: some Publisher<ClosedRange<Float64>, Never> & Sendable) -> some Stream {
+public func uniform(in range: some Signal<ClosedRange<Float64>>) -> some Stream {
 	uniform(in: range.map{(0, $0)}, count: 1)
 }
 public func uniform(in range: some AsyncSequence<(Int, ClosedRange<Float64>), Never> & Sendable, count: Int) -> some Stream {
-	uniform(in: range.publisher, count: count)
+	uniform(in: range.signal, count: count)
 }
 public func uniform(in range: some AsyncSequence<ClosedRange<Float64>, Never> & Sendable) -> some Stream {
-	uniform(in: range.publisher)
+	uniform(in: range.signal)
 }
 public func uniform(in range: some Collection<ClosedRange<Float64>>) -> some Stream {
-	uniform(in: range.map{(0, $0)}.publisher, count: 1)
+	uniform(in: range.map{(0, $0)}.signal, count: 1)
 }
 @_disfavoredOverload
 public func uniform(in range: ClosedRange<Float64>...) -> some Stream {

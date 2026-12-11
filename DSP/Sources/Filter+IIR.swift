@@ -5,7 +5,6 @@
 //  Created by Kota on 7/14/R7.
 //
 @preconcurrency import protocol Accelerate.AccelerateBuffer
-@preconcurrency import protocol Combine.Publisher
 import func KSP.transversal_filter_create
 import func KSP.transversal_filter_destroy
 import func KSP.transversal_filter_active
@@ -17,7 +16,7 @@ extension Filter {
     @usableFromInline
     enum IIR {
         @usableFromInline
-        struct Kr<Signal: Publisher<(Int, System), Never> & Sendable, System: Filter.TransferFunction<Float64>> {
+        struct Kr<Signal: SignalProtocol<(Int, System)>, System: Filter.TransferFunction<Float64>> {
             @usableFromInline let x: Stream
             @usableFromInline let z: Signal
             @usableFromInline let b: Int
@@ -183,11 +182,11 @@ extension Filter.IIR.Ar: Stream {
 	}
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, iir system: some Publisher<(Int, some Filter.TransferFunction<Float64>), Never> & Sendable, counts: SIMD2<Int>) -> some Stream {
+public func filter(_ source: Stream, iir system: some Signal<(Int, some Filter.TransferFunction<Float64>)>, counts: SIMD2<Int>) -> some Stream {
     Filter.IIR.Kr(x: source, z: system, b: counts.x, a: counts.y)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, iir system: some Publisher<some Filter.TransferFunction<Float64>, Never>, counts: SIMD2<Int>) -> some Stream {
+public func filter(_ source: Stream, iir system: some Signal<some Filter.TransferFunction<Float64>>, counts: SIMD2<Int>) -> some Stream {
     Filter.IIR.Kr(x: source, z: system.repeat(count: source.count), b: counts.x, a: counts.y)
 }
 @_disfavoredOverload

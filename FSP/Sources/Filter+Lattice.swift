@@ -20,12 +20,12 @@ import func KSP.lattice_filter_active
 import typealias Auxiliary.Autorelease
 import typealias Synchronization.Mutex
 import func simd.fma
-@preconcurrency import protocol Combine.Publisher
+import Signal
 extension Filter {
     @usableFromInline
     enum Lattice {
         @usableFromInline
-        struct Kr<Signal: Publisher<(Int, Kernel), Never> & Sendable, Kernel: Filter.Kernel<Float64>> {
+        struct Kr<Signal: SignalProtocol<(Int, Kernel)>, Kernel: Filter.Kernel<Float64>> {
             @usableFromInline let x₀: Stream
             @usableFromInline let p₀: Signal
             @usableFromInline let order: Int
@@ -102,10 +102,10 @@ extension Filter.Lattice.Ar: Stream {
         }
     }
 }
-public func filter(_ source: Stream, stg pₙ: some Publisher<(Int, some Filter.Kernel<Float64>), Never> & Sendable, order: Int) -> some Stream {
+public func filter(_ source: Stream, stg pₙ: some Signal<(Int, some Filter.Kernel<Float64>)>, order: Int) -> some Stream {
     Filter.Lattice.Kr(x₀: source, p₀: pₙ, order: order)
 }
-public func filter(_ source: Stream, stg pₙ: some Publisher<some Filter.Kernel<Float64>, Never>, order: Int) -> some Stream {
+public func filter(_ source: Stream, stg pₙ: some Signal<some Filter.Kernel<Float64>>, order: Int) -> some Stream {
     filter(source, stg: pₙ.repeat(count: source.count), order: order)
 }
 public func filter(_ source: Stream, stg pₙ: some Sequence<some Filter.Kernel<Float64>>, order: Int) -> some Stream {

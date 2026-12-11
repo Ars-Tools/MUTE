@@ -5,14 +5,14 @@
 //  Created by Kota on 7/20/R7.
 //
 @preconcurrency import CoreAudioKit
-@preconcurrency import Combine
+import Signal
 import WSP
 // An AudioUnit to subscribe some MIDI source out of the AUGraph to receive MIDI messages
 public final class MIDISubscriber: AUAudioUnit, @unchecked Sendable {
 	let input: AUAudioUnitBus
 	let output: AUAudioUnitBus
 	private(set) var id: MIDIPortRef
-	private(set) var cancellable: AnyCancellable?
+	private(set) var cancellable: (any CancellableToken)?
 	public override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
 		let client = .default as Client
 		id = .init()
@@ -69,36 +69,34 @@ public final class MIDISubscriber: AUAudioUnit, @unchecked Sendable {
 				.nan
 			}
 		}
-		let endpoint = source.publisher(for: \.value, options: [.new]).compactMap(Int.init(exactly:)).map(MIDIGetSource)
-		cancellable = Publishers.CombineLatest(client.Source.map { $0.map(\.id) }, endpoint)
+		let liveSource = parameterTree?.parameter(withAddress: source.address) ?? source
+		let liveStdout = parameterTree?.parameter(withAddress: stdout.address) ?? stdout
+		let endpoint = liveSource.compactMap(Int.init(exactly:)).map(MIDIGetSource)
+		cancellable = client.Source.map { $0.map(\.id) }
+			.combineLatest(endpoint)
 			.map {
 				$0.contains($1) ? $1 : .zero
 			}
 			.removeDuplicates()
-			.map { [weak self] endpoint in
-				do {
-					enum Error: Swift.Error {
-						case no
-					}
-					guard let self,
-						  .zero != endpoint,
-						  .zero == MIDIPortConnectSource(id, endpoint, Unmanaged.passUnretained(self).toOpaque()) else { throw Error.no }
-					return CurrentValueSubject<AUValue, Never>(1)
-						.handleEvents(receiveCompletion: .some({ [id] completion in
-							   MIDIPortDisconnectSource(id, endpoint)
-						   }), receiveCancel: .some({ [id] in
-							   MIDIPortDisconnectSource(id, endpoint)
-						   }))
-				} catch {
-					return CurrentValueSubject<AUValue, Never>(0)
-						.handleEvents()
+			.switchLatest { [weak self] endpoint -> AnySignal<AUValue> in
+				guard let self,
+					  .zero != endpoint,
+					  .zero == MIDIPortConnectSource(self.id, endpoint, Unmanaged.passUnretained(self).toOpaque()) else {
+					return JustSignal<AUValue>(0).eraseToAnySignal()
 				}
-			}.switchToLatest()
+				let portID = self.id
+				return Property<AUValue>(1)
+					.handleEvents(onCancel: {
+						MIDIPortDisconnectSource(portID, endpoint)
+					})
+					.eraseToAnySignal()
+			}
 			.sink {
-				stdout.value = $0
+				liveStdout.value = $0
 			}
 	}
 	deinit {
+		cancellable?.cancel()
 		if let parameterTree, let parameter = parameterTree.parameter(withAddress: 0) {
 			parameter.value = 0
 		}

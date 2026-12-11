@@ -1,3 +1,5 @@
+import Signal
+@usableFromInline typealias SignalProtocol = Signal
 //
 //  Typedefs.swift
 //  MUTE

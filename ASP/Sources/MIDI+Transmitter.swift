@@ -5,15 +5,15 @@
 //  Created by Kota on 7/21/R7.
 //
 @preconcurrency import CoreAudioKit
-@preconcurrency import Combine
+import Signal
 import WSP
 // An AudioUnit to transmit MIDI messages to some MIDI destination out of the AUGraph
-public final class MIDITransmitter: AUAudioUnit {
+public final class MIDITransmitter: AUAudioUnit, @unchecked Sendable {
 	let input: AUAudioUnitBus
 	let output: AUAudioUnitBus
 	private(set) var id: MIDIPortRef
 	private(set) var target: MIDIEndpointRef
-	private(set) var cancellable: AnyCancellable?
+	private(set) var cancellable: (any CancellableToken)?
 	public override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
 		let client = .default as Client
 		id = .init()
@@ -62,12 +62,16 @@ public final class MIDITransmitter: AUAudioUnit {
 				.nan
 			}
 		}
-		let endpoint = target.publisher(for: \.value, options: [.new]).compactMap(Int.init(exactly:)).map(MIDIGetDestination)
-		cancellable = Publishers.CombineLatest(client.Target, endpoint)
-		.map {
-			$0.map(\.id).contains($1) ? $1 : 0
-		}.removeDuplicates()
-		.assign(to: \.target, on: self)
+		let liveTarget = parameterTree?.parameter(withAddress: target.address) ?? target
+		let endpoint = liveTarget.compactMap(Int.init(exactly:)).map(MIDIGetDestination)
+		cancellable = client.Target.combineLatest(endpoint)
+			.map {
+				$0.map(\.id).contains($1) ? $1 : 0
+			}
+			.removeDuplicates()
+			.sink { [weak self] in
+				self?.target = $0
+			}
 	}
 	deinit {
 		cancellable.take()?.cancel()

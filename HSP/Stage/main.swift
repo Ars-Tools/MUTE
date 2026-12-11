@@ -12,7 +12,7 @@ import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
-import Combine
+import Signal
 import CLK
 import ASP
 import BSP
@@ -72,7 +72,7 @@ guard aggregate.inputStreams.count == aggregate.outputStreams.count else {
 
 let text = try CMTimebase(sourceClock: CMClockGetHostTimeClock())
 try text.set(rate: 1)
-let proxy = PassthroughSubject<String, Never>()
+let proxy = Relay<String>()
 Task {
     for try await tick in text.tick(every: .init(duration: .seconds(3))) {
         proxy.send("hello")

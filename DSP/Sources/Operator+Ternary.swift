@@ -11,17 +11,16 @@ import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import func Layout.broadcast
 import func Layout.zip
-@preconcurrency import protocol Combine.Publisher
 @usableFromInline
 enum OperatorTernary {
 	@usableFromInline
 	enum ASS {
 		@usableFromInline
 		protocol Raw: Stream {
-			associatedtype Y
-			associatedtype Z
-			associatedtype YS: Publisher<(Int, Y), Never>
-			associatedtype ZS: Publisher<(Int, Z), Never>
+			associatedtype Y: Sendable
+			associatedtype Z: Sendable
+			associatedtype YS: SignalProtocol<(Int, Y)>
+			associatedtype ZS: SignalProtocol<(Int, Z)>
 			@inlinable var x: Stream { get }
 			@inlinable var y: YS { get }
 			@inlinable var z: ZS { get }
@@ -46,8 +45,8 @@ enum OperatorTernary {
 	enum AAS {
 		@usableFromInline
 		protocol Raw: Stream {
-			associatedtype Parameter
-			associatedtype Z: Publisher<(Int, Parameter), Never>
+			associatedtype Parameter: Sendable
+			associatedtype Z: SignalProtocol<(Int, Parameter)>
 			@inlinable var x: Stream { get }
 			@inlinable var y: Stream { get }
 			@inlinable var z: Z { get }
@@ -72,8 +71,8 @@ enum OperatorTernary {
 	enum ASA {
 		@usableFromInline
 		protocol Raw: Stream {
-			associatedtype Parameter
-			associatedtype Y: Publisher<(Int, Parameter), Never>
+			associatedtype Parameter: Sendable
+			associatedtype Y: SignalProtocol<(Int, Parameter)>
 			@inlinable var x: Stream { get }
 			@inlinable var y: Y { get }
 			@inlinable var z: Stream { get }

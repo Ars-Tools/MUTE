@@ -50,7 +50,11 @@ let package = Package(
     targets: [
 		.target(
 			name: "ASP",
-			dependencies: ["DSP", "WSP"],
+			dependencies: [
+				"DSP",
+				"WSP",
+				.product(name: "MUCE.Signal", package: "MUCE"),
+			],
 			path: "ASP/Sources",
 			cSettings: [
 				.define("ACCELERATE_NEW_LAPACK"),
@@ -59,7 +63,7 @@ let package = Package(
 		),
 		.testTarget(
 			name: "ASPTests",
-            dependencies: ["ASP", "BSP", "FSP"],
+            dependencies: ["ASP", "BSP", "FSP", .product(name: "MUCE.Signal", package: "MUCE")],
 			path: "ASP/Tests",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
@@ -68,7 +72,11 @@ let package = Package(
 		),
         .target(
             name: "BSP",
-            dependencies: ["DSP", "ESP"],
+            dependencies: [
+                "DSP",
+                "ESP",
+                .product(name: "MUCE.Signal", package: "MUCE"),
+            ],
             path: "BSP/Sources",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
@@ -111,6 +119,7 @@ let package = Package(
 				.product(name: "MUSE.Essentials", package: "MUSE"),
 				.product(name: "MUCE.Auxiliary", package: "MUCE"),
 				.product(name: "MUCE.Chrono", package: "MUCE"),
+				.product(name: "MUCE.Signal", package: "MUCE"),
 			],
 			path: "DSP/Sources",
 			cSettings: [
@@ -120,7 +129,7 @@ let package = Package(
 		),
         .testTarget(
             name: "DSPTests",
-            dependencies: ["DSP"],
+            dependencies: ["DSP", .product(name: "MUCE.Signal", package: "MUCE")],
             path: "DSP/Tests",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
@@ -133,6 +142,7 @@ let package = Package(
                 .product(name: "MUSE.Primitives", package: "MUSE"),
                 .product(name: "MUSE.Essentials", package: "MUSE"),
                 .product(name: "MUSE.Algorithms", package: "MUSE"),
+                .product(name: "MUCE.Signal", package: "MUCE"),
                 "KSP",
             ],
             path: "ESP/Sources",
@@ -180,6 +190,7 @@ let package = Package(
                 "DSP", 
                 "ESP",
                 .product(name: "MUSE.Algorithms", package: "MUSE"),
+                .product(name: "MUCE.Signal", package: "MUCE"),
             ],
 			path: "FSP/Sources",
 			cSettings: [
@@ -204,7 +215,8 @@ let package = Package(
             name: "GSP",
             dependencies: [
                 "DSP",
-                .product(name: "MUGE.Artwork", package: "MUGE")
+                .product(name: "MUGE.Artwork", package: "MUGE"),
+                .product(name: "MUCE.Signal", package: "MUCE"),
             ],
             path: "GSP/Sources",
             resources: [.process("Visualise.metal")],
@@ -260,7 +272,9 @@ let package = Package(
 		// Symbolic OPS
 		.target(
 			name: "WSP",
-			dependencies: [],
+			dependencies: [
+				.product(name: "MUCE.Signal", package: "MUCE"),
+			],
 			path: "WSP/Sources"
 		),
 		.testTarget(

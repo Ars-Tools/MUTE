@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
@@ -27,7 +26,7 @@ public prefix func-(source: Stream) -> some Stream {
 @usableFromInline
 enum Add {
 	@usableFromInline
-	struct LHS<RHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSDSP, Sendable {
+	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: RHS
 		@inlinable @inline(__always)
@@ -38,7 +37,7 @@ enum Add {
 		}
 	}
 	@usableFromInline
-	struct RHS<LHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.RHSDSP, Sendable {
+	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
 		@usableFromInline let lhs: LHS
 		@usableFromInline let rhs: Stream
 		@inlinable @inline(__always)
@@ -58,16 +57,16 @@ enum Add {
 		}
 	}
 }
-public func+(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func+(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	Add.LHS(lhs: lhs, rhs: rhs)
 }
-public func+(lhs: some Publisher<(Int, Float64), Never> & Sendable, rhs: Stream) -> some Stream {
+public func+(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
 	Add.RHS(lhs: lhs, rhs: rhs)
 }
-public func+(lhs: Stream, rhs: some Publisher<Float64, Never>) -> some Stream {
+public func+(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs + rhs.repeat(count: lhs.count)
 }
-public func+(lhs: some Publisher<Float64, Never>, rhs: Stream) -> some Stream {
+public func+(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
 	lhs.repeat(count: rhs.count) + rhs
 }
 public func+(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -89,7 +88,7 @@ public func+(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum Sub {
 	@usableFromInline
-	struct LHS<RHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSDSP, Sendable {
+	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: RHS
 		@inlinable @inline(__always)
@@ -100,7 +99,7 @@ enum Sub {
 		}
 	}
 	@usableFromInline
-	struct RHS<LHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.RHSDSP, Sendable {
+	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
 		@usableFromInline let lhs: LHS
 		@usableFromInline let rhs: Stream
 		@inlinable @inline(__always)
@@ -120,16 +119,16 @@ enum Sub {
 		}
 	}
 }
-public func-(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func-(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	Sub.LHS(lhs: lhs, rhs: rhs)
 }
-public func-(lhs: some Publisher<(Int, Float64), Never> & Sendable, rhs: Stream) -> some Stream {
+public func-(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
 	Sub.RHS(lhs: lhs, rhs: rhs)
 }
-public func-(lhs: Stream, rhs: some Publisher<Float64, Never>) -> some Stream {
+public func-(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs - rhs.repeat(count: lhs.count)
 }
-public func-(lhs: some Publisher<Float64, Never>, rhs: Stream) -> some Stream {
+public func-(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
 	lhs.repeat(count: rhs.count) - rhs
 }
 public func-(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -151,7 +150,7 @@ public func-(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum Mul {
 	@usableFromInline
-	struct LHS<RHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSDSP, Sendable {
+	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: RHS
 		@inlinable @inline(__always)
@@ -162,7 +161,7 @@ enum Mul {
 		}
 	}
 	@usableFromInline
-	struct RHS<LHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.RHSDSP, Sendable {
+	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
 		@usableFromInline let lhs: LHS
 		@usableFromInline let rhs: Stream
 		@inlinable @inline(__always)
@@ -182,16 +181,16 @@ enum Mul {
 		}
 	}
 }
-public func*(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func*(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	Mul.LHS(lhs: lhs, rhs: rhs)
 }
-public func*(lhs: some Publisher<(Int, Float64), Never> & Sendable, rhs: Stream) -> some Stream {
+public func*(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
 	Mul.RHS(lhs: lhs, rhs: rhs)
 }
-public func*(lhs: Stream, rhs: some Publisher<Float64, Never>) -> some Stream {
+public func*(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs * rhs.repeat(count: lhs.count)
 }
-public func*(lhs: some Publisher<Float64, Never>, rhs: Stream) -> some Stream {
+public func*(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
 	lhs.repeat(count: rhs.count) * rhs
 }
 public func*(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -213,7 +212,7 @@ public func*(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum Div {
 	@usableFromInline
-	struct LHS<RHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSDSP, Sendable {
+	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: RHS
 		@inlinable @inline(__always)
@@ -224,7 +223,7 @@ enum Div {
 		}
 	}
 	@usableFromInline
-	struct RHS<LHS: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.RHSDSP, Sendable {
+	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
 		@usableFromInline let lhs: LHS
 		@usableFromInline let rhs: Stream
 		@inlinable @inline(__always)
@@ -244,16 +243,16 @@ enum Div {
 		}
 	}
 }
-public func/(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func/(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	Div.LHS(lhs: lhs, rhs: rhs)
 }
-public func/(lhs: some Publisher<(Int, Float64), Never> & Sendable, rhs: Stream) -> some Stream {
+public func/(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
 	Div.RHS(lhs: lhs, rhs: rhs)
 }
-public func/(lhs: Stream, rhs: some Publisher<Float64, Never>) -> some Stream {
+public func/(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs / rhs.repeat(count: lhs.count)
 }
-public func/(lhs: some Publisher<Float64, Never>, rhs: Stream) -> some Stream {
+public func/(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
 	lhs.repeat(count: rhs.count) / rhs
 }
 public func/(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {

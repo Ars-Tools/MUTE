@@ -13,19 +13,20 @@ import typealias Synchronization.Mutex
 @preconcurrency import typealias AVFoundation.AVAudioPCMBuffer
 @preconcurrency import typealias AVFoundation.AVAudioConverterOutputStatus
 @preconcurrency import typealias AVFoundation.AVSpeechSynthesisVoice
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
 @preconcurrency import typealias Foundation.NSError
+import Signal
 import typealias CLK.CMTime
 import protocol DSP.Stream
 import typealias DSP.Instance
 import os.log
+extension AVSpeechUtterance: @retroactive @unchecked Sendable {}
+extension AVSpeechSynthesisVoice: @retroactive @unchecked Sendable {}
 @usableFromInline
 enum TTS {
     @usableFromInline
-    struct Kr<Signal: Publisher<AVSpeechUtterance, Never> & Sendable> {
+    struct Kr<Source: Signal<AVSpeechUtterance>> {
         @usableFromInline
-        let signal: Signal
+        let signal: Source
     }
 }
 extension TTS {
@@ -136,11 +137,11 @@ extension TTS.Kr: Stream {
         }
     }
 }
-public func tts(text signal: some Publisher<AVSpeechUtterance, Never> & Sendable) -> some Stream {
+public func tts(text signal: some Signal<AVSpeechUtterance>) -> some Stream {
     TTS.Kr(signal: signal)
 }
 @inlinable
-public func tts(text signal: some Publisher<String, Never>, voice: Optional<AVSpeechSynthesisVoice> = .none) -> some Stream {
+public func tts(text signal: some Signal<String>, voice: Optional<AVSpeechSynthesisVoice> = .none) -> some Stream {
     tts(text: signal.map {
         let utterance = AVSpeechUtterance(string: $0)
         utterance.voice = voice
@@ -149,5 +150,5 @@ public func tts(text signal: some Publisher<String, Never>, voice: Optional<AVSp
 }
 @inlinable
 public func tts(text string: String) -> some Stream {
-    tts(text: Just(string))
+    tts(text: JustSignal(string))
 }

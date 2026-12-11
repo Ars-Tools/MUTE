@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
@@ -24,7 +23,7 @@ import func KSP.vvexp10
 @usableFromInline
 enum Pow {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let sign: Bool
 		@usableFromInline let significand: Stream
 		@usableFromInline let exponent: Signal
@@ -183,10 +182,10 @@ extension Pow.Xe: Stream {
 		}
 	}
 }
-public func pow(_ significand: Stream, _ exponent: some Publisher<(Int, Float64), Never> & Sendable, sign: Bool = false) -> some Stream {
+public func pow(_ significand: Stream, _ exponent: some Signal<(Int, Float64)>, sign: Bool = false) -> some Stream {
 	Pow.Kr(sign: sign, significand: significand, exponent: exponent)
 }
-public func pow(_ significand: Stream, _ exponent: some Publisher<Float64, Never>, sign: Bool = false) -> some Stream {
+public func pow(_ significand: Stream, _ exponent: some Signal<Float64>, sign: Bool = false) -> some Stream {
 	pow(significand, exponent.repeat(count: significand.count), sign: sign)
 }
 public func pow(_ significand: Stream, _ exponent: some Sequence<Float64>, sign: Bool = false) -> some Stream {

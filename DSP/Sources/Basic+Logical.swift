@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import func KSP.logical_not
 import func KSP.logical_or
 import func KSP.logical_and
@@ -40,7 +39,7 @@ extension Logical {
 	@usableFromInline
 	enum Or {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 			@usableFromInline let lhs: Stream
 			@usableFromInline let rhs: Signal
 			@inlinable
@@ -71,23 +70,23 @@ extension Logical {
 		}
 	}
 }
-public func||(lhs: Stream, rhs: some Publisher<(Int, Bool), Never> & Sendable) -> some Stream {
+public func||(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
 	Logical.Or.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
 }
-public func||(lhs: some Publisher<(Int, Bool), Never> & Sendable, rhs: Stream) -> some Stream {
+public func||(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
 	Logical.Or.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
 }
-public func||(lhs: Stream, rhs: some Publisher<Bool, Never>) -> some Stream {
+public func||(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
 	Logical.Or.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
 }
-public func||(lhs: some Publisher<Bool, Never>, rhs: Stream) -> some Stream {
+public func||(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
 	Logical.Or.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
 }
 public func||(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.Or.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.prefix(lhs.count).enumerated().publisher.map(\.self))
+	Logical.Or.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func||(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.Or.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.prefix(rhs.count).enumerated().publisher.map(\.self))
+	Logical.Or.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func||(lhs: Stream, rhs: Bool) -> some Stream {
 	Logical.Or.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))
@@ -103,7 +102,7 @@ extension Logical {
 	@usableFromInline
 	enum And {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 			@usableFromInline let lhs: Stream
 			@usableFromInline let rhs: Signal
 			@inlinable
@@ -134,23 +133,23 @@ extension Logical {
 		}
 	}
 }
-public func&&(lhs: Stream, rhs: some Publisher<(Int, Bool), Never> & Sendable) -> some Stream {
+public func&&(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
 	Logical.And.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
 }
-public func&&(lhs: some Publisher<(Int, Bool), Never> & Sendable, rhs: Stream) -> some Stream {
+public func&&(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
 	Logical.And.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
 }
-public func&&(lhs: Stream, rhs: some Publisher<Bool, Never>) -> some Stream {
+public func&&(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
 	Logical.And.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
 }
-public func&&(lhs: some Publisher<Bool, Never>, rhs: Stream) -> some Stream {
+public func&&(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
 	Logical.And.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
 }
 public func&&(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.And.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.prefix(lhs.count).enumerated().publisher.map(\.self))
+	Logical.And.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func&&(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.And.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.prefix(rhs.count).enumerated().publisher.map(\.self))
+	Logical.And.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func&&(lhs: Stream, rhs: Bool) -> some Stream {
 	Logical.And.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))
@@ -166,7 +165,7 @@ extension Logical {
 	@usableFromInline
 	enum Xor {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 			@usableFromInline let lhs: Stream
 			@usableFromInline let rhs: Signal
 			@inlinable
@@ -197,23 +196,23 @@ extension Logical {
 		}
 	}
 }
-public func^(lhs: Stream, rhs: some Publisher<(Int, Bool), Never> & Sendable) -> some Stream {
+public func^(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
 	Logical.Xor.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
 }
-public func^(lhs: some Publisher<(Int, Bool), Never> & Sendable, rhs: Stream) -> some Stream {
+public func^(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
 	Logical.Xor.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
 }
-public func^(lhs: Stream, rhs: some Publisher<Bool, Never>) -> some Stream {
+public func^(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
 	Logical.Xor.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
 }
-public func^(lhs: some Publisher<Bool, Never>, rhs: Stream) -> some Stream {
+public func^(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
 	Logical.Xor.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
 }
 public func^(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.Xor.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.prefix(lhs.count).enumerated().publisher.map(\.self))
+	Logical.Xor.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func^(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.Xor.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.prefix(rhs.count).enumerated().publisher.map(\.self))
+	Logical.Xor.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
 }
 public func^(lhs: Stream, rhs: Bool) -> some Stream {
 	Logical.Xor.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))

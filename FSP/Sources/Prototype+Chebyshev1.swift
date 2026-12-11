@@ -25,7 +25,7 @@ import func simd.__sincos_stret
 import func simd.length_squared
 import protocol DSP.Stream
 import protocol DSP.Frequency
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import os.log
 @inlinable // SOS
 func chebyshev1(lpf n: Int, ε: Float64) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<(SIMD3<Float64>, SIMD3<Float64>)>) {
@@ -88,12 +88,12 @@ func chebyshev1(ldf n: Int, ε: Float64) -> (Array<(SIMD2<Float64>, SIMD2<Float6
     return (H₁, H₂)
 }
 // LPF
-public func filter(_ source: Stream, lpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, chebyshev1 order: Int, ε: Float64) -> some Stream {
 	let (H₁, H₂) = chebyshev1(lpf: order, ε: ε)
 	assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<Frequency, Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(lpf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -120,12 +120,12 @@ public func filter(_ source: Stream, lpf ω₀: Stream, chebyshev1 order: Int, �
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HPF
-public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, chebyshev1 order: Int, ε: Float64) -> some Stream {
 	let (H₁, H₂) = chebyshev1(hpf: order, ε: ε)
 	assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<Frequency, Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(hpf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -146,12 +146,12 @@ public func filter(_ source: Stream, hpf ω₀: Stream, chebyshev1 order: Int, �
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // LDF
-public func filter(_ source: Stream, ldf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, ldf ω₀: some Signal<(Int, Frequency)>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(ldf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, ldf ω₀: some Publisher<Frequency, Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, ldf ω₀: some Signal<Frequency>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(ldf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -178,12 +178,12 @@ public func filter(_ source: Stream, ldf ω₀: Stream, chebyshev1 order: Int, �
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HDF
-public func filter(_ source: Stream, hdf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, hdf ω₀: some Signal<(Int, Frequency)>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(hdf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hdf ω₀: some Publisher<Frequency, Never> & Sendable, chebyshev1 order: Int, ε: Float64) -> some Stream {
+public func filter(_ source: Stream, hdf ω₀: some Signal<Frequency>, chebyshev1 order: Int, ε: Float64) -> some Stream {
     let (H₁, H₂) = chebyshev1(hdf: order, ε: ε)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)

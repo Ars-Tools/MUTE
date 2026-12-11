@@ -10,8 +10,7 @@ import protocol DSP.Stream
 import protocol DSP.Frequency
 import func DSP.filter
 import func simd.length_squared
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import typealias Numerics.Complex128
 @inlinable
 func bessel(count: Int) -> Array<Int> {
@@ -48,7 +47,7 @@ func bessel(hpf order: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<(
         (SIMD3<Float64>($0.magnitudeSquared, 0, 0), SIMD3<Float64>($0.magnitudeSquared, -2*$0.real, 1))
     })
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<Frequency, Never> & Sendable, bessel order: Int) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, bessel order: Int) -> some Stream {
 //	let (H₁, H₂) = bessel(lpf: order)
 //	assert(H₁.count + 2 * H₂.count == order)
 //	return Prototype.Kr(x₀: source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -92,7 +91,7 @@ public func filter(_ source: Stream, lpf ω₀: Stream, bessel order: Int) -> so
     }
     return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, bessel order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, bessel order: Int) -> some Stream {
     let Aₛ = bessel(count: order).reversed().map(Float64.init)
     let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
         $0.initialize(repeating: .zero)
@@ -100,7 +99,7 @@ public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency),
     }
     return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<Frequency, Never> & Sendable, bessel order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, bessel order: Int) -> some Stream {
     let Aₛ = bessel(count: order).reversed().map(Float64.init)
     let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
         $0.initialize(repeating: .zero)

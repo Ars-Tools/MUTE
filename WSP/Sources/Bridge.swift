@@ -13,9 +13,7 @@ import typealias Foundation.Data
 import func CoreMIDI.MIDIThruConnectionParamsInitialize
 import func CoreMIDI.MIDIThruConnectionCreate
 import func CoreMIDI.MIDIThruConnectionDispose
-import protocol Combine.Publisher
-import protocol Combine.Subscriber
-import typealias Combine.Publishers
+import Signal
 // MARK: Bridge class to connect between some CoreMIDI-Sources and CoreMIDI-Destinations
 public final class Bridge: Entity {
 	public let id: MIDIThruConnectionRef
@@ -53,16 +51,16 @@ extension Bridge {
 	}
 }
 extension Bridge {
-	public static func Connection(from source: String, to target: String, as name: String, client: Client = .default) -> some Combine.Publisher<Bool, Never> {
-		Publishers.CombineLatest(client.Source, client.Target)
-			.map {
-				let source = $0.first { $0.displayName == .some(source) }
-				let target = $1.first { $0.displayName == .some(target) }
-				return (source.map(\.id), target.map(\.id))
+	public static func Connection(from source: String, to target: String, as name: String, client: Client = .default) -> some Signal<Bool> {
+		client.Source.combineLatest(client.Target)
+			.map { sources, targets in
+				let src = sources.first { $0.displayName == .some(source) }
+				let dst = targets.first { $0.displayName == .some(target) }
+				return (src.map(\.id), dst.map(\.id))
 			}
-			.removeDuplicates(by: ==)
-			.scan(.none as Optional<Bridge>) {
-				switch $1 {
+			.removeDuplicates { $0 == $1 }
+			.scan(.none as Optional<Bridge>) { _, endpoints in
+				switch endpoints {
 				case (.some(let lhs), .some(let rhs)):
 					try?Bridge(from: lhs, to: rhs, as: name)
 				default:

@@ -14,7 +14,7 @@
 @preconcurrency import typealias AVFoundation.AVAudioPacketCount
 @preconcurrency import typealias AVFoundation.AVAudioConverterInputStatus
 @preconcurrency import typealias AVFoundation.UnsafeMutableAudioBufferListPointer
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import typealias CoreMedia.CMTime
 import func CoreMedia.CMTimeMultiplyByFloat64
 import protocol DSP.Stream
@@ -35,8 +35,8 @@ extension Playback {
 }
 extension Playback {
     @inlinable
-	public var framePosition: some Publisher<AVAudioFramePosition, Never> {
-		rawValue.publisher(for: \.framePosition, options: [.initial, .new])
+	public var framePosition: some Signal<AVAudioFramePosition> {
+		rawValue.kvoSignal(for: \.framePosition, emitInitial: true)
 	}
 }
 extension Playback {

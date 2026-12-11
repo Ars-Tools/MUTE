@@ -18,24 +18,23 @@ import func KSP.gal_p
 import func KSP.gal_r
 import func KSP.gal_e
 import func Layout.broadcast
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 @usableFromInline
 enum GAL {
 	@usableFromInline
-	struct PARCOR<Signal: Publisher<Float64, Never> & Sendable> {
+	struct PARCOR<Signal: SignalProtocol<Float64>> {
 		@usableFromInline let y₀: Stream
 		@usableFromInline let μ: Signal
 		@usableFromInline let count: Int
 	}
 	@usableFromInline
-	struct Residual<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Residual<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let y₀: Stream
 		@usableFromInline let μ: Signal
 		@usableFromInline let order: Int
 	}
 	@usableFromInline
-	struct Error<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Error<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let d₀: Stream
 		@usableFromInline let y₀: Stream
 		@usableFromInline let μ: Signal
@@ -169,16 +168,16 @@ extension GAL.Error: Stream {
 		}
 	}
 }
-public func parcor(target: Stream, sgd order: Int, μ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func parcor(target: Stream, sgd order: Int, μ: some Signal<Float64>) -> some Stream {
 	GAL.PARCOR(y₀: target, μ: μ, count: order)
 }
 public func parcor(target: Stream, sgd order: Int, μ: Float64) -> some Stream {
-	GAL.PARCOR(y₀: target, μ: Just(μ), count: order)
+	GAL.PARCOR(y₀: target, μ: JustSignal(μ), count: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func residual(target: Stream, sgd order: Int, μ: some Signal<(Int, Float64)>) -> some Stream {
 	GAL.Residual(y₀: target, μ: μ, order: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func residual(target: Stream, sgd order: Int, μ: some Signal<Float64>) -> some Stream {
 	GAL.Residual(y₀: target, μ: μ.repeat(count: target.count), order: order)
 }
 public func residual(target: Stream, sgd order: Int, μ: some Sequence<Float64>) -> some Stream {
@@ -187,10 +186,10 @@ public func residual(target: Stream, sgd order: Int, μ: some Sequence<Float64>)
 public func residual(target: Stream, sgd order: Int, μ: Float64) -> some Stream {
 	GAL.Residual(y₀: target, μ: `repeat`(μ, count: target.count), order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func residual(target: Stream, source: Stream, gal order: Int, μ: some Signal<(Int, Float64)>) -> some Stream {
 	GAL.Error(d₀: target, y₀: source, μ: μ, order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func residual(target: Stream, source: Stream, gal order: Int, μ: some Signal<Float64>) -> some Stream {
 	GAL.Error(d₀: target, y₀: source, μ: μ.repeat(count: target.count), order: order)
 }
 public func residual(target: Stream, source: Stream, gal order: Int, μ: some Sequence<Float64>) -> some Stream {

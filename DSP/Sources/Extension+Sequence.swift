@@ -4,8 +4,6 @@
 //
 //  Created by Kota on 7/10/R7.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
 import func Layout.concat
 extension Sequence {
     @inlinable@_transparent
@@ -16,9 +14,11 @@ extension Sequence {
 	func roll(tail count: Int) -> some Sequence<Element> {
 		concat(suffix(count), dropLast(count))
 	}
+}
+extension Sequence where Element: Sendable {
     @inlinable@_transparent
-	package func prefix(count: Int) -> some Publisher<(Int, Element), Never> & Sendable {
-		prefix(count).enumerated().publisher.map(\.self)
+	package func prefix(count: Int) -> SequenceSignal<Array<(Int, Element)>> {
+		Array(prefix(count).enumerated().map { ($0.offset, $0.element) }).signal
 	}
 }
 extension Sequence where Element: Numeric {

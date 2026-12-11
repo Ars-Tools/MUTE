@@ -18,15 +18,13 @@ import func DSP.filter
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
 import simd
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.Just
+import Signal
 @usableFromInline
 enum Prototype {
     @usableFromInline
     enum TransferFunction: Sendable {
         @usableFromInline
-        struct Rn<Cutoff: Publisher<Frequency, Never> & Sendable> {
+        struct Rn<Cutoff: Signal<Frequency>> {
             @usableFromInline let ω₀: Cutoff
             @usableFromInline let Bₛ: Array<Float64>
             @usableFromInline let Aₛ: Array<Float64>
@@ -41,7 +39,7 @@ enum Prototype {
     @usableFromInline
     enum BiquadSeries: Sendable {
         @usableFromInline
-        struct Rn<Cutoff: Publisher<Frequency, Never> & Sendable> {
+        struct Rn<Cutoff: Signal<Frequency>> {
             @usableFromInline let ω₀: Cutoff
             @usableFromInline let Hₛ: Array<(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)>
         }
@@ -54,7 +52,7 @@ enum Prototype {
 	@usableFromInline
     enum BLT {
         @usableFromInline
-        struct Kr<Cutoff: Publisher<Frequency, Never> & Sendable> {
+        struct Kr<Cutoff: Signal<Frequency>> {
             @usableFromInline let ω₀: Cutoff
             @usableFromInline let Bₛ: Stream
             @usableFromInline let Aₛ: Stream
@@ -136,7 +134,7 @@ extension Prototype.TransferFunction.Rn: Filter.TransferFunction {
     @usableFromInline typealias B = Array<Float64>
     @usableFromInline typealias A = Array<Float64>
     @inlinable
-    func coefficients(for Tₛ: CMTime) -> Publishers.Map<Cutoff, (b: B, a: A)> {
+    func coefficients(for Tₛ: CMTime) -> MapSignal<Cutoff, (b: B, a: A)> {
         let n = max(Bₛ.count, Aₛ.count)
         guard case(let capacity, false) = n.multipliedReportingOverflow(by: n) else {
             preconditionFailure()
@@ -331,7 +329,7 @@ extension Prototype.BiquadSeries {
 }
 extension Prototype.BiquadSeries.Rn: DSP.Filter.BiquadSeries {
     @usableFromInline typealias BiquadSeriesCollection = Array<(b: SIMD3<Scalar>, a: SIMD3<Scalar>)>
-    @usableFromInline typealias BiquadSeriesCoefficients = Publishers.Map<Cutoff, (Range<Int>, BiquadSeriesCollection)>
+    @usableFromInline typealias BiquadSeriesCoefficients = MapSignal<Cutoff, (Range<Int>, BiquadSeriesCollection)>
     @usableFromInline typealias A = Array<Scalar>
     @usableFromInline typealias B = Array<Scalar>
     @usableFromInline typealias Scalar = Float64
@@ -560,11 +558,11 @@ extension Prototype.BLT.Ar: DSP.Stream {
 // MARK: TransferFunction
 @inline(__always)@_transparent
 func filter(_ source: Stream,
-            ω₀: some Publisher<(Int, Frequency), Never>,
+            ω₀: some Signal<(Int, Frequency)>,
             Bₛ: Array<Float64>,
             Aₛ: Array<Float64>) -> some DSP.Stream {
     filter(source,
-           iir: repeatElement(ω₀, count: source.count).enumerated().publisher.map { k, y in
+           iir: Array(repeatElement(ω₀, count: source.count).enumerated()).signal.map { k, y in
         (k, Prototype.TransferFunction.Rn(ω₀: y.compactMap {
             k == $0 ? .some($1) : .none
         }, Bₛ: Bₛ, Aₛ: Aₛ))
@@ -572,7 +570,7 @@ func filter(_ source: Stream,
 }
 @inline(__always)@_transparent
 func filter(_ source: Stream,
-            ω₀: some Publisher<Frequency, Never> & Sendable,
+            ω₀: some Signal<Frequency>,
             Bₛ: Array<Float64>,
             Aₛ: Array<Float64>) -> some DSP.Stream {
     filter(source,
@@ -585,7 +583,7 @@ func filter(_ source: Stream,
             Aₛ: Array<Float64>) -> some DSP.Stream {
     filter(source,
            iir: ω₀.map {
-        Prototype.TransferFunction.Rn(ω₀: Just($0), Bₛ: Bₛ, Aₛ: Aₛ)
+        Prototype.TransferFunction.Rn(ω₀: JustSignal($0), Bₛ: Bₛ, Aₛ: Aₛ)
     })
 }
 @inline(__always)@_transparent
@@ -594,7 +592,7 @@ func filter(_ source: Stream,
             Bₛ: Array<Float64>,
             Aₛ: Array<Float64>) -> some DSP.Stream {
     filter(source,
-           iir: Prototype.TransferFunction.Rn(ω₀: Just(ω₀), Bₛ: Bₛ, Aₛ: Aₛ)
+           iir: Prototype.TransferFunction.Rn(ω₀: JustSignal(ω₀), Bₛ: Bₛ, Aₛ: Aₛ)
     )
 }
 @inline(__always)@_transparent@_disfavoredOverload
@@ -614,12 +612,12 @@ func filter(_ source: Stream,
 // MARK: BiquadSeries
 @inline(__always)@_transparent
 func filter(_ source: Stream,
-            ω₀: some Publisher<(Int, Frequency), Never>,
+            ω₀: some Signal<(Int, Frequency)>,
             H₁: some Sequence<(SIMD2<Float64>, SIMD2<Float64>)>,
             H₂: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some DSP.Stream {
     let Hₛ = H₂ + H₁.map { (SIMD3<Float64>($0.x, $0.y, 0), SIMD3<Float64>($1.x, $1.y, 0)) }
     return filter(source,
-                  sos: repeatElement(ω₀, count: source.count).enumerated().publisher.map { k, ω in
+                  sos: Array(repeatElement(ω₀, count: source.count).enumerated()).signal.map { k, ω in
         (k, Prototype.BiquadSeries.Rn(ω₀: ω.compactMap {
             $0 == k ? .some($1) : .none
         }, Hₛ: Hₛ))
@@ -627,7 +625,7 @@ func filter(_ source: Stream,
 }
 @inline(__always)@_transparent
 func filter(_ source: Stream,
-            ω₀: some Publisher<Frequency, Never> & Sendable,
+            ω₀: some Signal<Frequency>,
             H₁: some Sequence<(SIMD2<Float64>, SIMD2<Float64>)>,
             H₂: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some DSP.Stream {
     let Hₛ = H₂ + H₁.map { (SIMD3<Float64>($0.x, $0.y, 0), SIMD3<Float64>($1.x, $1.y, 0)) }
@@ -640,7 +638,7 @@ func filter(_ source: Stream,
             H₂: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some DSP.Stream {
     let Hₛ = H₂ + H₁.map { (SIMD3<Float64>($0.x, $0.y, 0), SIMD3<Float64>($1.x, $1.y, 0)) }
     return filter(source, sos: ω₀.map {
-        Prototype.BiquadSeries.Rn(ω₀: Just($0), Hₛ: Hₛ)
+        Prototype.BiquadSeries.Rn(ω₀: JustSignal($0), Hₛ: Hₛ)
     }, count: .some(Hₛ.count))
 }
 @inline(__always)@_transparent@_disfavoredOverload
@@ -649,7 +647,7 @@ func filter(_ source: Stream,
             H₁: some Sequence<(SIMD2<Float64>, SIMD2<Float64>)>,
             H₂: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some DSP.Stream {
     let Hₛ = H₂ + H₁.map { (SIMD3<Float64>($0.x, $0.y, 0), SIMD3<Float64>($1.x, $1.y, 0)) }
-    return filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: Just(ω₀), Hₛ: Hₛ))
+    return filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: JustSignal(ω₀), Hₛ: Hₛ))
 }
 @inline(__always)@_transparent@_disfavoredOverload
 func filter(_ source: Stream,

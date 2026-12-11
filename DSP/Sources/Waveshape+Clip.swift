@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
@@ -25,7 +24,7 @@ enum Clip {
 	@usableFromInline
 	enum Bounds {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, ClosedRange<Float64>), Never> & Sendable> {
+		struct Kr<Signal: SignalProtocol<(Int, ClosedRange<Float64>)>> {
 			@usableFromInline let source: Stream
 			@usableFromInline let signal: Signal
 		}
@@ -33,7 +32,7 @@ enum Clip {
 	@usableFromInline
 	enum Inv {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, ClosedRange<Float64>), Never> & Sendable> {
+		struct Kr<Signal: SignalProtocol<(Int, ClosedRange<Float64>)>> {
 			@usableFromInline let source: Stream
 			@usableFromInline let signal: Signal
 		}
@@ -41,7 +40,7 @@ enum Clip {
 	@usableFromInline
 	enum Sup {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+		struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
 			@usableFromInline let source: Stream
 			@usableFromInline let signal: Signal
 		}
@@ -54,7 +53,7 @@ enum Clip {
 	@usableFromInline
 	enum Inf {
 		@usableFromInline
-		struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+		struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
 			@usableFromInline let source: Stream
 			@usableFromInline let signal: Signal
 		}
@@ -194,56 +193,56 @@ extension Clip.Inf.Ar: OperatorBinary.DSP {
 	}
 }
 // MARK: Bounds
-public func clip(_ source: Stream, range signal: some Publisher<(Int, ClosedRange<Float64>), Never> & Sendable) -> some Stream {
+public func clip(_ source: Stream, range signal: some Signal<(Int, ClosedRange<Float64>)>) -> some Stream {
 	Clip.Bounds.Kr(source: source, signal: signal)
 }
-public func clip(_ source: Stream, range: some Publisher<ClosedRange<Float64>, Never>) -> some Stream {
+public func clip(_ source: Stream, range: some Signal<ClosedRange<Float64>>) -> some Stream {
 	Clip.Bounds.Kr(source: source, signal: range.repeat(count: source.count))
 }
 public func clip(_ source: Stream, range: some Sequence<ClosedRange<Float64>>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: range.prefix(source.count).enumerated().publisher.map(\.self))
+	Clip.Bounds.Kr(source: source, signal: range.prefix(count: source.count))
 }
 public func clip(_ source: Stream, range: ClosedRange<Float64>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: repeatElement(range, count: source.count).enumerated().publisher.map(\.self))
+	Clip.Bounds.Kr(source: source, signal: `repeat`(range, count: source.count))
 }
 // MARK: Sup
-public func clip(_ source: Stream, sup signal: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func clip(_ source: Stream, sup signal: some Signal<(Int, Float64)>) -> some Stream {
 	Clip.Sup.Kr(source: source, signal: signal)
 }
-public func clip(_ source: Stream, sup: some Publisher<Float64, Never>) -> some Stream {
+public func clip(_ source: Stream, sup: some Signal<Float64>) -> some Stream {
 	Clip.Sup.Kr(source: source, signal: sup.repeat(count: source.count))
 }
 public func clip(_ source: Stream, sup: some Sequence<Float64>) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: sup.prefix(source.count).enumerated().publisher.map(\.self))
+	Clip.Sup.Kr(source: source, signal: sup.prefix(count: source.count))
 }
 public func clip(_ source: Stream, sup: Float64) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: repeatElement(sup, count: source.count).enumerated().publisher.map(\.self))
+	Clip.Sup.Kr(source: source, signal: `repeat`(sup, count: source.count))
 }
 // MARK: Inf
-public func clip(_ source: Stream, inf signal: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func clip(_ source: Stream, inf signal: some Signal<(Int, Float64)>) -> some Stream {
 	Clip.Inf.Kr(source: source, signal: signal)
 }
-public func clip(_ source: Stream, inf: some Publisher<Float64, Never>) -> some Stream {
+public func clip(_ source: Stream, inf: some Signal<Float64>) -> some Stream {
 	Clip.Inf.Kr(source: source, signal: inf.repeat(count: source.count))
 }
 public func clip(_ source: Stream, inf: some Sequence<Float64>) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: inf.prefix(source.count).enumerated().publisher.map(\.self))
+	Clip.Inf.Kr(source: source, signal: inf.prefix(count: source.count))
 }
 public func clip(_ source: Stream, inf: Float64) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: repeatElement(inf, count: source.count).enumerated().publisher.map(\.self))
+	Clip.Inf.Kr(source: source, signal: `repeat`(inf, count: source.count))
 }
 // MARK: Inv
-public func clip(_ source: Stream, inv signal: some Publisher<(Int, ClosedRange<Float64>), Never> & Sendable) -> some Stream {
+public func clip(_ source: Stream, inv signal: some Signal<(Int, ClosedRange<Float64>)>) -> some Stream {
 	Clip.Inv.Kr(source: source, signal: signal)
 }
-public func clip(_ source: Stream, inv: some Publisher<ClosedRange<Float64>, Never>) -> some Stream {
+public func clip(_ source: Stream, inv: some Signal<ClosedRange<Float64>>) -> some Stream {
 	Clip.Inv.Kr(source: source, signal: inv.repeat(count: source.count))
 }
 public func clip(_ source: Stream, inv: some Sequence<ClosedRange<Float64>>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: inv.prefix(source.count).enumerated().publisher.map(\.self))
+	Clip.Inv.Kr(source: source, signal: inv.prefix(count: source.count))
 }
 public func clip(_ source: Stream, inv: ClosedRange<Float64>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: repeatElement(inv, count: source.count).enumerated().publisher.map(\.self))
+	Clip.Inv.Kr(source: source, signal: `repeat`(inv, count: source.count))
 }
 // MARK: Fixnan
 public func fixnan(_ source: Stream) -> some Stream {

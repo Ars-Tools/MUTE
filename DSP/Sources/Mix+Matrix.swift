@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import typealias Synchronization.Mutex
 import protocol Accelerate.AccelerateMatrixBuffer
 import func Accelerate.SparseMultiply
@@ -17,7 +16,7 @@ public enum Matrix {
 }
 extension Matrix {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Int, Float64), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, Int, Float64)>> {
 		@usableFromInline let source: Stream
 		@usableFromInline let weight: Signal
 		@usableFromInline let format: Format
@@ -141,7 +140,7 @@ extension Matrix.Kr: Stream {
 		}
 	}
 }
-public func mix(_ source: Stream, weight matrix: some Publisher<(Int, Int, Float64), Never> & Sendable, output: Int, format: Matrix.Format = .sparse) -> some Stream {
+public func mix(_ source: Stream, weight matrix: some Signal<(Int, Int, Float64)>, output: Int, format: Matrix.Format = .sparse) -> some Stream {
 	Matrix.Kr(source: source,
               weight: matrix,
               format: format,
@@ -149,12 +148,12 @@ public func mix(_ source: Stream, weight matrix: some Publisher<(Int, Int, Float
 }
 public func mix(_ source: Stream, weight matrix: some Collection<some Sequence<Float64>>, format: Matrix.Format = .sparse) -> some Stream {
 	Matrix.Kr(source: source,
-              weight: matrix.enumerated().flatMap { row, col in col.enumerated().map { (row, $0, $1) } }.publisher,
+              weight: matrix.enumerated().flatMap { row, col in col.enumerated().map { (row, $0, $1) } }.signal,
               format: format,
               output: matrix.count)
 }
 public func mix(_ source: Stream, weight matrix: Dictionary<SIMD2<Int>, Float64>, output: Int, format: Matrix.Format = .sparse) -> some Stream {
-	Matrix.Kr(source: source, weight: matrix.publisher.map { ($0.x, $0.y, $1) }, format: format, output: output)
+	Matrix.Kr(source: source, weight: matrix.map { ($0.x, $0.y, $1) }.signal, format: format, output: output)
 }
 public func mix(_ source: Stream, weight matrix: some AccelerateMatrixBuffer<Float64>, format: Matrix.Format = .sparse) -> some Stream {
 	Matrix.Kr(source: source, weight: matrix.withUnsafeBufferPointer { buffer in
@@ -172,5 +171,5 @@ public func mix(_ source: Stream, weight matrix: some AccelerateMatrixBuffer<Flo
 				return buffer[start..<end].enumerated().map { ($0, col, $1) }
 			}
 		}
-	}.publisher, format: format, output: matrix.rowCount)
+	}.signal, format: format, output: matrix.rowCount)
 }

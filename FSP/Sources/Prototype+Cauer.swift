@@ -29,7 +29,7 @@ import func simd.__sincos_stret
 import func simd.length_squared
 import protocol DSP.Stream
 import protocol DSP.Frequency
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import os.log
 @inlinable
 func elliptic(k: Float64) -> Float64 {
@@ -180,12 +180,12 @@ func cauer(hpf n: Int, ε: Float64, η: Float64) -> (Array<(SIMD2<Float64>, SIMD
 	return (H₁, H₂)
 }
 // LPF
-public func filter(_ source: Stream, lpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
 	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<Frequency, Never> & Sendable, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
     let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -212,12 +212,12 @@ public func filter(_ source: Stream, lpf ω₀: Stream, cauer order: Int, ε: Fl
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HPF
-public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
 	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<Frequency, Never> & Sendable, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
     let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)

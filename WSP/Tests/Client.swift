@@ -8,7 +8,7 @@ import Foundation
 import Testing
 import WSP
 import CoreMIDI
-import Combine
+import Signal
 @Suite
 struct ClientTestCase {
 	@Test(.timeLimit(.minutes(1)))

@@ -18,24 +18,23 @@ import func KSP.lsl_p
 import func KSP.lsl_r
 import func KSP.lsl_e
 import func Layout.broadcast
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 @usableFromInline
 enum LSL {
 	@usableFromInline
-	struct PARCOR<Signal: Publisher<Float64, Never> & Sendable> {
+	struct PARCOR<Signal: SignalProtocol<Float64>> {
 		@usableFromInline let y₀: Stream
 		@usableFromInline let λ: Signal
 		@usableFromInline let count: Int
 	}
 	@usableFromInline
-	struct Residual<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Residual<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let y₀: Stream
 		@usableFromInline let λ: Signal
 		@usableFromInline let order: Int
 	}
 	@usableFromInline
-	struct Error<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Error<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let d₀: Stream
 		@usableFromInline let y₀: Stream
 		@usableFromInline let λ: Signal
@@ -169,16 +168,16 @@ extension LSL.Error: Stream {
 		}
 	}
 }
-public func kernel(target: Stream, rls order: Int, λ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func kernel(target: Stream, rls order: Int, λ: some Signal<Float64>) -> some Stream {
 	LSL.PARCOR(y₀: target, λ: λ, count: order)
 }
 public func kernel(target: Stream, rls order: Int, λ: Float64) -> some Stream {
-	LSL.PARCOR(y₀: target, λ: Just(λ), count: order)
+	LSL.PARCOR(y₀: target, λ: JustSignal(λ), count: order)
 }
-public func residual(target: Stream, rls order: Int, λ: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func residual(target: Stream, rls order: Int, λ: some Signal<(Int, Float64)>) -> some Stream {
 	LSL.Residual(y₀: target, λ: λ, order: order)
 }
-public func residual(target: Stream, rls order: Int, λ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func residual(target: Stream, rls order: Int, λ: some Signal<Float64>) -> some Stream {
 	LSL.Residual(y₀: target, λ: λ.repeat(count: target.count), order: order)
 }
 public func residual(target: Stream, rls order: Int, λ: some Sequence<Float64>) -> some Stream {
@@ -187,10 +186,10 @@ public func residual(target: Stream, rls order: Int, λ: some Sequence<Float64>)
 public func residual(target: Stream, rls order: Int, λ: Float64) -> some Stream {
 	LSL.Residual(y₀: target, λ: `repeat`(λ, count: target.count), order: order)
 }
-public func residual(target: Stream, source: Stream, lsl order: Int, λ: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func residual(target: Stream, source: Stream, lsl order: Int, λ: some Signal<(Int, Float64)>) -> some Stream {
 	LSL.Error(d₀: target, y₀: source, λ: λ, order: order)
 }
-public func residual(target: Stream, source: Stream, lsl order: Int, λ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func residual(target: Stream, source: Stream, lsl order: Int, λ: some Signal<Float64>) -> some Stream {
 	LSL.Error(d₀: target, y₀: source, λ: λ.repeat(count: target.count), order: order)
 }
 public func residual(target: Stream, source: Stream, lsl order: Int, λ: some Sequence<Float64>) -> some Stream {

@@ -6,7 +6,7 @@
 //
 import func DSP.`repeat`
 import typealias DSP.Filter
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
 import typealias Accelerate.vDSP
@@ -22,7 +22,7 @@ extension Filter {
     @usableFromInline
     enum SVF {
         @usableFromInline
-        struct Kr<Cutoff: Publisher<(Int, Frequency), Never> & Sendable, Factor: Publisher<(Int, Float64), Never> & Sendable> {
+        struct Kr<Cutoff: Signal<(Int, Frequency)>, Factor: Signal<(Int, Float64)>> {
             @usableFromInline let source: Stream
             @usableFromInline let cutoff: Cutoff
             @usableFromInline let factor: Factor
@@ -124,10 +124,10 @@ extension Filter.SVF.Ar: Stream {
     }
 
 }
-public func filter(_ source: Stream, svf: (ω₀: some Publisher<(Int, Frequency), Never> & Sendable, quality: some Publisher<(Int, Float64), Never> & Sendable)) -> some Stream {
+public func filter(_ source: Stream, svf: (ω₀: some Signal<(Int, Frequency)>, quality: some Signal<(Int, Float64)>)) -> some Stream {
     Filter.SVF.Kr(source: source, cutoff: svf.ω₀, factor: svf.quality)
 }
-public func filter(_ source: Stream, svf: (ω₀: some Publisher<Frequency, Never>, quality: some Publisher<Float64, Never>)) -> some Stream {
+public func filter(_ source: Stream, svf: (ω₀: some Signal<Frequency>, quality: some Signal<Float64>)) -> some Stream {
     filter(source, svf: (svf.ω₀.repeat(count: source.count), svf.quality.repeat(count: source.count)))
 }
 public func filter(_ source: Stream, svf: (ω₀: Frequency, quality: Float64)) -> some Stream {

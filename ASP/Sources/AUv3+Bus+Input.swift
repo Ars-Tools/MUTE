@@ -20,7 +20,7 @@
 @preconcurrency import typealias AudioUnit.AURenderPullInputBlock
 @preconcurrency import let AudioUnit.kAudio_NoError
 @preconcurrency import let AudioUnit.kAudioUnitErr_FormatNotSupported
-@preconcurrency import typealias Combine.Publishers
+import Signal
 import typealias CoreMedia.CMTime
 import protocol DSP.Stream
 import typealias DSP.Instance
@@ -102,7 +102,7 @@ extension Input.Direct: DSP.Stream {
 	}
 	public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
 		let status = Atomic<Bool>(false)
-		let cancel = publisher(for: \.format, options: [.initial, .new]).map {
+		let cancel = kvoSignal(for: \.format, emitInitial: true).map {
 			CMTimeMultiplyByFloat64(interval, multiplier: $0.sampleRate) == 1
 		}.sink {
 			status.store($0, ordering: .releasing)
@@ -151,10 +151,10 @@ extension Input.WithConverter: DSP.Stream {
 			throw Error.unsupportedFormat
 		}
 		let syntax = Mutex<(AVAudioPCMBuffer, AVAudioConverter)>((.init(), .init()))
-		let cancel = Publishers.CombineLatest(publisher(for: \.format, options: [.initial, .new]),
-											  ownerAudioUnit.publisher(for: \.maximumFramesToRender, options: [.initial,.new]))
+		let cancel = kvoSignal(for: \.format, emitInitial: true)
+			.combineLatest(ownerAudioUnit.kvoSignal(for: \.maximumFramesToRender, emitInitial: true))
 			.map { ($0, AVAudioFrameCount(fma(.init($1), $0.sampleRate / target.sampleRate, 0.5))) }
-			.compactMap(AVAudioPCMBuffer.init(pcmFormat:frameCapacity:)).compactMap { source in
+			.compactMap { AVAudioPCMBuffer(pcmFormat: $0.0, frameCapacity: $0.1) }.compactMap { source in
 				AVAudioConverter(from: source.format, to: target).map { (source, $0) }
 			}.sink { b, c in
 				c.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_MinimumPhase

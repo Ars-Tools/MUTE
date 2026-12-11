@@ -4,12 +4,10 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
-@preconcurrency import typealias Combine.PassthroughSubject
 @preconcurrency import protocol Dispatch.DispatchSourceUserDataReplace
 @preconcurrency import typealias Dispatch.DispatchSource
 @preconcurrency import typealias Dispatch.dispatch_source_t
+import CLK
 import func CoreMedia.CMTimeMultiply
 import typealias Synchronization.Mutex
 import func KSP.edge_fall
@@ -19,7 +17,7 @@ extension Edge {
 		@usableFromInline
 		struct Xe {
 			@usableFromInline let signal: Stream
-			@usableFromInline let notify: PassthroughSubject<CMTime, Never>
+			@usableFromInline let notify: Relay<CMTime>
 		}
 	}
 }
@@ -66,14 +64,14 @@ extension Edge.Fall.Xe: Effect {
 		}
 	}
 }
-extension Edge.Fall.Xe: Publisher {
-	@usableFromInline typealias Output = CMTime
-	@usableFromInline typealias Failure = Never
+extension Edge.Fall.Xe: Signal {
+	@usableFromInline typealias Element = CMTime
 	@inlinable
-	func receive(subscriber: some Subscriber<Output, Failure>) {
-		notify.receive(subscriber: subscriber)
+	@discardableResult
+	func subscribe(_ yield: @escaping @Sendable (CMTime) -> Void) -> any CancellableToken {
+		notify.subscribe(yield)
 	}
 }
-public func edge(fall source: Stream) -> some Stream & Effect & Publisher<CMTime, Never> {
+public func edge(fall source: Stream) -> some Stream & Effect & Signal<CMTime> {
 	Edge.Fall.Xe(signal: source, notify: .init())
 }

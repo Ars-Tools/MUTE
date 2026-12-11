@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import func Layout.zip
@@ -20,7 +19,7 @@ import func KSP.comparison_le
 @usableFromInline
 enum GT {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: Signal
 		@inlinable
@@ -49,10 +48,10 @@ enum GT {
 		}
 	}
 }
-public func>(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func>(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	GT.Kr(lhs: lhs, rhs: rhs)
 }
-public func>(lhs: Stream, rhs: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func>(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs > rhs.repeat(count: lhs.count)
 }
 public func>(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -68,7 +67,7 @@ public func>(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum LT {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: Signal
 		@inlinable
@@ -97,10 +96,10 @@ enum LT {
 		}
 	}
 }
-public func<(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func<(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	LT.Kr(lhs: lhs, rhs: rhs)
 }
-public func<(lhs: Stream, rhs: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func<(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs < rhs.repeat(count: lhs.count)
 }
 public func<(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -116,7 +115,7 @@ public func<(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum GE {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: Signal
 		@inlinable
@@ -147,10 +146,10 @@ enum GE {
 		}
 	}
 }
-public func>=(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func>=(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	GE.Kr(lhs: lhs, rhs: rhs)
 }
-public func>=(lhs: Stream, rhs: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func>=(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs >= rhs.repeat(count: lhs.count)
 }
 public func>=(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
@@ -166,7 +165,7 @@ public func>=(lhs: Stream, rhs: Stream) -> some Stream {
 @usableFromInline
 enum LE {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable>: OperatorBinary.LHSRaw {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
 		@usableFromInline let lhs: Stream
 		@usableFromInline let rhs: Signal
 		@inlinable
@@ -195,10 +194,10 @@ enum LE {
 		}
 	}
 }
-public func<=(lhs: Stream, rhs: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func<=(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
 	LE.Kr(lhs: lhs, rhs: rhs)
 }
-public func<=(lhs: Stream, rhs: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func<=(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
 	lhs <= rhs.repeat(count: lhs.count)
 }
 public func<=(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {

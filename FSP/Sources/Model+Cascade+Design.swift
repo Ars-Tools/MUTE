@@ -4,10 +4,7 @@
 //
 //  Created by Kota on 10/7/26.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.AnyPublisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import protocol Accelerate.AccelerateBuffer
 import typealias Accelerate.vDSP
 import typealias Accelerate.vForce
@@ -27,7 +24,7 @@ extension Model.Cascade {
         let rawValue: Array<Section>
         public struct Section: Sendable {
             @usableFromInline
-            let closure: @Sendable (CMTime) -> AnyPublisher<Model.Biquad, Never>
+            let closure: @Sendable (CMTime) -> AnySignal<Model.Biquad>
         }
     }
     public struct Ar {
@@ -46,16 +43,16 @@ extension Model.Cascade {
 // MARK: Kr
 extension Model.Cascade.Rn: Filter.BiquadSeries {
     public typealias BiquadSeriesCollection = CollectionOfOne<(b: SIMD3<Float64>, a: SIMD3<Float64>)>
-    public typealias BiquadSeriesCoefficients = Publishers.MergeMany<Publishers.Map<AnyPublisher<Model.Biquad, Never>, (Range<Int>, BiquadSeriesCollection)>>
+    public typealias BiquadSeriesCoefficients = MergeSignal<(Range<Int>, BiquadSeriesCollection)>
     public typealias A = Array<Float64>
     public typealias B = Array<Float64>
     public typealias Scalar = Float64
     @inlinable
     public func coefficients(for Tₛ: CMTime) -> BiquadSeriesCoefficients {
-        Publishers.MergeMany(
+        MergeSignal(
             rawValue.enumerated().map {
                 let range = Range<Int>($0...$0)
-                return $1.closure(Tₛ).map { (range, CollectionOfOne(($0.b, $0.a))) }
+                return $1.closure(Tₛ).map { (range, BiquadSeriesCollection((b: $0.b, a: $0.a))) }
             }
         )
     }
@@ -87,977 +84,977 @@ extension Model.Cascade.Ar: DSP.Stream {
 // MARK: BPF
 extension Model.Cascade.Rn.Section {
     public static func bpf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, Q)
+        let latest = CombineLatest2Signal(ω₀, Q)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.BPF(ω₀: $0.increment(for: Tₛ), Q: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func bpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64
     ) -> Self {
-        bpf(ω₀: ω₀, Q: Just(Q))
+        bpf(ω₀: ω₀, Q: JustSignal(Q))
     }
     @inlinable
     public static func bpf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>
+        Q: some Signal<Float64>
     ) -> Self {
-        bpf(ω₀: Just(ω₀), Q: Q)
+        bpf(ω₀: JustSignal(ω₀), Q: Q)
     }
     @inlinable
     public static func bpf(
         ω₀: Frequency,
         Q: Float64
     ) -> Self {
-        bpf(ω₀: Just(ω₀), Q: Just(Q))
+        bpf(ω₀: JustSignal(ω₀), Q: JustSignal(Q))
     }
     public static func bpf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, BW)
+        let latest = CombineLatest2Signal(ω₀, BW)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.BPF(ω₀: $0.increment(for: Tₛ), BW: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func bpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64
     ) -> Self {
-        bpf(ω₀: ω₀, BW: Just(BW))
+        bpf(ω₀: ω₀, BW: JustSignal(BW))
     }
     @inlinable
     public static func bpf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>
+        BW: some Signal<Float64>
     ) -> Self {
-        bpf(ω₀: Just(ω₀), BW: BW)
+        bpf(ω₀: JustSignal(ω₀), BW: BW)
     }
     @inlinable
     public static func bpf(
         ω₀: Frequency,
         BW: Float64
     ) -> Self {
-        bpf(ω₀: Just(ω₀), BW: Just(BW))
+        bpf(ω₀: JustSignal(ω₀), BW: JustSignal(BW))
     }
 }
 // MARK: LPF
 extension Model.Cascade.Rn.Section { // Kr
     public static func lpf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, Q)
+        let latest = CombineLatest2Signal(ω₀, Q)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.LPF(ω₀: $0.increment(for: Tₛ), Q: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func lpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64
     ) -> Self {
-        lpf(ω₀: ω₀, Q: Just(Q))
+        lpf(ω₀: ω₀, Q: JustSignal(Q))
     }
     @inlinable
     public static func lpf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>
+        Q: some Signal<Float64>
     ) -> Self {
-        lpf(ω₀: Just(ω₀), Q: Q)
+        lpf(ω₀: JustSignal(ω₀), Q: Q)
     }
     @inlinable
     public static func lpf(
         ω₀: Frequency,
         Q: Float64
     ) -> Self {
-        lpf(ω₀: Just(ω₀), Q: Just(Q))
+        lpf(ω₀: JustSignal(ω₀), Q: JustSignal(Q))
     }
     public static func lpf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, BW)
+        let latest = CombineLatest2Signal(ω₀, BW)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.LPF(ω₀: $0.increment(for: Tₛ), BW: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func lpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64
     ) -> Self {
-        lpf(ω₀: ω₀, BW: Just(BW))
+        lpf(ω₀: ω₀, BW: JustSignal(BW))
     }
     @inlinable
     public static func lpf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>
+        BW: some Signal<Float64>
     ) -> Self {
-        lpf(ω₀: Just(ω₀), BW: BW)
+        lpf(ω₀: JustSignal(ω₀), BW: BW)
     }
     @inlinable
     public static func lpf(
         ω₀: Frequency,
         BW: Float64
     ) -> Self {
-        lpf(ω₀: Just(ω₀), BW: Just(BW))
+        lpf(ω₀: JustSignal(ω₀), BW: JustSignal(BW))
     }
 }
 // MARK: HPF
 extension Model.Cascade.Rn.Section {
     public static func hpf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, Q)
+        let latest = CombineLatest2Signal(ω₀, Q)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.HPF(ω₀: $0.increment(for: Tₛ), Q: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func hpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64
     ) -> Self {
-        hpf(ω₀: ω₀, Q: Just(Q))
+        hpf(ω₀: ω₀, Q: JustSignal(Q))
     }
     @inlinable
     public static func hpf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>
+        Q: some Signal<Float64>
     ) -> Self {
-        hpf(ω₀: Just(ω₀), Q: Q)
+        hpf(ω₀: JustSignal(ω₀), Q: Q)
     }
     @inlinable
     public static func hpf(
         ω₀: Frequency,
         Q: Float64
     ) -> Self {
-        hpf(ω₀: Just(ω₀), Q: Just(Q))
+        hpf(ω₀: JustSignal(ω₀), Q: JustSignal(Q))
     }
     public static func hpf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, BW)
+        let latest = CombineLatest2Signal(ω₀, BW)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.HPF(ω₀: $0.increment(for: Tₛ), BW: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func hpf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64
     ) -> Self {
-        hpf(ω₀: ω₀, BW: Just(BW))
+        hpf(ω₀: ω₀, BW: JustSignal(BW))
     }
     @inlinable
     public static func hpf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>
+        BW: some Signal<Float64>
     ) -> Self {
-        hpf(ω₀: Just(ω₀), BW: BW)
+        hpf(ω₀: JustSignal(ω₀), BW: BW)
     }
     @inlinable
     public static func hpf(
         ω₀: Frequency,
         BW: Float64
     ) -> Self {
-        hpf(ω₀: Just(ω₀), BW: Just(BW))
+        hpf(ω₀: JustSignal(ω₀), BW: JustSignal(BW))
     }
 }
 // MARK: APF
 extension Model.Cascade.Rn.Section {
     public static func apf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, Q)
+        let latest = CombineLatest2Signal(ω₀, Q)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.APF(ω₀: $0.increment(for: Tₛ), Q: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func apf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64
     ) -> Self {
-        apf(ω₀: ω₀, Q: Just(Q))
+        apf(ω₀: ω₀, Q: JustSignal(Q))
     }
     @inlinable
     public static func apf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>
+        Q: some Signal<Float64>
     ) -> Self {
-        apf(ω₀: Just(ω₀), Q: Q)
+        apf(ω₀: JustSignal(ω₀), Q: Q)
     }
     @inlinable
     public static func apf(
         ω₀: Frequency,
         Q: Float64
     ) -> Self {
-        apf(ω₀: Just(ω₀), Q: Just(Q))
+        apf(ω₀: JustSignal(ω₀), Q: JustSignal(Q))
     }
     public static func apf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, BW)
+        let latest = CombineLatest2Signal(ω₀, BW)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.APF(ω₀: $0.increment(for: Tₛ), BW: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func apf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64
     ) -> Self {
-        apf(ω₀: ω₀, BW: Just(BW))
+        apf(ω₀: ω₀, BW: JustSignal(BW))
     }
     @inlinable
     public static func apf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>
+        BW: some Signal<Float64>
     ) -> Self {
-        apf(ω₀: Just(ω₀), BW: BW)
+        apf(ω₀: JustSignal(ω₀), BW: BW)
     }
     @inlinable
     public static func apf(
         ω₀: Frequency,
         BW: Float64
     ) -> Self {
-        apf(ω₀: Just(ω₀), BW: Just(BW))
+        apf(ω₀: JustSignal(ω₀), BW: JustSignal(BW))
     }
 }
 // MARK: BSF
 extension Model.Cascade.Rn.Section {
     public static func bsf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, Q)
+        let latest = CombineLatest2Signal(ω₀, Q)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.BSF(ω₀: $0.increment(for: Tₛ), Q: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func bsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64
     ) -> Self {
-        bsf(ω₀: ω₀, Q: Just(Q))
+        bsf(ω₀: ω₀, Q: JustSignal(Q))
     }
     @inlinable
     public static func bsf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>
+        Q: some Signal<Float64>
     ) -> Self {
-        bsf(ω₀: Just(ω₀), Q: Q)
+        bsf(ω₀: JustSignal(ω₀), Q: Q)
     }
     @inlinable
     public static func bsf(
         ω₀: Frequency,
         Q: Float64
     ) -> Self {
-        bsf(ω₀: Just(ω₀), Q: Just(Q))
+        bsf(ω₀: JustSignal(ω₀), Q: JustSignal(Q))
     }
     public static func bsf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest(ω₀, BW)
+        let latest = CombineLatest2Signal(ω₀, BW)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.BSF(ω₀: $0.increment(for: Tₛ), BW: $1)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func bsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64
     ) -> Self {
-        bsf(ω₀: ω₀, BW: Just(BW))
+        bsf(ω₀: ω₀, BW: JustSignal(BW))
     }
     @inlinable
     public static func bsf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>
+        BW: some Signal<Float64>
     ) -> Self {
-        bsf(ω₀: Just(ω₀), BW: BW)
+        bsf(ω₀: JustSignal(ω₀), BW: BW)
     }
     @inlinable
     public static func bsf(
         ω₀: Frequency,
         BW: Float64
     ) -> Self {
-        bsf(ω₀: Just(ω₀), BW: Just(BW))
+        bsf(ω₀: JustSignal(ω₀), BW: JustSignal(BW))
     }
 }
 // MARK: LSF
 extension Model.Cascade.Rn.Section {
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, Q, dB)
+        let latest = CombineLatest3Signal(ω₀, Q, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.LSF(ω₀: $0.increment(for: Tₛ), Q: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, Q: Q, dB: Just(dB))
+        lsf(ω₀: ω₀, Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: ω₀, Q: Just(Q), dB: dB)
+        lsf(ω₀: ω₀, Q: JustSignal(Q), dB: dB)
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, Q: Just(Q), dB: Just(dB))
+        lsf(ω₀: ω₀, Q: JustSignal(Q), dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: Just(ω₀), Q: Q, dB: dB)
+        lsf(ω₀: JustSignal(ω₀), Q: Q, dB: dB)
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), Q: Q, dB: Just(dB))
-    }
-    @inlinable
-    public static func lsf(
-        ω₀: Frequency,
-        Q: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        lsf(ω₀: Just(ω₀), Q: Just(Q), dB: dB)
+        lsf(ω₀: JustSignal(ω₀), Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
         Q: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        lsf(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: dB)
+    }
+    @inlinable
+    public static func lsf(
+        ω₀: Frequency,
+        Q: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), Q: Just(Q), dB: Just(dB))
+        lsf(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: JustSignal(dB))
     }
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, BW, dB)
+        let latest = CombineLatest3Signal(ω₀, BW, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.LSF(ω₀: $0.increment(for: Tₛ), BW: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, BW: BW, dB: Just(dB))
+        lsf(ω₀: ω₀, BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: ω₀, BW: Just(BW), dB: dB)
+        lsf(ω₀: ω₀, BW: JustSignal(BW), dB: dB)
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, BW: Just(BW), dB: Just(dB))
+        lsf(ω₀: ω₀, BW: JustSignal(BW), dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: Just(ω₀), BW: BW, dB: dB)
+        lsf(ω₀: JustSignal(ω₀), BW: BW, dB: dB)
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), BW: BW, dB: Just(dB))
-    }
-    @inlinable
-    public static func lsf(
-        ω₀: Frequency,
-        BW: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        lsf(ω₀: Just(ω₀), BW: Just(BW), dB: dB)
+        lsf(ω₀: JustSignal(ω₀), BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
         BW: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        lsf(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: dB)
+    }
+    @inlinable
+    public static func lsf(
+        ω₀: Frequency,
+        BW: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), BW: Just(BW), dB: Just(dB))
+        lsf(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: JustSignal(dB))
     }
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, S, dB)
+        let latest = CombineLatest3Signal(ω₀, S, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.LSF(ω₀: $0.increment(for: Tₛ), S: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, S: S, dB: Just(dB))
+        lsf(ω₀: ω₀, S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: ω₀, S: Just(S), dB: dB)
+        lsf(ω₀: ω₀, S: JustSignal(S), dB: dB)
     }
     @inlinable
     public static func lsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: ω₀, S: Just(S), dB: Just(dB))
+        lsf(ω₀: ω₀, S: JustSignal(S), dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        lsf(ω₀: Just(ω₀), S: S, dB: dB)
+        lsf(ω₀: JustSignal(ω₀), S: S, dB: dB)
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), S: S, dB: Just(dB))
-    }
-    @inlinable
-    public static func lsf(
-        ω₀: Frequency,
-        S: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        lsf(ω₀: Just(ω₀), S: Just(S), dB: dB)
+        lsf(ω₀: JustSignal(ω₀), S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func lsf(
         ω₀: Frequency,
         S: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        lsf(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: dB)
+    }
+    @inlinable
+    public static func lsf(
+        ω₀: Frequency,
+        S: Float64,
         dB: Float64
     ) -> Self {
-        lsf(ω₀: Just(ω₀), S: Just(S), dB: Just(dB))
+        lsf(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: JustSignal(dB))
     }
 }
 // MARK: HSF
 extension Model.Cascade.Rn.Section {
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, Q, dB)
+        let latest = CombineLatest3Signal(ω₀, Q, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.HSF(ω₀: $0.increment(for: Tₛ), Q: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, Q: Q, dB: Just(dB))
+        hsf(ω₀: ω₀, Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: ω₀, Q: Just(Q), dB: dB)
+        hsf(ω₀: ω₀, Q: JustSignal(Q), dB: dB)
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, Q: Just(Q), dB: Just(dB))
+        hsf(ω₀: ω₀, Q: JustSignal(Q), dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: Just(ω₀), Q: Q, dB: dB)
+        hsf(ω₀: JustSignal(ω₀), Q: Q, dB: dB)
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), Q: Q, dB: Just(dB))
-    }
-    @inlinable
-    public static func hsf(
-        ω₀: Frequency,
-        Q: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        hsf(ω₀: Just(ω₀), Q: Just(Q), dB: dB)
+        hsf(ω₀: JustSignal(ω₀), Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
         Q: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        hsf(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: dB)
+    }
+    @inlinable
+    public static func hsf(
+        ω₀: Frequency,
+        Q: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), Q: Just(Q), dB: Just(dB))
+        hsf(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: JustSignal(dB))
     }
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, BW, dB)
+        let latest = CombineLatest3Signal(ω₀, BW, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.HSF(ω₀: $0.increment(for: Tₛ), BW: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, BW: BW, dB: Just(dB))
+        hsf(ω₀: ω₀, BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: ω₀, BW: Just(BW), dB: dB)
+        hsf(ω₀: ω₀, BW: JustSignal(BW), dB: dB)
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, BW: Just(BW), dB: Just(dB))
+        hsf(ω₀: ω₀, BW: JustSignal(BW), dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: Just(ω₀), BW: BW, dB: dB)
+        hsf(ω₀: JustSignal(ω₀), BW: BW, dB: dB)
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), BW: BW, dB: Just(dB))
-    }
-    @inlinable
-    public static func hsf(
-        ω₀: Frequency,
-        BW: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        hsf(ω₀: Just(ω₀), BW: Just(BW), dB: dB)
+        hsf(ω₀: JustSignal(ω₀), BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
         BW: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        hsf(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: dB)
+    }
+    @inlinable
+    public static func hsf(
+        ω₀: Frequency,
+        BW: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), BW: Just(BW), dB: Just(dB))
+        hsf(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: JustSignal(dB))
     }
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, S, dB)
+        let latest = CombineLatest3Signal(ω₀, S, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.HSF(ω₀: $0.increment(for: Tₛ), S: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, S: S, dB: Just(dB))
+        hsf(ω₀: ω₀, S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: ω₀, S: Just(S), dB: dB)
+        hsf(ω₀: ω₀, S: JustSignal(S), dB: dB)
     }
     @inlinable
     public static func hsf(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: ω₀, S: Just(S), dB: Just(dB))
+        hsf(ω₀: ω₀, S: JustSignal(S), dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        hsf(ω₀: Just(ω₀), S: S, dB: dB)
+        hsf(ω₀: JustSignal(ω₀), S: S, dB: dB)
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), S: S, dB: Just(dB))
-    }
-    @inlinable
-    public static func hsf(
-        ω₀: Frequency,
-        S: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        hsf(ω₀: Just(ω₀), S: Just(S), dB: dB)
+        hsf(ω₀: JustSignal(ω₀), S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func hsf(
         ω₀: Frequency,
         S: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        hsf(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: dB)
+    }
+    @inlinable
+    public static func hsf(
+        ω₀: Frequency,
+        S: Float64,
         dB: Float64
     ) -> Self {
-        hsf(ω₀: Just(ω₀), S: Just(S), dB: Just(dB))
+        hsf(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: JustSignal(dB))
     }
 }
 // MARK: PEQ
 extension Model.Cascade.Rn.Section {
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, Q, dB)
+        let latest = CombineLatest3Signal(ω₀, Q, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.PEQ(ω₀: $0.increment(for: Tₛ), Q: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        Q: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, Q: Q, dB: Just(dB))
+        peq(ω₀: ω₀, Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: ω₀, Q: Just(Q), dB: dB)
+        peq(ω₀: ω₀, Q: JustSignal(Q), dB: dB)
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         Q: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, Q: Just(Q), dB: Just(dB))
+        peq(ω₀: ω₀, Q: JustSignal(Q), dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        Q: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: Just(ω₀), Q: Q, dB: dB)
+        peq(ω₀: JustSignal(ω₀), Q: Q, dB: dB)
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        Q: some Publisher<Float64, Never>,
+        Q: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), Q: Q, dB: Just(dB))
-    }
-    @inlinable
-    public static func peq(
-        ω₀: Frequency,
-        Q: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        peq(ω₀: Just(ω₀), Q: Just(Q), dB: dB)
+        peq(ω₀: JustSignal(ω₀), Q: Q, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
         Q: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        peq(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: dB)
+    }
+    @inlinable
+    public static func peq(
+        ω₀: Frequency,
+        Q: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), Q: Just(Q), dB: Just(dB))
+        peq(ω₀: JustSignal(ω₀), Q: JustSignal(Q), dB: JustSignal(dB))
     }
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, BW, dB)
+        let latest = CombineLatest3Signal(ω₀, BW, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.PEQ(ω₀: $0.increment(for: Tₛ), BW: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        BW: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, BW: BW, dB: Just(dB))
+        peq(ω₀: ω₀, BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: ω₀, BW: Just(BW), dB: dB)
+        peq(ω₀: ω₀, BW: JustSignal(BW), dB: dB)
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         BW: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, BW: Just(BW), dB: Just(dB))
+        peq(ω₀: ω₀, BW: JustSignal(BW), dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        BW: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: Just(ω₀), BW: BW, dB: dB)
+        peq(ω₀: JustSignal(ω₀), BW: BW, dB: dB)
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        BW: some Publisher<Float64, Never>,
+        BW: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), BW: BW, dB: Just(dB))
-    }
-    @inlinable
-    public static func peq(
-        ω₀: Frequency,
-        BW: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        peq(ω₀: Just(ω₀), BW: Just(BW), dB: dB)
+        peq(ω₀: JustSignal(ω₀), BW: BW, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
         BW: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        peq(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: dB)
+    }
+    @inlinable
+    public static func peq(
+        ω₀: Frequency,
+        BW: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), BW: Just(BW), dB: Just(dB))
+        peq(ω₀: JustSignal(ω₀), BW: JustSignal(BW), dB: JustSignal(dB))
     }
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        let latest = Publishers.CombineLatest3(ω₀, S, dB)
+        let latest = CombineLatest3Signal(ω₀, S, dB)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.PEQ(ω₀: $0.increment(for: Tₛ), S: $1, dB: $2)
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
-        S: some Publisher<Float64, Never>,
+        ω₀: some Signal<Frequency>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, S: S, dB: Just(dB))
+        peq(ω₀: ω₀, S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
-        dB: some Publisher<Float64, Never>
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: ω₀, S: Just(S), dB: dB)
+        peq(ω₀: ω₀, S: JustSignal(S), dB: dB)
     }
     @inlinable
     public static func peq(
-        ω₀: some Publisher<Frequency, Never>,
+        ω₀: some Signal<Frequency>,
         S: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: ω₀, S: Just(S), dB: Just(dB))
+        peq(ω₀: ω₀, S: JustSignal(S), dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
-        dB: some Publisher<Float64, Never>
+        S: some Signal<Float64>,
+        dB: some Signal<Float64>
     ) -> Self {
-        peq(ω₀: Just(ω₀), S: S, dB: dB)
+        peq(ω₀: JustSignal(ω₀), S: S, dB: dB)
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
-        S: some Publisher<Float64, Never>,
+        S: some Signal<Float64>,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), S: S, dB: Just(dB))
-    }
-    @inlinable
-    public static func peq(
-        ω₀: Frequency,
-        S: Float64,
-        dB: some Publisher<Float64, Never>
-    ) -> Self {
-        peq(ω₀: Just(ω₀), S: Just(S), dB: dB)
+        peq(ω₀: JustSignal(ω₀), S: S, dB: JustSignal(dB))
     }
     @inlinable
     public static func peq(
         ω₀: Frequency,
         S: Float64,
+        dB: some Signal<Float64>
+    ) -> Self {
+        peq(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: dB)
+    }
+    @inlinable
+    public static func peq(
+        ω₀: Frequency,
+        S: Float64,
         dB: Float64
     ) -> Self {
-        peq(ω₀: Just(ω₀), S: Just(S), dB: Just(dB))
+        peq(ω₀: JustSignal(ω₀), S: JustSignal(S), dB: JustSignal(dB))
     }
 }
 // MARK: EMA
 extension Model.Cascade.Rn.Section {
     public static func ema(
-        dB attenuation: some Publisher<Float64, Never>,
-        in samples: some Publisher<DSP.Duration, Never>
+        dB attenuation: some Signal<Float64>,
+        in samples: some Signal<DSP.Duration>
     ) -> Self {
-        let latest = Publishers.CombineLatest(attenuation, samples)
+        let latest = CombineLatest2Signal(attenuation, samples)
         return.init { Tₛ in
             latest.map {
                 Model.Biquad.EMA(dB: $0, in: $1.samples(for: Tₛ))
-            }.eraseToAnyPublisher()
+            }.eraseToAnySignal()
         }
     }
 }
 // MARK: RAW
 extension Model.Cascade.Rn.Section {
     public static func raw(_ object: Model.Biquad) -> Self {
-        let raw = Just(object).eraseToAnyPublisher()
+        let raw = JustSignal(object).eraseToAnySignal()
         return.init { Tₛ in
             raw
         }

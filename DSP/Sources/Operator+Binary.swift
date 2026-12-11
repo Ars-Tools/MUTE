@@ -9,13 +9,12 @@ import typealias Synchronization.Mutex
 import func Layout.broadcast
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
-@preconcurrency import protocol Combine.Publisher
 @usableFromInline
 enum OperatorBinary {
 	@usableFromInline
 	protocol LHSRaw: Stream {
-		associatedtype Parameter
-		associatedtype Signal: Publisher<(Int, Parameter), Never>
+		associatedtype Parameter: Sendable
+		associatedtype Signal: SignalProtocol<(Int, Parameter)>
 		@inlinable
 		var lhs: Stream { get }
 		@inlinable
@@ -35,8 +34,8 @@ enum OperatorBinary {
 	}
 	@usableFromInline
 	protocol RHSRaw: Stream {
-		associatedtype Parameter
-		associatedtype Signal: Publisher<(Int, Parameter), Never>
+		associatedtype Parameter: Sendable
+		associatedtype Signal: SignalProtocol<(Int, Parameter)>
 		@inlinable
 		var lhs: Signal { get }
 		@inlinable

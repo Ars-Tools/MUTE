@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import func KSP.vvj0
 import func KSP.vvj1
 import func KSP.vvjn
@@ -59,7 +58,7 @@ public func j₁(_ stream: Stream) -> some Stream {
 @usableFromInline
 enum Jₙ {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Order), Never> & Sendable, Order: BinaryInteger> {
+	struct Kr<Signal: SignalProtocol<(Int, Order)>, Order: BinaryInteger & Sendable> {
 		@usableFromInline let operand: Stream
 		@usableFromInline let order: Signal
 	}
@@ -115,17 +114,17 @@ extension Jₙ.Kr: Stream {
 		}
 	}
 }
-public func jₙ(_ stream: Stream, order: some Publisher<(Int, some BinaryInteger), Never> & Sendable) -> some Stream {
+public func jₙ(_ stream: Stream, order: some Signal<(Int, some BinaryInteger & Sendable)>) -> some Stream {
 	Jₙ.Kr(operand: stream, order: order)
 }
-public func jₙ(_ stream: Stream, order: some Publisher<some BinaryInteger, Never>) -> some Stream {
+public func jₙ(_ stream: Stream, order: some Signal<some BinaryInteger & Sendable>) -> some Stream {
 	jₙ(stream, order: order.repeat(count: stream.count))
 }
 public func jₙ(_ stream: Stream, order: some Sequence<some BinaryInteger>) -> some Stream {
-	jₙ(stream, order: order.prefix(count: stream.count))
+	jₙ(stream, order: order.map(Int.init).prefix(count: stream.count))
 }
 public func jₙ(_ stream: Stream, order: some BinaryInteger) -> some Stream {
-	jₙ(stream, order: `repeat`(order, count: stream.count))
+	jₙ(stream, order: `repeat`(Int(order), count: stream.count))
 }
 // MARK Y₀
 @usableFromInline
@@ -169,7 +168,7 @@ public func y₁(_ stream: Stream) -> some Stream {
 @usableFromInline
 enum Yₙ {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Order), Never> & Sendable, Order: BinaryInteger> {
+	struct Kr<Signal: SignalProtocol<(Int, Order)>, Order: BinaryInteger & Sendable> {
 		@usableFromInline let operand: Stream
 		@usableFromInline let order: Signal
 	}
@@ -225,17 +224,17 @@ extension Yₙ.Kr: Stream {
 		}
 	}
 }
-public func yₙ(_ stream: Stream, order: some Publisher<(Int, some BinaryInteger), Never> & Sendable) -> some Stream {
+public func yₙ(_ stream: Stream, order: some Signal<(Int, some BinaryInteger & Sendable)>) -> some Stream {
 	Yₙ.Kr(operand: stream, order: order)
 }
-public func yₙ(_ stream: Stream, order: some Publisher<some BinaryInteger, Never>) -> some Stream {
+public func yₙ(_ stream: Stream, order: some Signal<some BinaryInteger & Sendable>) -> some Stream {
 	yₙ(stream, order: order.repeat(count: stream.count))
 }
 public func yₙ(_ stream: Stream, order: some Sequence<some BinaryInteger>) -> some Stream {
-	yₙ(stream, order: order.prefix(count: stream.count))
+	yₙ(stream, order: order.map(Int.init).prefix(count: stream.count))
 }
 public func yₙ(_ stream: Stream, order: some BinaryInteger) -> some Stream {
-	yₙ(stream, order: `repeat`(order, count: stream.count))
+	yₙ(stream, order: `repeat`(Int(order), count: stream.count))
 }
 // MARK: ERF
 @usableFromInline

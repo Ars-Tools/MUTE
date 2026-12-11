@@ -7,11 +7,10 @@
 import typealias Accelerate.vDSP
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
-@preconcurrency import Combine
 @usableFromInline
 enum Const {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
 		@usableFromInline let signal: Signal
 		@usableFromInline let count: Int
 	}
@@ -58,17 +57,17 @@ extension Const.Kr: Stream {
 		}
 	}
 }
-public func const(_ signal: some Publisher<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
+public func const(_ signal: some Signal<(Int, Float64)>, count: Int) -> some Stream {
 	Const.Kr(signal: signal, count: count)
 }
-public func const(_ signal: some Publisher<Float64, Never>) -> some Stream {
+public func const(_ signal: some Signal<Float64>) -> some Stream {
 	const(signal.map{(0, $0)}, count: 1)
 }
 //public func const(_ stream: some AsyncSequence<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
-//	const(stream.publisher, count: count)
+//	const(stream.signal, count: count)
 //}
 //public func const(_ stream: some AsyncSequence<Float64, Never> & Sendable) -> some Stream {
-//	const(stream.publisher)
+//	const(stream.signal)
 //}
 public func const(_ array: some Sequence<Float64>, count: Int) -> some Stream {
 	const(array.prefix(count: count), count: count)

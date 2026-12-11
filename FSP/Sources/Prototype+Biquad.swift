@@ -20,10 +20,10 @@
 //import func KSP.biquad_filter_destroy
 //import func KSP.biquad_filter_active
 //import simd
-//@preconcurrency import protocol Combine.Publisher
+//import Signal
 //extension Prototype {
 //	@usableFromInline
-//	struct Kr<Signal: Publisher<(Int, Frequency), Never> & Sendable> {
+//	struct Kr<Signal: SignalProtocol<(Int, Frequency)>> {
 //		@usableFromInline let x₀: Stream
 //		@usableFromInline let ω₀: Signal
 //		@usableFromInline let H₁: Array<(SIMD2<Float64>, SIMD2<Float64>)>
@@ -196,16 +196,16 @@
 //		}
 //	}
 //}
-//public func filter(_ source: Stream, alt ω₀: some Publisher<(Int, Frequency), Never> & Sendable, Hₛ: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some Stream {
+//public func filter(_ source: Stream, alt ω₀: some Signal<(Int, Frequency)>, Hₛ: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some Stream {
 //	Prototype.Kr(x₀: source, ω₀: ω₀, H₁: .init(), H₂: .init(Hₛ))
 //}
-//public func filter(_ source: Stream, alt ω₀: some Publisher<(Int, Frequency), Never> & Sendable, Hₛ: (SIMD3<Float64>, SIMD3<Float64>)...) -> some Stream {
+//public func filter(_ source: Stream, alt ω₀: some Signal<(Int, Frequency)>, Hₛ: (SIMD3<Float64>, SIMD3<Float64>)...) -> some Stream {
 //	Prototype.Kr(x₀: source, ω₀: ω₀, H₁: .init(), H₂: Hₛ)
 //}
-//public func filter(_ source: Stream, alt ω₀: some Publisher<Frequency, Never>, Hₛ: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some Stream {
+//public func filter(_ source: Stream, alt ω₀: some Signal<Frequency>, Hₛ: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some Stream {
 //	Prototype.Kr(x₀: source, ω₀: ω₀.repeat(count: source.count), H₁: .init(), H₂: .init(Hₛ))
 //}
-//public func filter(_ source: Stream, alt ω₀: some Publisher<Frequency, Never>, Hₛ: (SIMD3<Float64>, SIMD3<Float64>)...) -> some Stream {
+//public func filter(_ source: Stream, alt ω₀: some Signal<Frequency>, Hₛ: (SIMD3<Float64>, SIMD3<Float64>)...) -> some Stream {
 //	Prototype.Kr(x₀: source, ω₀: ω₀.repeat(count: source.count), H₁: .init(), H₂: Hₛ)
 //}
 //public func filter(_ source: Stream, alt ω₀: some Sequence<Frequency>, Hₛ: some Sequence<(SIMD3<Float64>, SIMD3<Float64>)>) -> some Stream {

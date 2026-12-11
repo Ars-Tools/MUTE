@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 @preconcurrency import protocol Dispatch.DispatchSourceUserDataReplace
 @preconcurrency import typealias Dispatch.DispatchQueue
 @preconcurrency import typealias Dispatch.DispatchSource
@@ -13,13 +12,13 @@ import typealias Synchronization.Mutex
 import typealias Accelerate.vDSP
 import func Darwin.fma
 public enum Line {
-	public enum Anchor {
+	public enum Anchor: @unchecked Sendable {
 		case ramp(position: Float64, duration: Duration, quantise: Duration)
 		case hold(duration: Duration, quantise: Duration)
 		case note(DispatchSourceUserDataReplace)
 	}
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Output), Never> & Sendable, Output: Sequence<Anchor>> {
+	struct Kr<Signal: SignalProtocol<(Int, Output)>, Output: Sequence<Anchor> & Sendable> {
 		@usableFromInline let order: Signal
 		@usableFromInline let count: Int
 	}
@@ -167,21 +166,21 @@ extension Line.Anchor {
 		self = .note(source)
 	}
 }
-public func line(order: some Publisher<(Int, some Sequence<Line.Anchor>), Never> & Sendable, count: Int) -> some Stream {
+public func line(order: some Signal<(Int, some Sequence<Line.Anchor> & Sendable)>, count: Int) -> some Stream {
 	Line.Kr(order: order, count: count)
 }
-public func line(order: some Publisher<some Sequence<Line.Anchor>, Never>, count: Int = 1) -> some Stream {
+public func line(order: some Signal<some Sequence<Line.Anchor> & Sendable>, count: Int = 1) -> some Stream {
 	Line.Kr(order: order.repeat(count: count), count: count)
 }
 public func line<Command: Sequence<Line.Anchor>>(order: some Collection<Command>) -> some Stream {
-	Line.Kr(order: order.prefix(count: order.count), count: order.count)
+	Line.Kr(order: order.map(Array.init).prefix(count: order.count), count: order.count)
 }
 @_disfavoredOverload
 public func line<Command: Sequence<Line.Anchor>>(order: Command...) -> some Stream {
 	line(order: order)
 }
 public func line(order: some Sequence<Line.Anchor>, count: Int = 1) -> some Stream {
-	Line.Kr(order: `repeat`(order, count: count), count: count)
+	Line.Kr(order: `repeat`(Array(order), count: count), count: count)
 }
 @_disfavoredOverload
 public func line(order: Line.Anchor...) -> some Stream {

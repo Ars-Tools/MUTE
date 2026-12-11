@@ -4,9 +4,7 @@
 //
 //  Created by Kota on 7/18/R7.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subject
-@preconcurrency import typealias Combine.PassthroughSubject
+import Signal
 @preconcurrency import typealias CoreMIDI.MIDIUniversalMessage
 @preconcurrency import typealias CoreMIDI.MIDITimeStamp
 @preconcurrency import typealias CoreMIDI.MIDIEventList
@@ -35,8 +33,8 @@ extension Processor {
 		try process(msg: Buffer(msg: msg, as: `protocol`, at: timestamp))
 	}
 }
-public typealias Source = Combine.Publisher<(MIDITimeStamp, MIDIUniversalMessage), Never>
-public typealias Proxy = PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>
+public typealias Source = Signal<(MIDITimeStamp, MIDIUniversalMessage)>
+public typealias Proxy = Relay<(MIDITimeStamp, MIDIUniversalMessage)>
 @usableFromInline
 func sendMIDI1Chunk(_ payload: some Collection<UInt8>, at timestamp: MIDITimeStamp, to target: Proxy) {
     var fetch = payload[...]

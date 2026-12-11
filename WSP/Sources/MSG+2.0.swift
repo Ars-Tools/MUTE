@@ -5,7 +5,7 @@
 //  Created by Kota on 7/18/R7.
 //
 import CoreMIDI
-@preconcurrency import protocol Combine.Publisher
+import Signal
 public struct MSG_2_0: Codable, Sendable, BitwiseCopyable {
 	public let group: UInt8
 	public let channel: UInt8
@@ -146,7 +146,7 @@ extension MSG_2_0: MSG {
 }
 extension Source {
 	@inlinable
-	public var _2_0: some Combine.Publisher<(MIDITimeStamp, MSG_2_0), Failure> {
+	public var _2_0: some Signal<(MIDITimeStamp, MSG_2_0)> {
 		compactMap {
 			switch MSG_2_0(rawValue: $1) {
 			case.some(let msg):
@@ -157,7 +157,7 @@ extension Source {
 		}
 	}
 	@inlinable
-	public var noteIn_2_0: some Combine.Publisher<(MIDITimeStamp, UInt8, UInt8, UInt16), Never> {
+	public var noteIn_2_0: some Signal<(MIDITimeStamp, UInt8, UInt8, UInt16)> {
 		_2_0.compactMap {
 			switch $1.message {
 			case.noteOff(let number, let velocity, _, _):

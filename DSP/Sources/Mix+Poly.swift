@@ -4,8 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
 import typealias Accelerate.vDSP
 import func Layout.broadcast
 import Synchronization
@@ -16,7 +14,7 @@ enum Poly {
 		@usableFromInline let source: Source
 	}
 	@usableFromInline
-	struct Xe<Source: Publisher<Stream, Never>> {
+	struct Xe<Source: Signal<Stream>> {
 		@usableFromInline let source: Source
 	}
 }
@@ -51,7 +49,7 @@ extension Poly.He: Stream {
 		}
 	}
 }
-public func mix<Signal: Publisher<(Int, Output), Never>, Output>(poly output: Int, each signal: Signal, allocate: (Publishers.CompactMap<Signal, Output>) -> some Stream) -> some Stream {
+public func mix<S: Signal<(Int, Output)>, Output: Sendable>(poly output: Int, each signal: S, allocate: (CompactMapSignal<S, Output>) -> some Stream) -> some Stream {
 	Poly.He(source: repeatElement(signal, count: output).enumerated().map { idx, pub in
 		allocate(pub.compactMap {
 			idx == $0 ? .some($1) : .none
@@ -64,10 +62,10 @@ public func mix<Signal: Publisher<(Int, Output), Never>, Output>(poly output: In
 //		!contains(element)
 //	}
 //}
-public func mix<Q: Publisher<P, Never>, P: Publisher<O, Never>, O>(poly output: Int, each signal: Q, allocate: (Publishers.CompactMap<Publishers.FlatMap<Publishers.HandleEvents<Publishers.Map<P, (Int, O)>>, Q>, O>) -> some Stream) -> some Stream {
+public func mix<Q: Signal<P>, P: Signal<O>, O: Sendable>(poly output: Int, each signal: Q, allocate: (CompactMapSignal<FlatMapSignal<Q, HandleEventsSignal<MapSignal<P, (Int, O)>>>, O>) -> some Stream) -> some Stream {
 	let whole = Set(0..<output)
 	let alloc = Mutex<Set<Int>>(.init())
-	let signal = signal.flatMap(maxPublishers: .max(output)) {
+	let signal = signal.flatMap(maxConcurrent: output) {
 		let index = alloc.withLock {
 			let index = whole.subtracting($0).first ?? $0.count
 			$0.insert(index)
@@ -81,21 +79,19 @@ public func mix<Q: Publisher<P, Never>, P: Publisher<O, Never>, O>(poly output: 
 //				return.zero
 //			}
 		}
-		return $0.map { (index, $0) }.handleEvents(receiveCompletion: .some({ completion in
-			alloc.withLock {
-				$0.remove(index)
-			} as Void
-		}), receiveCancel: .some({
+		return $0.map { (index, $0) }.handleEvents(onCancel: .some({
 			alloc.withLock {
 				$0.remove(index)
 			} as Void
 		}))
-	} as Publishers.FlatMap<Publishers.HandleEvents<Publishers.Map<P, (Int, O)>>, Q>
+	} as FlatMapSignal<Q, HandleEventsSignal<MapSignal<P, (Int, O)>>>
 	return mix(poly: output, each: signal, allocate: allocate)
 }
-public func mix<Signal: Publisher<Output, Never>, Output>(poly output: some Collection<Signal>, allocate: (Signal) -> Stream) -> some Stream {
+public func mix<S: Signal<Output>, Output: Sendable>(poly output: some Collection<S>, allocate: (S) -> Stream) -> some Stream {
 	Poly.He(source: output.map(allocate))
 }
-public func mix<Signal: Sequence<Output>, Output>(poly output: Int, signal: Signal, allocate: (any Publisher<Output, Never>) -> some Stream) -> some Stream {
-	mix(poly: output, each: signal.prefix(count: output), allocate: allocate)
+public func mix<S: Sequence<Output>, Output: Sendable>(poly output: Int, signal: S, allocate: (AnySignal<Output>) -> some Stream) -> some Stream {
+	mix(poly: output, each: signal.prefix(count: output)) {
+		allocate($0.eraseToAnySignal())
+	}
 }

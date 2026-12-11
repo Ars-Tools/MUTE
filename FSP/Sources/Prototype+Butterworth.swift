@@ -7,8 +7,7 @@
 import func simd.__cospi
 import protocol DSP.Stream
 import protocol DSP.Frequency
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import os.log
 @inlinable // SOS
 func butterworth(lpf n: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<(SIMD3<Float64>, SIMD3<Float64>)>) {
@@ -61,12 +60,12 @@ func butterworth(apf n: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<
 	})
 }
 // LPF
-public func filter(_ source: Stream, lpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
 	let (H₁, H₂) = butterworth(lpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<Frequency, Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
     let (H₁, H₂) = butterworth(lpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -87,12 +86,12 @@ public func filter(_ source: Stream, lpf ω₀: Stream, butterworth order: Int) 
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HPF
-public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
 	let (H₁, H₂) = butterworth(hpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<Frequency, Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
     let (H₁, H₂) = butterworth(hpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -113,12 +112,12 @@ public func filter(_ source: Stream, hpf ω₀: Stream, butterwoth order: Int) -
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // BPF
-public func filter(_ source: Stream, bpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, bpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
 	let (H₁, H₂) = butterworth(bpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, bpf ω₀: some Publisher<Frequency, Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, bpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
     let (H₁, H₂) = butterworth(bpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -139,12 +138,12 @@ public func filter(_ source: Stream, bpf ω₀: Stream, butterwoth order: Int) -
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // APF
-public func filter(_ source: Stream, apf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, apf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
 	let (H₁, H₂) = butterworth(apf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, apf ω₀: some Publisher<Frequency, Never> & Sendable, butterworth order: Int) -> some Stream {
+public func filter(_ source: Stream, apf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
     let (H₁, H₂) = butterworth(apf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)

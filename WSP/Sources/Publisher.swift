@@ -5,7 +5,6 @@
 //  Created by Kota on 7/18/R7.
 //
 @preconcurrency import typealias CoreFoundation.CFString
-@preconcurrency import protocol Combine.Publisher
 @preconcurrency import typealias CoreMIDI.MIDIProtocolID
 @preconcurrency import typealias CoreMIDI.MIDITimeStamp
 @preconcurrency import typealias CoreMIDI.MIDIEventList

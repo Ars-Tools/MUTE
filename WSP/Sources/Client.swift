@@ -5,14 +5,12 @@
 //  Created by Kota on 7/4/R7.
 //
 @preconcurrency import CoreMIDI
-@preconcurrency import Combine
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
-@preconcurrency import typealias Combine.PassthroughSubject
+import class Foundation.ProcessInfo
+import Signal
 public final class Client: Entity {
+	public typealias Element = Notification
 	public typealias Output = Notification
-	public typealias Failure = Never
-	public enum Notification {
+	public enum Notification: Sendable {
 		case ioError(device: MIDIDeviceRef, status: OSStatus)
 		case add(parentType: MIDIObjectType, parent: MIDIObjectRef, childType: MIDIObjectType, child: MIDIObjectRef)
 		case remove(parentType: MIDIObjectType, parent: MIDIObjectRef, childType: MIDIObjectType, child: MIDIObjectRef)
@@ -22,14 +20,14 @@ public final class Client: Entity {
 		case thruConnectionsChanged
 	}
 	public let id: MIDIClientRef
-	@usableFromInline let tx: PassthroughSubject<Output, Failure>
+	@usableFromInline let tx: Relay<Notification>
 	@inlinable
 	public init(name: String) throws {
-		let rx = PassthroughSubject<Output, Failure>()
+		let rx = Relay<Notification>()
 		id = try withUnsafePointer(to: 0 as MIDIClientRef) {
 			switch MIDIClientCreate(name as CFString, {
 				guard let self = $1 else { return }
-				let sender = Unmanaged<PassthroughSubject<Notification, Never>>.fromOpaque(self).takeUnretainedValue()
+				let sender = Unmanaged<Relay<Notification>>.fromOpaque(self).takeUnretainedValue()
 				switch $0.pointer(to: \.messageID).unsafelyUnwrapped.pointee {
 				case.msgIOError:
 					$0.withMemoryRebound(to: MIDIIOErrorNotification.self, capacity: 1) {
@@ -78,10 +76,16 @@ public final class Client: Entity {
 		MIDIClientDispose(id)
 	}
 }
-extension Client: Combine.Publisher {
+extension Client: Signal {
 	@inlinable
-	public func receive(subscriber: some Combine.Subscriber<Notification, Never>) {
-		tx.receive(subscriber: subscriber)
+	@discardableResult
+	public func subscribe(_ yield: @escaping @Sendable (Notification) -> Void) -> any CancellableToken {
+		let token = tx.subscribe(yield)
+		return SubscriptionToken { [self] in
+			withExtendedLifetime(self) {
+				token.cancel()
+			}
+		}
 	}
 }
 extension Client {
@@ -90,8 +94,8 @@ extension Client {
 		(0..<MIDIGetNumberOfSources()).map(MIDIGetSource).map(EntityView.init(rawValue:))
 	}
 	@inlinable
-	public var Source: some Combine.Publisher<Set<EntityView>, Never> {
-		prepend(.setupChanged).scan(.init()) {
+	public var Source: some Signal<Set<EntityView>> {
+		JustSignal(Notification.setupChanged).merge(with: self).scan(.init()) {
 			switch $1 {
 			case.add(_, _, .source, let idx),.add(_, _, .externalSource, let idx):
 				$0.subtracting(CollectionOfOne(EntityView(rawValue: idx)))
@@ -109,8 +113,8 @@ extension Client {
 		(0..<MIDIGetNumberOfDestinations()).map(MIDIGetDestination).map(EntityView.init(rawValue:))
 	}
 	@inlinable
-	public var Target: some Combine.Publisher<Set<EntityView>, Never> {
-		prepend(.setupChanged).scan(.init()) {
+	public var Target: some Signal<Set<EntityView>> {
+		JustSignal(Notification.setupChanged).merge(with: self).scan(.init()) {
 			switch $1 {
 			case.add(_, _, .destination, let idx),.add(_, _, .externalDestination, let idx):
 				$0.subtracting(CollectionOfOne(EntityView(rawValue: idx)))

@@ -6,7 +6,7 @@
 //
 @preconcurrency import Metal
 @preconcurrency import MetalPerformanceShaders
-@preconcurrency import Combine
+import Signal
 @preconcurrency import CoreMedia.CMTime
 import Synchronization
 import Accelerate
@@ -15,7 +15,7 @@ import KSP
 @usableFromInline
 enum TextureTable {
     @usableFromInline
-    struct Kr<Index: Publisher<Int, Never> & Sendable>: Sendable {
+    struct Kr<Index: Signal<Int>>: Sendable {
         @usableFromInline let matrix: MPSMatrix
         @usableFromInline let tensor: MTLTensor
         @usableFromInline let index: Index

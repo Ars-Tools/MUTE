@@ -4,7 +4,6 @@
 //
 //  Created by CodingAssistant on 5/21/26.
 //
-@preconcurrency import protocol Combine.Publisher
 import protocol Accelerate.AccelerateBuffer
 import struct Synchronization.Mutex
 import func Layout.broadcast
@@ -14,7 +13,7 @@ import typealias Numerics.Complex128
 
 public enum SpectralFilter {
     @usableFromInline
-    struct Kr<Spectrum: AccelerateBuffer & Collection & Sendable, Updates: Publisher<(Int, Spectrum), Never> & Sendable> where Spectrum.Element == Complex128 {
+    struct Kr<Spectrum: AccelerateBuffer & Collection & Sendable, Updates: Signal<(Int, Spectrum)>> where Spectrum.Element == Complex128 {
         @usableFromInline let stream: Stream
         @usableFromInline let spectrum: Updates
         @usableFromInline let extent: SIMD2<Int>
@@ -133,12 +132,12 @@ extension SpectralFilter.Kr: Stream {
     }
 }
 
-public func filter<Spectrum, Updates>(_ source: Stream, spectrum: Updates, extent: SIMD2<Int>) -> some Stream where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128, Updates: Publisher<(Int, Spectrum), Never> & Sendable {
+public func filter<Spectrum, Updates>(_ source: Stream, spectrum: Updates, extent: SIMD2<Int>) -> some Stream where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128, Updates: Signal<(Int, Spectrum)> {
     SpectralFilter.Kr(stream: source, spectrum: spectrum, extent: extent)
 }
 
 public func filter<Spectra, Spectrum>(_ source: Stream, spectrum: Spectra, length: Int) -> some Stream where Spectra: Collection & Sendable, Spectra.Element == Spectrum, Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {
-    filter(source, spectrum: spectrum.enumerated().publisher.map(\.self), extent: .init(spectrum.count, length))
+    filter(source, spectrum: spectrum.prefix(count: spectrum.count), extent: .init(spectrum.count, length))
 }
 
 public func filter<Spectrum>(_ source: Stream, spectrum: Spectrum, length: Int) -> some Stream where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {

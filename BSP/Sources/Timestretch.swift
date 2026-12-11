@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 10/20/25.
 //
-@preconcurrency import protocol Combine.Publisher
 import Accelerate.vecLib
 import typealias CoreMedia.CMTime
 import protocol DSP.Stream

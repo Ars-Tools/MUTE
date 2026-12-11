@@ -12,7 +12,7 @@
 @preconcurrency import func CoreMIDI.MIDIOutputPortCreate
 @preconcurrency import func CoreMIDI.MIDIPortDispose
 @preconcurrency import func CoreMIDI.MIDISendEventList
-@preconcurrency import Combine
+import Signal
 import typealias Synchronization.Atomic
 public final class Transmitter: Instance {
 	public let id: MIDIPortRef

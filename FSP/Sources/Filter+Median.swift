@@ -12,7 +12,7 @@ import protocol DSP.Stream
 import typealias DSP.Filter
 import typealias DSP.Instance
 import typealias Auxiliary.Autorelease
-@preconcurrency import protocol Combine.Publisher
+import Signal
 extension Filter {
     @usableFromInline
     enum Median {

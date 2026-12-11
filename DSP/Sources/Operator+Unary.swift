@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/11/R7.
 //
-@preconcurrency import Combine
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Synchronization.Atomic
@@ -36,7 +35,7 @@ enum OperatorUnary {
 		@usableFromInline
 		protocol Raw: Stream {
 			associatedtype Parameter: Numeric & Sendable
-			associatedtype Signal: Publisher<(Int, Parameter), Never>
+			associatedtype Signal: SignalProtocol<(Int, Parameter)>
 			@inlinable
 			var operand: Stream { get }
 			@inlinable

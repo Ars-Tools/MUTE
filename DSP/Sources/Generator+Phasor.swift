@@ -9,11 +9,10 @@ import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
 import typealias Accelerate.vDSP
 import typealias Auxiliary.Autorelease
-@preconcurrency import Combine
 @usableFromInline
 enum Phasor {
 	@usableFromInline
-	struct Kr<Signal: Publisher<(Int, Frequency), Never> & Sendable> {
+	struct Kr<Signal: SignalProtocol<(Int, Frequency)>> {
 		@usableFromInline let freqs: Signal
 		@usableFromInline let count: Int
 	}
@@ -125,20 +124,20 @@ extension Phasor.Ar: Stream {
 		}
 	}
 }
-public func phasor(freqs: some Publisher<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {
+public func phasor(freqs: some Signal<(Int, Frequency)>, count: Int) -> some Stream {
 	Phasor.Kr(freqs: freqs, count: count)
 }
-public func phasor(freqs: some Publisher<Frequency, Never>) -> some Stream {
+public func phasor(freqs: some Signal<Frequency>) -> some Stream {
 	phasor(freqs: freqs.map{(0, $0)}, count: 1)
 }
 public func phasor(freqs: some AsyncSequence<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {
-	phasor(freqs: freqs.publisher, count: count)
+	phasor(freqs: freqs.signal, count: count)
 }
 public func phasor(freqs: some AsyncSequence<Frequency, Never> & Sendable) -> some Stream {
-	phasor(freqs: freqs.publisher)
+	phasor(freqs: freqs.signal)
 }
 public func phasor(freqs: some Collection<Frequency>) -> some Stream {
-	phasor(freqs: freqs.enumerated().publisher.map(\.self), count: freqs.count)
+	phasor(freqs: freqs.prefix(count: freqs.count), count: freqs.count)
 }
 @_disfavoredOverload
 public func phasor(freqs: Frequency...) -> some Stream {

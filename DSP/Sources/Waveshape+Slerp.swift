@@ -4,8 +4,6 @@
 //
 //  Created by Kota on 9/2/R7.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
 import typealias Numerics.Quaternion256
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
@@ -14,7 +12,7 @@ import func KSP.slerp_longest
 @usableFromInline
 enum Slerp {
 	@usableFromInline
-	struct Kr<S: Publisher<Quaternion256, Never> & Sendable, T: Publisher<Quaternion256, Never> & Sendable> {
+	struct Kr<S: Signal<Quaternion256>, T: Signal<Quaternion256>> {
 		@usableFromInline let s: S
 		@usableFromInline let t: T
 		@usableFromInline let phasor: Stream
@@ -52,9 +50,9 @@ extension Slerp.Kr: Stream {
 		}
 	}
 }
-public func slerp(phasor: Stream, s: some Publisher<Quaternion256, Never> & Sendable, t: some Publisher<Quaternion256, Never> & Sendable) -> some Stream {
+public func slerp(phasor: Stream, s: some Signal<Quaternion256>, t: some Signal<Quaternion256>) -> some Stream {
 	Slerp.Kr(s: s, t: t, phasor: phasor)
 }
 public func slerp(phasor: Stream, s: Quaternion256, t: Quaternion256) -> some Stream {
-    Slerp.Kr(s: Just(s), t: Just(t), phasor: phasor)
+    Slerp.Kr(s: JustSignal(s), t: JustSignal(t), phasor: phasor)
 }

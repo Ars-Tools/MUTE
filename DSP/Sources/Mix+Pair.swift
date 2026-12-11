@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import typealias Synchronization.Mutex
 import func Layout.broadcast
 import typealias Accelerate.vDSP
@@ -18,7 +17,7 @@ public enum Pair {
 		case trigonometric
 	}
 	@usableFromInline
-	struct Kr<Weight: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Kr<Weight: Signal<(Int, Float64)>> {
 		@usableFromInline let x: Stream
 		@usableFromInline let y: Stream
 		@usableFromInline let z: Weight
@@ -155,10 +154,10 @@ extension Pair.Kr: Stream {
 		}
 	}
 }
-public func mix(_ a: Stream, _ b: Stream, ratio z: some Publisher<(Int, Float64), Never> & Sendable, mode: Pair.Mode = .linear) -> some Stream {
+public func mix(_ a: Stream, _ b: Stream, ratio z: some Signal<(Int, Float64)>, mode: Pair.Mode = .linear) -> some Stream {
 	Pair.Kr(x: a, y: b, z: z, w: mode)
 }
-public func mix(_ a: Stream, _ b: Stream, ratio z: some Publisher<Float64, Never> & Sendable, mode: Pair.Mode = .linear) -> some Stream {
+public func mix(_ a: Stream, _ b: Stream, ratio z: some Signal<Float64>, mode: Pair.Mode = .linear) -> some Stream {
 	Pair.Kr(x: a, y: b, z: z.repeat(count: broadcast(x: a.count, y: b.count)), w: mode)
 }
 public func mix(_ a: Stream, _ b: Stream, ratio z: Float64, mode: Pair.Mode = .linear) -> some Stream {

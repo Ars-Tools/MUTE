@@ -10,7 +10,7 @@ import AVFoundation
 import ASP
 import DSP
 import FSP
-import Combine
+import Signal
 import Accelerate
 final class Gen: Universal {
 	
@@ -86,7 +86,7 @@ struct GenTest {
 //				.init(position: 400, duration: 0.7))
 //			let n = buffer(r)
 //			let m = buffer(fma(tri(freqs: 0.3, ratio: 0.95), 0.45, 0.5))
-//			let x = mix(poly: 6, each: [241.1, 333.2, 390.9, 439.5, 552.7, 580.3].enumerated().publisher.map(\.self)) {
+//			let x = mix(poly: 6, each: [241.1, 333.2, 390.9, 439.5, 552.7, 580.3].enumerated().map { ($0.offset, $0.element) }.signal) {
 //				filter(tri(freqs: $0, ratio: m), lpf: (n, const(1.8)))
 //			}
 //			let y = buffer(x.count, capacity: 3)

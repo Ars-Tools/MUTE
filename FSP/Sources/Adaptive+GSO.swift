@@ -12,11 +12,11 @@ import func KSP.gso_destroy
 import func KSP.gso_lambda
 import func KSP.gso_residual
 import typealias Auxiliary.Autorelease
-@preconcurrency import Combine
+import Signal
 @usableFromInline
 enum GSO {
     @usableFromInline
-	struct Residual<Signal: Publisher<Float64, Never> & Sendable> {
+	struct Residual<Signal: SignalProtocol<Float64>> {
         @usableFromInline let source: Stream
         @usableFromInline let signal: Signal
 	}
@@ -44,9 +44,9 @@ extension GSO.Residual: Stream {
 		}
 	}
 }
-public func orthogonalize(_ source: Stream, λ signal: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func orthogonalize(_ source: Stream, λ signal: some Signal<Float64>) -> some Stream {
 	GSO.Residual(source: source, signal: signal)
 }
 public func orthogonalize(_ source: Stream, λ: Float64) -> some Stream {
-	orthogonalize(source, λ: Just(λ))
+	orthogonalize(source, λ: JustSignal(λ))
 }

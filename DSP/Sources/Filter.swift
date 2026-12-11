@@ -5,15 +5,26 @@
 //  Created by Kota on 9/24/26.
 //
 @preconcurrency import protocol Accelerate.AccelerateBuffer
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.Just
+public protocol FilterScalar: Numeric, Sendable {}
+extension Float16: FilterScalar {}
+extension Float32: FilterScalar {}
+extension Float64: FilterScalar {}
+extension Int: FilterScalar {}
+extension Int8: FilterScalar {}
+extension Int16: FilterScalar {}
+extension Int32: FilterScalar {}
+extension Int64: FilterScalar {}
+extension UInt: FilterScalar {}
+extension UInt8: FilterScalar {}
+extension UInt16: FilterScalar {}
+extension UInt32: FilterScalar {}
+extension UInt64: FilterScalar {}
 public enum Filter {
     public protocol TransferFunction<Scalar>: Sendable {
-        associatedtype Scalar: Numeric
-        associatedtype A: AccelerateBuffer<Scalar> & RandomAccessCollection<Scalar> where A.Index == Int
-        associatedtype B: AccelerateBuffer<Scalar> & RandomAccessCollection<Scalar> where B.Index == Int
-        associatedtype TransferFunctionCoefficients: Publisher<(b: B, a: A), Never> & Sendable
+        associatedtype Scalar: Numeric & Sendable
+        associatedtype A: AccelerateBuffer<Scalar> & RandomAccessCollection<Scalar> & Sendable where A.Index == Int
+        associatedtype B: AccelerateBuffer<Scalar> & RandomAccessCollection<Scalar> & Sendable where B.Index == Int
+        associatedtype TransferFunctionCoefficients: Signal<(b: B, a: A)>
         @inlinable func coefficients(for Tₛ: CMTime) -> TransferFunctionCoefficients
         @inlinable var counts: SIMD2<Int> { get }
     }
@@ -25,14 +36,14 @@ extension CollectionOfOne: @retroactive AccelerateBuffer {
 }
 extension Filter {
     public protocol Kernel<Scalar>: TransferFunction where A == CollectionOfOne<Scalar> {
-        associatedtype KernelCoefficients: Publisher<B, Never> & Sendable
+        associatedtype KernelCoefficients: Signal<B>
         @inlinable func coefficient(for Tₛ: CMTime) -> KernelCoefficients
         var count: Int { get }
     }
 }
 extension Filter.Kernel {
     @inlinable
-    public func coefficients(for Tₛ: CMTime) -> Publishers.Map<KernelCoefficients, (b: B, a: A)> {
+    public func coefficients(for Tₛ: CMTime) -> MapSignal<KernelCoefficients, (b: B, a: A)> {
         coefficient(for: Tₛ).map {
             (b: $0, a: CollectionOfOne<Scalar>(1))
         }
@@ -42,19 +53,19 @@ extension Filter.Kernel {
         .init(count, 1)
     }
 }
-extension Array: Filter.TransferFunction & Filter.Kernel where Element: Numeric {
+extension Array: Filter.TransferFunction & Filter.Kernel where Element: FilterScalar {
     public typealias Scalar = Element
     public typealias B = Array<Scalar>
     @inlinable
-    public func coefficient(for Tₛ: CMTime) -> Just<B> {
-        Just(self)
+    public func coefficient(for Tₛ: CMTime) -> JustSignal<B> {
+        JustSignal(self)
     }
 }
-extension ArraySlice: Filter.TransferFunction & Filter.Kernel where Element: Numeric {
+extension ArraySlice: Filter.TransferFunction & Filter.Kernel where Element: FilterScalar {
     public typealias Scalar = Element
     public typealias B = ArraySlice<Scalar>
     @inlinable
-    public func coefficient(for Tₛ: CMTime) -> Just<B> {
-        Just(self)
+    public func coefficient(for Tₛ: CMTime) -> JustSignal<B> {
+        JustSignal(self)
     }
 }

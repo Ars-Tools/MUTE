@@ -5,11 +5,7 @@
 //  Created by Kota on 7/18/R7.
 //
 @preconcurrency import typealias CoreFoundation.CFString
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.PassthroughSubject
-@preconcurrency import typealias Combine.Empty
+import Signal
 @preconcurrency import typealias CoreMIDI.MIDIPortRef
 @preconcurrency import typealias CoreMIDI.MIDIProtocolID
 @preconcurrency import typealias CoreMIDI.MIDITimeStamp
@@ -29,7 +25,7 @@ public final class Subscriber: Instance {
 			let status = MIDIInputPortCreateWithProtocol(parent.id, name as CFString, version, .init(mutating: $0)) {
 				MIDIEventListForEachEvent($0, {
 					guard let target = $0 else { return }
-					Unmanaged<PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>>
+					Unmanaged<Relay<(MIDITimeStamp, MIDIUniversalMessage)>>
 						.fromOpaque(target)
 						.takeUnretainedValue()
 						.send(($1, $2))
@@ -50,19 +46,40 @@ public final class Subscriber: Instance {
 }
 extension Subscriber {
 	public typealias Output = (MIDITimeStamp, MIDIUniversalMessage)
-	public typealias Failure = Never
-	public func subscribe(from endpoint: MIDIEndpointRef) throws -> some Source {
-		let rx = PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>()
-		return switch MIDIPortConnectSource(id, endpoint, Unmanaged.passUnretained(rx).toOpaque()) {
-		case.zero:
-			rx.handleEvents(receiveCompletion: .some({ [self] completion in
-				MIDIPortDisconnectSource(id, endpoint)
-			}), receiveCancel: .some({ [self] in
-				MIDIPortDisconnectSource(id, endpoint)
-			}))
-		case let status:
-			throw Error.native(status)
+	@usableFromInline
+	final class Connection: Signal {
+		@usableFromInline typealias Element = Output
+		@usableFromInline let subscriber: Subscriber
+		@usableFromInline let endpoint: MIDIEndpointRef
+		@usableFromInline let rx: Relay<Output>
+		@usableFromInline
+		init(subscriber: Subscriber, endpoint: MIDIEndpointRef) throws {
+			let relay = Relay<Output>()
+			switch MIDIPortConnectSource(subscriber.id, endpoint, Unmanaged.passUnretained(relay).toOpaque()) {
+			case.zero:
+				self.subscriber = subscriber
+				self.endpoint = endpoint
+				self.rx = relay
+			case let status:
+				throw Error.native(status)
+			}
 		}
+		deinit {
+			MIDIPortDisconnectSource(subscriber.id, endpoint)
+		}
+		@usableFromInline
+		@discardableResult
+		func subscribe(_ yield: @escaping @Sendable (Output) -> Void) -> any CancellableToken {
+			let token = rx.subscribe(yield)
+			return SubscriptionToken { [self] in
+				withExtendedLifetime(self) {
+					token.cancel()
+				}
+			}
+		}
+	}
+	public func subscribe(from endpoint: MIDIEndpointRef) throws -> some Source {
+		try Connection(subscriber: self, endpoint: endpoint)
 	}
 }
 extension Subscriber {
@@ -72,9 +89,11 @@ extension Subscriber {
 				$0.first { $0.displayName == displayName }
 			}
 			.removeDuplicates()
-			.compactMap { [self] in
-				try?$0.map(\.id).map(subscribe(from:))
+			.switchLatest { [self] entity -> AnySignal<Output> in
+				guard let endpoint = entity?.id, let source = try? subscribe(from: endpoint) else {
+					return EmptySignal().eraseToAnySignal()
+				}
+				return source.eraseToAnySignal()
 			}
-			.switchToLatest()
 	}
 }

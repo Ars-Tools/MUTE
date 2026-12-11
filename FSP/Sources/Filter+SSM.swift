@@ -4,11 +4,7 @@
 //
 //  Created by Kota on 10/8/26.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
-@preconcurrency import typealias Combine.Just
-@preconcurrency import typealias Combine.Future
-@preconcurrency import typealias Combine.AnyCancellable
+import Signal
 import func Layout.broadcast
 import protocol Dense.Matrix
 import typealias CoreMedia.CMTime
@@ -29,10 +25,10 @@ extension Filter {
     enum StateSparse {
         @usableFromInline
         struct Kr<
-            A: Publisher<((Int, Int), Float64), Never> & Sendable,
-            B: Publisher<((Int, Int), Float64), Never> & Sendable,
-            C: Publisher<((Int, Int), Float64), Never> & Sendable,
-            D: Publisher<((Int, Int), Float64), Never> & Sendable>: Sendable {
+            A: Signal<((Int, Int), Float64)>,
+            B: Signal<((Int, Int), Float64)>,
+            C: Signal<((Int, Int), Float64)>,
+            D: Signal<((Int, Int), Float64)>>: Sendable {
             @usableFromInline let input: Stream
             @usableFromInline let state: Int
             @usableFromInline let count: Int
@@ -49,39 +45,39 @@ extension Filter.StateSparse.Kr: Stream {
         let kernel = try input(interval: interval, capacity: capacity, instance: &instance)
         let source = input.count
         let object = Autorelease.Object(object: ssm_filter_create(input.count, count, state)) { ssm_filter_destroy($0) }
-        var cancel = Set<AnyCancellable>()
-        a.sink {
+        let cancel = SubscriptionBag()
+        cancel.insert(a.sink {
             switch $0 {
             case (0..<ssm_filter_state(object.reference), 0..<ssm_filter_state(object.reference)):
                 ssm_filter_set(object.reference, .A, $0.0, $0.1, $1)
             default:
                 break
             }
-        }.store(in: &cancel)
-        b.sink {
+        })
+        cancel.insert(b.sink {
             switch $0 {
             case (0..<ssm_filter_state(object.reference), 0..<ssm_filter_input(object.reference)):
                 ssm_filter_set(object.reference, .B, $0.0, $0.1, $1)
             default:
                 break
             }
-        }.store(in: &cancel)
-        c.sink {
+        })
+        cancel.insert(c.sink {
             switch $0 {
             case (0..<ssm_filter_output(object.reference), 0..<ssm_filter_input(object.reference)):
                 ssm_filter_set(object.reference, .C, $0.0, $0.1, $1)
             default:
                 break
             }
-        }.store(in: &cancel)
-        d.sink {
+        })
+        cancel.insert(d.sink {
             switch $0 {
             case (0..<ssm_filter_output(object.reference), 0..<ssm_filter_input(object.reference)):
                 ssm_filter_set(object.reference, .D, $0.0, $0.1, $1)
             default:
                 break
             }
-        }.store(in: &cancel)
+        })
         return { [cancel] moment, length, result, stride in
             withUnsafeTemporaryAllocation(of: Float64.self, capacity: source * length) {
                 guard case.some(let memory) = $0.baseAddress else { return }
@@ -97,10 +93,10 @@ extension Filter.StateSparse.Kr: Stream {
 public func filter(_ input: Stream,
                    state: Int,
                    count: Int,
-                   A: some Publisher<((Int, Int), Float64), Never> & Sendable,
-                   B: some Publisher<((Int, Int), Float64), Never> & Sendable,
-                   C: some Publisher<((Int, Int), Float64), Never> & Sendable,
-                   D: some Publisher<((Int, Int), Float64), Never> & Sendable) -> some Stream {
+                   A: some Signal<((Int, Int), Float64)>,
+                   B: some Signal<((Int, Int), Float64)>,
+                   C: some Signal<((Int, Int), Float64)>,
+                   D: some Signal<((Int, Int), Float64)>) -> some Stream {
     Filter.StateSparse.Kr(input: input,
                           state: state,
                           count: count,
@@ -121,24 +117,36 @@ public func filter(_ input: Stream,
     return filter(input,
                   state: broadcast(x: A.rows, y: B.rows),
                   count: broadcast(x: C.rows, y: D.rows),
-                  A: Future<((Int, Int), Float64), Never> { reply in
-        Task {
+                  A: AnySignal<((Int, Int), Float64)> { _ in
+        let task = Task {
             _ = await Ak()
         }
+        return SubscriptionToken {
+            task.cancel()
+        }
     },
-                  B: Future<((Int, Int), Float64), Never> { reply in
-        Task {
+                  B: AnySignal<((Int, Int), Float64)> { _ in
+        let task = Task {
             _ = await Bk()
         }
-    },
-                  C: Future<((Int, Int), Float64), Never> { reply in
-        Task {
-            _ = await Ck()
+        return SubscriptionToken {
+            task.cancel()
         }
     },
-                  D: Future<((Int, Int), Float64), Never> { reply in
-        Task {
+                  C: AnySignal<((Int, Int), Float64)> { _ in
+        let task = Task {
+            _ = await Ck()
+        }
+        return SubscriptionToken {
+            task.cancel()
+        }
+    },
+                  D: AnySignal<((Int, Int), Float64)> { _ in
+        let task = Task {
             _ = await Dk()
+        }
+        return SubscriptionToken {
+            task.cancel()
         }
     }
     )

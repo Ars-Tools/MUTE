@@ -5,9 +5,7 @@
 //  Created by Kota on 7/18/R7.
 //
 @preconcurrency import typealias CoreFoundation.CFString
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
-@preconcurrency import typealias Combine.PassthroughSubject
+import Signal
 @preconcurrency import typealias CoreMIDI.MIDIPortRef
 @preconcurrency import typealias CoreMIDI.MIDIEndpointRef
 @preconcurrency import typealias CoreMIDI.MIDITimeStamp
@@ -18,15 +16,15 @@
 @preconcurrency import func CoreMIDI.MIDIEndpointDispose
 public final class Receiver: Instance {
 	public let id: MIDIEndpointRef
-	@usableFromInline let rx: PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>
+	@usableFromInline let rx: Relay<(MIDITimeStamp, MIDIUniversalMessage)>
 	@inlinable
 	public init(name: String, as version: MIDIProtocolID, client: Client = .default) throws {
-		let tx = PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>()
+		let tx = Relay<(MIDITimeStamp, MIDIUniversalMessage)>()
 		id = try withUnsafePointer(to: 0 as MIDIEndpointRef) {
 			let status = MIDIDestinationCreateWithProtocol(client.id, name as CFString, version, .init(mutating: $0)) { msg, ref in
 				MIDIEventListForEachEvent(msg, {
 					guard case.some(let rx) = $0 else { return }
-					Unmanaged<PassthroughSubject<(MIDITimeStamp, MIDIUniversalMessage), Never>>
+					Unmanaged<Relay<(MIDITimeStamp, MIDIUniversalMessage)>>
 						.fromOpaque(rx)
 						.takeUnretainedValue()
 						.send(($1, $2))
@@ -45,10 +43,17 @@ public final class Receiver: Instance {
 		MIDIEndpointDispose(id)
 	}
 }
-extension Receiver: Combine.Publisher {
+extension Receiver: Signal {
+	public typealias Element = (MIDITimeStamp, MIDIUniversalMessage)
 	public typealias Output = (MIDITimeStamp, MIDIUniversalMessage)
-	public typealias Failure = Never
-	public func receive(subscriber: some Combine.Subscriber<(MIDITimeStamp, MIDIUniversalMessage), Never>) {
-		rx.subscribe(subscriber)
+	@inlinable
+	@discardableResult
+	public func subscribe(_ yield: @escaping @Sendable ((MIDITimeStamp, MIDIUniversalMessage)) -> Void) -> any CancellableToken {
+		let token = rx.subscribe(yield)
+		return SubscriptionToken { [self] in
+			withExtendedLifetime(self) {
+				token.cancel()
+			}
+		}
 	}
 }

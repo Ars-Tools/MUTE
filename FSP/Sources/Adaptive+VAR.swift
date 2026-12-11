@@ -8,19 +8,18 @@ import typealias CoreMedia.CMTime
 import typealias Auxiliary.Autorelease
 import protocol DSP.Stream
 import typealias DSP.Instance
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Just
+import Signal
 import KSP
 @usableFromInline
 enum VAR {
     @usableFromInline
-    struct Residual<Signal: Publisher<Float64, Never> & Sendable> {
+    struct Residual<Signal: SignalProtocol<Float64>> {
         @usableFromInline let y: Stream
         @usableFromInline let λ: Signal
         @usableFromInline let stage: Int
     }
     @usableFromInline
-    struct Kernel<Signal: Publisher<Float64, Never> & Sendable> {
+    struct Kernel<Signal: SignalProtocol<Float64>> {
         @usableFromInline let y: Stream
         @usableFromInline let λ: Signal
         @usableFromInline let stage: Int
@@ -325,17 +324,17 @@ extension VAR.Filter: Stream {
         }
     }
 }
-public func residual(target: Stream, `var` stage: Int, λ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func residual(target: Stream, `var` stage: Int, λ: some Signal<Float64>) -> some Stream {
     VAR.Residual(y: target, λ: λ, stage: stage)
 }
 public func residual(target: Stream, `var` stage: Int, λ: Float64) -> some Stream {
-    residual(target: target, var: stage, λ: Just(λ))
+    residual(target: target, var: stage, λ: JustSignal(λ))
 }
-public func kernel(target: Stream, `var` stage: Int, λ: some Publisher<Float64, Never> & Sendable) -> some Stream {
+public func kernel(target: Stream, `var` stage: Int, λ: some Signal<Float64>) -> some Stream {
     VAR.Kernel(y: target, λ: λ, stage: stage)
 }
 public func kernel(target: Stream, `var` stage: Int, λ: Float64) -> some Stream {
-    kernel(target: target, var: stage, λ: Just(λ))
+    kernel(target: target, var: stage, λ: JustSignal(λ))
 }
 public func filter(_ x: Stream, `var` y: Stream) -> some Stream {
     VAR.Filter(x: x, y: y)

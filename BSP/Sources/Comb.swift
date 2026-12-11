@@ -4,9 +4,7 @@
 //
 //  Created by Kota on 10/15/25.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import typealias Combine.Publishers
-@preconcurrency import typealias Combine.Just
+import Signal
 import typealias CoreMedia.CMTime
 import typealias Synchronization.Atomic
 import DSP
@@ -15,7 +13,7 @@ import protocol DSP.Stream
 @usableFromInline
 enum Echo {
     @usableFromInline
-    struct Kr<Control: Publisher<(Duration, Float64), Never> & Sendable> {
+    struct Kr<Control: Signal<(Duration, Float64)>> {
         @usableFromInline let source: Stream
         @usableFromInline let period: Duration
         @usableFromInline let object: Control
@@ -57,18 +55,18 @@ extension Echo.Kr: Stream {
         }
     }
 }
-public func filter(_ source: Stream, cmb object: (lag: some Publisher<Duration, Never>, gain: some Publisher<Float64, Never>), period: Duration) -> some Stream {
-    Echo.Kr(source: source, period: period, object: Publishers.Zip(object.0, object.1))
+public func filter(_ source: Stream, cmb object: (lag: some Signal<Duration>, gain: some Signal<Float64>), period: Duration) -> some Stream {
+    Echo.Kr(source: source, period: period, object: object.0.combineLatest(object.1))
 }
-public func filter(_ source: Stream, apf object: (lag: some Publisher<Duration, Never>, gain: some Publisher<Float64, Never>), period: Duration) -> some Stream {
+public func filter(_ source: Stream, apf object: (lag: some Signal<Duration>, gain: some Signal<Float64>), period: Duration) -> some Stream {
     switch buffer(source) {
     case let cached:
         fma(filter(cached, cmb: object, period: period), object.1.map { fma($0, $0, -1) }, cached)
     }
 }
 public func filter(_ source: Stream, cmb object: (lag: Duration, gain: Float64)) -> some Stream {
-    filter(source, cmb: (Just(object.0), Just(object.1)), period: object.0)
+    filter(source, cmb: (JustSignal(object.0), JustSignal(object.1)), period: object.0)
 }
 public func filter(_ source: Stream, apf object: (lag: Duration, gain: Float64)) -> some Stream {
-    filter(source, apf: (Just(object.0), Just(object.1)), period: object.0)
+    filter(source, apf: (JustSignal(object.0), JustSignal(object.1)), period: object.0)
 }

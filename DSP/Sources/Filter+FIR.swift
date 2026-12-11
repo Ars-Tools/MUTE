@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import struct Synchronization.Mutex
 import typealias Accelerate.vDSP
 import typealias Accelerate.DSPDoubleSplitComplex
@@ -30,7 +29,7 @@ extension Filter {
             case freq
         }
         @usableFromInline
-        struct Kr<Signal: Publisher<(Int, Kernel), Never> & Sendable, Kernel: Filter.Kernel<Float64>> {
+        struct Kr<Signal: SignalProtocol<(Int, Kernel)>, Kernel: Filter.Kernel<Float64>> {
             @usableFromInline let x: Stream
             @usableFromInline let z: Signal
             @usableFromInline let b: Int // length of kernel
@@ -64,7 +63,7 @@ extension Filter.FIR.Kr: Stream {
             let cancel = z.flatMap {
                 let offset = $0 * xs
                 return $1.coefficient(for: interval).map { [b] in
-                    (offset, $0.prefix(b))
+                    (offset, Array($0.prefix(b)))
                 }
             }.sink { offset, values in
                 buffer.withLock {
@@ -221,11 +220,11 @@ extension Filter.FIR.Ar: Stream {
     }
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, fir kernel: some Publisher<(Int, some Filter.Kernel<Float64>), Never> & Sendable, count: Int, domain: Optional<Filter.FIR.Domain> = .none) -> some Stream {
+public func filter(_ source: Stream, fir kernel: some Signal<(Int, some Filter.Kernel<Float64>)>, count: Int, domain: Optional<Filter.FIR.Domain> = .none) -> some Stream {
     Filter.FIR.Kr(x: source, z: kernel, b: count, d: domain ?? .init(auto: count))
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, fir kernel: some Publisher<some Filter.Kernel<Float64>, Never>, count: Int, domain: Optional<Filter.FIR.Domain> = .none) -> some Stream {
+public func filter(_ source: Stream, fir kernel: some Signal<some Filter.Kernel<Float64>>, count: Int, domain: Optional<Filter.FIR.Domain> = .none) -> some Stream {
     Filter.FIR.Kr(x: source, z: kernel.repeat(count: source.count), b: count, d: domain ?? .init(auto: count))
 }
 @_disfavoredOverload
@@ -254,7 +253,7 @@ public func filter(_ source: Stream, fir kernel: Stream) -> some Stream {
 //            case freq
 //        }
 //        @usableFromInline
-//        struct Kr<Signal: Publisher<(Int, Kernel), Never> & Sendable, Kernel: Filter.Kernel<Float64>> {
+//        struct Kr<Signal: SignalProtocol<(Int, Kernel)>, Kernel: Filter.Kernel<Float64>> {
 //            @usableFromInline let stream: Stream
 //            @usableFromInline let kernel: Signal
 //            @usableFromInline let extent: SIMD2<Int> // [channel][coefficients]
@@ -392,11 +391,11 @@ public func filter(_ source: Stream, fir kernel: Stream) -> some Stream {
 //    }
 //}
 //@_disfavoredOverload
-//public func filter(_ source: Stream, fir kernel: some Publisher<(Int, some Filter.Kernel<Float64>), Never> & Sendable, counts: SIMD2<Int>, domain: Filter.FIR.Domain = .time) -> some Stream {
+//public func filter(_ source: Stream, fir kernel: some Signal<(Int, some Filter.Kernel<Float64>)>, counts: SIMD2<Int>, domain: Filter.FIR.Domain = .time) -> some Stream {
 //    Filter.FIR.Kr(stream: source, kernel: kernel, extent: counts, domain: domain)
 //}
 //@inlinable
-//public func filter(_ source: Stream, fir kernel: some Publisher<some Filter.Kernel<Float64>, Never>, counts: SIMD2<Int>) -> some Stream {
+//public func filter(_ source: Stream, fir kernel: some Signal<some Filter.Kernel<Float64>>, counts: SIMD2<Int>) -> some Stream {
 //    filter(source, fir: kernel.repeat(count: source.count), counts: counts)
 //}
 //@inlinable

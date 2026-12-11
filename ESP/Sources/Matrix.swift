@@ -4,18 +4,36 @@
 //
 //  Created by Kota on 5/12/26.
 //
-@preconcurrency import protocol Combine.Publisher
-@preconcurrency import protocol Combine.Subscriber
+import Signal
 import Dense
 import func Layout.product
-public protocol MatrixStream<Element>: Publisher where Output == (SIMD2<Int>, Element), Failure == Never {
-    associatedtype Element: BitwiseCopyable & Sendable
+
+public protocol MatrixStream<Scalar>: Signal where Element == (SIMD2<Int>, Scalar) {
+    associatedtype Scalar: BitwiseCopyable & Sendable
 }
-extension MatBuf: MatrixStream, @retroactive Publisher where Element: BitwiseCopyable & Sendable {
-    public func receive<S>(subscriber: S) where S : Subscriber, Never == S.Failure, (SIMD2<Int>, Element) == S.Input {
-        for (row, col) in product(0..<rows, 0..<cols) where subscriber.receive((SIMD2<Int>(row * ldr, col * ldc), self[row, col])) != .none {
-            
+
+public struct MatBufSignal<Scalar: MutableScalar<Scalar> & BitwiseCopyable & Sendable>: MatrixStream {
+    public typealias Element = (SIMD2<Int>, Scalar)
+    @usableFromInline let matrix: MatBuf<Scalar>
+
+    @inlinable
+    public init(_ matrix: MatBuf<Scalar>) {
+        self.matrix = matrix
+    }
+
+    @discardableResult
+    public func subscribe(_ yield: @escaping @Sendable ((SIMD2<Int>, Scalar)) -> Void) -> any CancellableToken {
+        for (row, col) in product(0..<matrix.rows, 0..<matrix.cols) {
+            yield((SIMD2<Int>(row * matrix.ldr, col * matrix.ldc), matrix[row, col]))
         }
-        subscriber.receive(completion: .finished)
+        return EmptySubscriptionToken.shared
+    }
+}
+
+extension Buffer.Matrix {
+    @inlinable
+    public func matrixSignal<Scalar>() -> MatBufSignal<Scalar>
+    where Storage == Array<Scalar>, Scalar: MutableScalar<Scalar> & BitwiseCopyable & Sendable {
+        MatBufSignal(self)
     }
 }

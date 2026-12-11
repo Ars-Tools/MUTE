@@ -8,7 +8,7 @@ import protocol DSP.Stream
 import protocol DSP.Frequency
 import Numerics
 import func ESP.GaussLegendre
-@preconcurrency import protocol Combine.Publisher
+import Signal
 import simd
 // Evaluate the Optimal-L characteristic without expanding powers of x or s.
 // For x = Ω², poles satisfy 1 + L_n(x) = 0 and s² = -x.
@@ -195,12 +195,12 @@ func papoulis(hpf order: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array
         }
     return (H1, H2)
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, papoulis order: Int) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, papoulis order: Int) -> some Stream {
     let (H₁, H₂) = papoulis(lpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Publisher<Frequency, Never> & Sendable, papoulis order: Int) -> some Stream {
+public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, papoulis order: Int) -> some Stream {
     let (H₁, H₂) = papoulis(lpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
@@ -220,12 +220,12 @@ public func filter(_ source: Stream, lpf ω₀: Stream, papoulis order: Int) -> 
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<(Int, Frequency), Never> & Sendable, papoulis order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, papoulis order: Int) -> some Stream {
     let (H₁, H₂) = papoulis(hpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Publisher<Frequency, Never> & Sendable, papoulis order: Int) -> some Stream {
+public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, papoulis order: Int) -> some Stream {
     let (H₁, H₂) = papoulis(hpf: order)
     assert(H₁.count + 2 * H₂.count == order)
     return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)

@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/10/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import typealias Synchronization.Atomic
 import typealias Synchronization.Mutex
 import protocol Accelerate.AccelerateBuffer
@@ -23,7 +22,7 @@ import typealias Auxiliary.Autorelease
 @usableFromInline
 enum Sin {
 	@usableFromInline
-	struct Kr<Freq: Publisher<(Int, Frequency), Never> & Sendable, Rate: Publisher<(Int, Float64), Never> & Sendable> {
+	struct Kr<Freq: Signal<(Int, Frequency)>, Rate: Signal<(Int, Float64)>> {
 		@usableFromInline let freqs: Freq
 		@usableFromInline let ratio: Rate
 		@usableFromInline let count: Int
@@ -112,10 +111,10 @@ extension Sin.Ar: OperatorBinary.DSP {
 	}
 }
 // Phase Ar
-public func sin(phase: Stream, ratio: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
+public func sin(phase: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
 	Sin.Ar(phasor: phase, offset: const(ratio, count: phase.count))
 }
-public func sin(phase: Stream, ratio: some Publisher<Float64, Never>) -> some Stream {
+public func sin(phase: Stream, ratio: some Signal<Float64>) -> some Stream {
 	sin(phase: phase, ratio: ratio.repeat(count: phase.count))
 }
 public func sin(phase: Stream, ratio: some Collection<Float64>) -> some Stream {
@@ -129,10 +128,10 @@ public func sin(phase: Stream, ratio: Stream) -> some Stream {
 	Sin.Ar(phasor: phase, offset: ratio)
 }
 // Freqs Ar
-public func sin(freqs: Stream, ratio: some Publisher<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
+public func sin(freqs: Stream, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
-public func sin(freqs: Stream, ratio: some Publisher<Float64, Never>) -> some Stream {
+public func sin(freqs: Stream, ratio: some Signal<Float64>) -> some Stream {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
 public func sin(freqs: Stream, ratio: some Collection<Float64>) -> some Stream {
@@ -143,47 +142,47 @@ public func sin(freqs: Stream, ratio: Float64...) -> some Stream {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
 // Pub<Freq>
-public func sin(freqs: some Publisher<(Int, Frequency), Never> & Sendable, ratio: some Publisher<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
+public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
 	Sin.Kr(freqs: freqs, ratio: ratio, count: count)
 }
-public func sin(freqs: some Publisher<(Int, Frequency), Never> & Sendable, ratio: some Publisher<Float64, Never>, count: Int) -> some Stream {
+public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<Float64>, count: Int) -> some Stream {
 	sin(freqs: freqs, ratio: ratio.repeat(count: count), count: count)
 }
-public func sin(freqs: some Publisher<(Int, Frequency), Never> & Sendable, ratio: some Collection<Float64>) -> some Stream {
-	Sin.Kr(freqs: freqs, ratio: ratio.enumerated().publisher.map(\.self), count: ratio.count)
+public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Collection<Float64>) -> some Stream {
+	Sin.Kr(freqs: freqs, ratio: ratio.prefix(count: ratio.count), count: ratio.count)
 }
 @_disfavoredOverload
-public func sin(freqs: some Publisher<(Int, Frequency), Never> & Sendable, ratio: Float64...) -> some Stream {
+public func sin(freqs: some Signal<(Int, Frequency)>, ratio: Float64...) -> some Stream {
 	sin(freqs: freqs, ratio: ratio)
 }
-public func sin(freqs: some Publisher<(Int, Frequency), Never> & Sendable, ratio: Stream) -> some Stream {
+public func sin(freqs: some Signal<(Int, Frequency)>, ratio: Stream) -> some Stream {
 	Sin.Ar(phasor: phasor(freqs: freqs, count: ratio.count), offset: ratio)
 }
 // Pub<Freq>
-public func sin(freqs: some Publisher<Frequency, Never>, ratio: some Publisher<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
+public func sin(freqs: some Signal<Frequency>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
 	sin(freqs: freqs.repeat(count: count), ratio: ratio, count: count)
 }
-public func sin(freqs: some Publisher<Frequency, Never>, ratio: some Publisher<Float64, Never>, count: Int) -> some Stream {
+public func sin(freqs: some Signal<Frequency>, ratio: some Signal<Float64>, count: Int) -> some Stream {
 	sin(freqs: freqs.repeat(count: count), ratio: ratio.repeat(count: count), count: count)
 }
-public func sin(freqs: some Publisher<Frequency, Never>, ratio: some Collection<Float64>) -> some Stream {
-	Sin.Kr(freqs: freqs.repeat(count: ratio.count), ratio: ratio.enumerated().publisher.map(\.self), count: ratio.count)
+public func sin(freqs: some Signal<Frequency>, ratio: some Collection<Float64>) -> some Stream {
+	Sin.Kr(freqs: freqs.repeat(count: ratio.count), ratio: ratio.prefix(count: ratio.count), count: ratio.count)
 }
 @_disfavoredOverload
-public func sin(freqs: some Publisher<Frequency, Never>, ratio: Float64...) -> some Stream {
+public func sin(freqs: some Signal<Frequency>, ratio: Float64...) -> some Stream {
 	sin(freqs: freqs, ratio: ratio)
 }
-public func sin(freqs: some Publisher<Frequency, Never>) -> some Stream {
+public func sin(freqs: some Signal<Frequency>) -> some Stream {
 	sin(freqs: freqs, ratio: 0.25)
 }
-public func sin(freqs: some Publisher<Frequency, Never>, ratio: Stream) -> some Stream {
+public func sin(freqs: some Signal<Frequency>, ratio: Stream) -> some Stream {
 	sin(freqs: freqs.repeat(count: ratio.count), ratio: ratio)
 }
 //
-public func sin(freqs: some Collection<Frequency>, ratio: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
-	Sin.Kr(freqs: freqs.enumerated().publisher.map(\.self), ratio: ratio, count: freqs.count)
+public func sin(freqs: some Collection<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
+	Sin.Kr(freqs: freqs.prefix(count: freqs.count), ratio: ratio, count: freqs.count)
 }
-public func sin(freqs: some Collection<Frequency>, ratio: some Publisher<Float64, Never>) -> some Stream {
+public func sin(freqs: some Collection<Frequency>, ratio: some Signal<Float64>) -> some Stream {
 	sin(freqs: freqs, ratio: ratio.repeat(count: freqs.count))
 }
 public func sin(freqs: some Collection<Frequency>, ratio: some Collection<Float64>) -> some Stream {
@@ -198,11 +197,11 @@ public func sin(freqs: some Collection<Frequency>, ratio: Stream) -> some Stream
 }
 //
 @_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: some Publisher<(Int, Float64), Never> & Sendable) -> some Stream {
-	Sin.Kr(freqs: freqs.enumerated().publisher.map(\.self), ratio: ratio, count: freqs.count)
+public func sin(freqs: Frequency..., ratio: some Signal<(Int, Float64)>) -> some Stream {
+	Sin.Kr(freqs: freqs.prefix(count: freqs.count), ratio: ratio, count: freqs.count)
 }
 @_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: some Publisher<Float64, Never>) -> some Stream {
+public func sin(freqs: Frequency..., ratio: some Signal<Float64>) -> some Stream {
 	sin(freqs: freqs, ratio: ratio.repeat(count: freqs.count))
 }
 @_disfavoredOverload

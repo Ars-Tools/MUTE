@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import Accelerate.vecLib
 import struct Synchronization.Mutex
 import typealias KSP.spline_anchor_t
@@ -17,7 +16,7 @@ public enum Spline {
 		case cubic
 	}
 	@usableFromInline
-	struct Kr<Anchor: Publisher<(Int, Dictionary<Float64, Float64>), Never> & Sendable> {
+	struct Kr<Anchor: Signal<(Int, Dictionary<Float64, Float64>)>> {
 		@usableFromInline let phasor: Stream
 		@usableFromInline let anchor: Anchor
 		@usableFromInline let engine: Interpolation
@@ -201,10 +200,10 @@ extension Spline.Kr: Stream {
 		}
 	}
 }
-public func spline(_ phasor: Stream, spline anchor: some Publisher<(Int, Dictionary<Float64, Float64>), Never> & Sendable, mode engine: Spline.Interpolation = .linear) -> some Stream {
+public func spline(_ phasor: Stream, spline anchor: some Signal<(Int, Dictionary<Float64, Float64>)>, mode engine: Spline.Interpolation = .linear) -> some Stream {
 	Spline.Kr(phasor: phasor, anchor: anchor, engine: engine)
 }
-public func spline(_ phasor: Stream, spline anchor: some Publisher<Dictionary<Float64, Float64>, Never>, mode: Spline.Interpolation = .linear) -> some Stream {
+public func spline(_ phasor: Stream, spline anchor: some Signal<Dictionary<Float64, Float64>>, mode: Spline.Interpolation = .linear) -> some Stream {
 	spline(phasor, spline: anchor.repeat(count: phasor.count), mode: mode)
 }
 public func spline(_ phasor: Stream, spline anchor: Dictionary<Float64, Float64>, mode: Spline.Interpolation = .linear) -> some Stream {

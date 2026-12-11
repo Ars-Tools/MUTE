@@ -4,7 +4,6 @@
 //
 //  Created by Kota on 7/14/R7.
 //
-@preconcurrency import protocol Combine.Publisher
 import struct Synchronization.Mutex
 import protocol Accelerate.AccelerateBuffer
 import protocol Accelerate.AccelerateMutableBuffer
@@ -13,7 +12,7 @@ import typealias Accelerate.vForce
 @usableFromInline
 enum Polynomial {
 	@usableFromInline
-	struct Kr<Output: Sequence<Float64>, Signal: Publisher<(Int, Output), Never> & Sendable> {
+	struct Kr<Output: Sequence<Float64> & Sendable, Signal: SignalProtocol<(Int, Output)>> {
 		@usableFromInline let source: Stream
 		@usableFromInline let signal: Signal
 	}
@@ -47,50 +46,50 @@ extension Polynomial.Kr: Stream {
 		}
 	}
 }
-public func polynomial(_ source: Stream, coefficients: some Publisher<(Int, some Sequence<Float64>), Never> & Sendable) -> some Stream {
+public func polynomial(_ source: Stream, coefficients: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
 	Polynomial.Kr(source: source, signal: coefficients)
 }
-public func polynomial(_ source: Stream, coefficients: some Publisher<some Sequence<Float64>, Never>) -> some Stream {
+public func polynomial(_ source: Stream, coefficients: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
 	polynomial(source, coefficients: coefficients.repeat(count: source.count))
 }
 public func polynomial(_ source: Stream, coefficients: some Sequence<some Sequence<Float64>>) -> some Stream {
-	polynomial(source, coefficients: coefficients.prefix(count: source.count))
+	polynomial(source, coefficients: coefficients.map(Array.init).prefix(count: source.count))
 }
 public func polynomial(_ source: Stream, coefficients: some Sequence<Float64>) -> some Stream {
-	polynomial(source, coefficients: `repeat`(coefficients, count: source.count))
+	polynomial(source, coefficients: `repeat`(Array(coefficients), count: source.count))
 }
 @_disfavoredOverload
 public func polynomial(_ source: Stream, coefficients: Float64...) -> some Stream {
 	polynomial(source, coefficients: `repeat`(coefficients, count: source.count))
 }
 // MARK: Harmonics (Chebyshev Polynomial)
-public func harmonics(_ source: Stream, coefficients: some Publisher<(Int, some Sequence<Float64>), Never>) -> some Stream {
-	let chebyshev = sequence(state: (Array<Float64>(arrayLiteral: 1), Array<Float64>(arrayLiteral: 1, 0))) { state in
-		defer {
-			state = (state.1, Array<Float64>(unsafeUninitializedCapacity: state.1.count + 1) {
-				$0[state.1.count] = 0
-				vDSP.multiply(2, state.1, result: &$0[..<state.1.count])
-				vDSP.subtract($0[2...], state.0, result: &$0[2...])
-				$1 = $0.count
-			})
+public func harmonics(_ source: Stream, coefficients: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
+	Polynomial.Kr(source: source, signal: coefficients.map {
+		let chebyshev = sequence(state: (Array<Float64>(arrayLiteral: 1), Array<Float64>(arrayLiteral: 1, 0))) { state in
+			defer {
+				state = (state.1, Array<Float64>(unsafeUninitializedCapacity: state.1.count + 1) {
+					$0[state.1.count] = 0
+					vDSP.multiply(2, state.1, result: &$0[..<state.1.count])
+					vDSP.subtract($0[2...], state.0, result: &$0[2...])
+					$1 = $0.count
+				})
+			}
+			return state.0
 		}
-		return state.0
-	}
-	return Polynomial.Kr(source: source, signal: coefficients.map {
-		($0, zip(chebyshev, $1).reduce(into: Array<Float64>()) {
+		return ($0, zip(chebyshev, $1).reduce(into: Array<Float64>()) {
 			$0.insert(0, at: 0)
 			vDSP.add(multiplication: $1, $0, result: &$0)
 		})
 	})
 }
-public func harmonics(_ source: Stream, coefficients: some Publisher<some Sequence<Float64>, Never>) -> some Stream {
+public func harmonics(_ source: Stream, coefficients: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
 	harmonics(source, coefficients: coefficients.repeat(count: source.count))
 }
 public func harmonics(_ source: Stream, coefficients: some Sequence<some Sequence<Float64>>) -> some Stream {
-	harmonics(source, coefficients: coefficients.prefix(count: source.count))
+	harmonics(source, coefficients: coefficients.map(Array.init).prefix(count: source.count))
 }
 public func harmonics(_ source: Stream, coefficients: some Sequence<Float64>) -> some Stream {
-	harmonics(source, coefficients: `repeat`(coefficients, count: source.count))
+	harmonics(source, coefficients: `repeat`(Array(coefficients), count: source.count))
 }
 @_disfavoredOverload
 public func harmonics(_ stream: Stream, coefficients: Float64...) -> some Stream {
