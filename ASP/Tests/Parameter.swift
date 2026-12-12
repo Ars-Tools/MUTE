@@ -51,4 +51,25 @@ struct ParameterSignalTests {
 		#expect(abs(b2[63] - 1234.0) < 1e-5)
 		_ = tree
 	}
+
+	@Test("AUParameterStore & AUParameterSlot synchronize with AUParameterTree")
+	@MainActor
+	func parameterStoreRoundTrip() throws {
+		let tree = AUParameterTree {
+			AUParameter(identifier: "gain", name: "Gain", address: 10, range: -24...24)
+		}
+		let param = try #require(tree.parameter(withAddress: 10))
+		param.value = 3.5
+
+		let store = AUParameterStore(parameterTree: tree)
+		let slot = store.slot(forAddress: 10, defaultValue: 0.0)
+		#expect(abs(slot.currentValue - 3.5) < 1e-4)
+
+		slot.setValue(-6.0)
+		#expect(abs(param.value - (-6.0)) < 1e-4)
+
+		param.value = 9.25
+		store.syncAllFromTree()
+		#expect(abs(slot.currentValue - 9.25) < 1e-4)
+	}
 }

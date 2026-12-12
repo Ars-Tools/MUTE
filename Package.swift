@@ -30,10 +30,6 @@ let package = Package(
             targets: ["FSP"]
         ),
         .library(
-            name: "MUTE.GSP",
-            targets: ["GSP"]
-        ),
-        .library(
             name: "MUTE.HSP",
             targets: ["HSP"]
         ),
@@ -45,7 +41,6 @@ let package = Package(
 	dependencies: [
 		.package(url: "https://github.com/ars-tools/muce", branch: "release"),
         .package(url: "https://github.com/ars-tools/muse", branch: "release"),
-        .package(url: "https://github.com/ars-tools/muge", branch: "release"),
     ],
     targets: [
 		.target(
@@ -211,31 +206,6 @@ let package = Package(
                 .define("ACCELERATE_LAPACK_ILP64")
             ]
 		),
-        .target(
-            name: "GSP",
-            dependencies: [
-                "DSP",
-                .product(name: "MUGE.Artwork", package: "MUGE"),
-                .product(name: "MUCE.Signal", package: "MUCE"),
-            ],
-            path: "GSP/Sources",
-            resources: [.process("Visualise.metal")],
-            cSettings: [
-                .define("ACCELERATE_NEW_LAPACK"),
-                .define("ACCELERATE_LAPACK_ILP64")
-            ],
-        ),
-        .testTarget(
-            name: "GSPTests",
-            dependencies: [
-                "GSP",
-            ],
-            path: "GSP/Tests",
-            cSettings: [
-                .define("ACCELERATE_NEW_LAPACK"),
-                .define("ACCELERATE_LAPACK_ILP64")
-            ]
-        ),
         .target(
             name: "HSP",
             dependencies: [
