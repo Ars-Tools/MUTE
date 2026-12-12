@@ -8,6 +8,7 @@ import Testing
 import Accelerate
 import Numerics
 import simd
+@testable import ESP
 @testable import PSP
 @Suite
 struct IntegratorsTestCases {

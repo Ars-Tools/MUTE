@@ -30,8 +30,11 @@ module KSP {
 	export *
 }
 module Acoustica {
-//    use ComplexSolvers
+    header "gl_quadrature.h"
     header "bem.h"
+    header "psp_stiff_string.h"
+    header "psp_plate_fem.h"
+    header "psp_screen_bem.h"
     export *
 }
 //module ComplexSolvers {
