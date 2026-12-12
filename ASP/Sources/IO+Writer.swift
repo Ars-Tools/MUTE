@@ -17,7 +17,7 @@
 @preconcurrency import typealias AVFoundation.AVAudioPacketCount
 @preconcurrency import typealias AVFoundation.AVAudioConverterInputStatus
 @preconcurrency import typealias AVFoundation.AudioBufferList
-@preconcurrency import typealias AVFoundation.UnsafeMutableAudioBufferListPointer
+@preconcurrency import typealias CoreAudio.UnsafeMutableAudioBufferListPointer
 import protocol DSP.Stream
 import protocol DSP.Duration
 import typealias DSP.Samples

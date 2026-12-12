@@ -13,7 +13,7 @@
 @preconcurrency import typealias AVFoundation.AVAudioBuffer
 @preconcurrency import typealias AVFoundation.AVAudioPacketCount
 @preconcurrency import typealias AVFoundation.AVAudioConverterInputStatus
-@preconcurrency import typealias AVFoundation.UnsafeMutableAudioBufferListPointer
+@preconcurrency import typealias CoreAudio.UnsafeMutableAudioBufferListPointer
 import Signal
 import typealias CoreMedia.CMTime
 import func CoreMedia.CMTimeMultiplyByFloat64
