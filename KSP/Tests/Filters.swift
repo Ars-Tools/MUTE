@@ -415,4 +415,75 @@ struct FiltersTestCase {
 
         expectClose(output, cascade(input, sections: sections))
     }
+
+    @Test(arguments: [1, 2, 3, 4, 5, 6, 9, 10, 13])
+    func biquadPipelineMatchesInlineCascade(order: Int) {
+        let channels = 3
+        let stride = 43
+        let row = order * stride
+        let sectionStrides = SIMD2<Int>(row, stride)
+        let b = (0..<3).map { k in
+            (0..<(channels * row)).map { i in
+                [0.78, -0.09, 0.04][k] + Double((i + k) % 23) * 0.001
+            }
+        }
+        let a = (0..<3).map { k in
+            (0..<(channels * row)).map { i in
+                [1.10, -0.31, 0.12][k] + Double((i + k) % 17) * 0.002
+            }
+        }
+        func pack(_ rows: [[Double]]) -> [Double] {
+            (0..<(channels * order)).flatMap { section in
+                let base = section * stride
+                return rows.flatMap { $0[base..<(base + stride)] }
+            }
+        }
+        let packedB = pack(b)
+        let packedA = pack(a)
+        enum Layout: CaseIterable { case shared, perChannel, packed }
+        for layout in Layout.allCases {
+            let object = biquad_filter_create(order, channels)
+            defer { biquad_filter_destroy(object) }
+            var states = Array(repeating: Array(repeating: SIMD4<Double>.zero, count: order), count: channels)
+            for length in [1, 4, 5, 37, 0, 2, 17] {
+                var signal = (0..<(channels * stride)).map { input[($0 + length) % input.count] }
+                var expected = signal
+                for c in 0..<channels {
+                    let start = c * stride
+                    let samples = Array(signal[start..<(start + stride)])
+                    var output = samples
+                    let offset = layout == .shared ? 0 : c * row
+                    if layout == .packed {
+                        biquad_filter_convolve_active(Array(packedB.dropFirst(3 * offset)), stride,
+                                                      Array(packedA.dropFirst(3 * offset)), stride,
+                                                      samples, &output, &states[c], order, length)
+                    } else {
+                        let bc = b.map { Array($0.dropFirst(offset)) }
+                        let ac = a.map { Array($0.dropFirst(offset)) }
+                        biquad_filter_convolve_active(bc[0], stride, bc[1], stride, bc[2], stride,
+                                                      ac[0], stride, ac[1], stride, ac[2], stride,
+                                                      samples, &output, &states[c], order, length)
+                    }
+                    expected.replaceSubrange(start..<(start + stride), with: output)
+                }
+                signal.withUnsafeMutableBufferPointer { buffer in
+                    let data = buffer.baseAddress!
+                    switch layout {
+                    case .shared:
+                        biquad_filter_active(object, b[0], stride, b[1], stride, b[2], stride,
+                                             a[0], stride, a[1], stride, a[2], stride,
+                                             data, stride, data, stride, length)
+                    case .perChannel:
+                        biquad_filter_active(object, b[0], sectionStrides, b[1], sectionStrides, b[2], sectionStrides,
+                                             a[0], sectionStrides, a[1], sectionStrides, a[2], sectionStrides,
+                                             data, stride, data, stride, length)
+                    case .packed:
+                        biquad_filter_active(object, packedB, stride, packedA, stride,
+                                             data, stride, data, stride, length)
+                    }
+                }
+                #expect(signal.map(\.bitPattern) == expected.map(\.bitPattern))
+            }
+        }
+    }
 }
