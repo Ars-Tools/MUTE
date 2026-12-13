@@ -533,33 +533,33 @@ void psp_plate_fem_update_damping(PSPPlateFEM *plate, double loss_factor) {
     }
 }
 
-void psp_plate_fem_step_block(PSPPlateFEM *plate,
-                              const double *pin_forces_block,
-                              double *out_zone_vol_accel_block,
-                              int32_t frame_count) {
-    if (!plate || !pin_forces_block || !out_zone_vol_accel_block || frame_count <= 0) return;
-
+static inline __attribute__((always_inline))
+void step_frames(PSPPlateFEM *plate, const double *pin_forces_block,
+                 double *out_zone_vol_accel_block, int32_t frame_count,
+                 double *f_modal_block, double *modal_accel_block) {
     const int32_t M = plate->num_modes;
     const int32_t PINS = (plate->num_pins > 0) ? plate->num_pins : 1;
     const int32_t ZONES = (plate->num_zones > 0) ? plate->num_zones : 1;
     const int32_t M2 = (M + 1) >> 1;
     const double dt = plate->dt;
 
-    double f_modal_block[32 * PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
-    double modal_accel_block[32 * PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
-
     double max_force = 0.0;
     vDSP_maxmgvD(pin_forces_block, 1, &max_force, (vDSP_Length)(frame_count * PINS));
     if (max_force > 0.0) {
-        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    (__LAPACK_int)frame_count,
-                    (__LAPACK_int)M,
-                    (__LAPACK_int)PINS,
-                    1.0,
-                    pin_forces_block,    (__LAPACK_int)PINS,
-                    plate->pin_to_mode,  (__LAPACK_int)PSP_PLATE_MAX_MODES,
-                    0.0,
-                    f_modal_block,       (__LAPACK_int)PSP_PLATE_MAX_MODES);
+        if (frame_count == 1) {
+            cblas_dgemv(CblasRowMajor, CblasTrans, PINS, M, 1, plate->pin_to_mode,
+                        PSP_PLATE_MAX_MODES, pin_forces_block, 1, 0, f_modal_block, 1);
+        } else {
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        (__LAPACK_int)frame_count,
+                        (__LAPACK_int)M,
+                        (__LAPACK_int)PINS,
+                        1.0,
+                        pin_forces_block,    (__LAPACK_int)PINS,
+                        plate->pin_to_mode,  (__LAPACK_int)PSP_PLATE_MAX_MODES,
+                        0.0,
+                        f_modal_block,       (__LAPACK_int)PSP_PLATE_MAX_MODES);
+        }
         if ((M & 1) && M < PSP_PLATE_MAX_MODES) {
             for (int32_t t = 0; t < frame_count; t++) {
                 f_modal_block[t * PSP_PLATE_MAX_MODES + M] = 0.0;
@@ -618,15 +618,21 @@ void psp_plate_fem_step_block(PSPPlateFEM *plate,
     }
 #endif
 
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                (__LAPACK_int)frame_count,
-                (__LAPACK_int)ZONES,
-                (__LAPACK_int)M,
-                1.0,
-                modal_accel_block,       (__LAPACK_int)PSP_PLATE_MAX_MODES,
-                plate->mode_to_zone_area,(__LAPACK_int)PSP_PLATE_MAX_MODES,
-                0.0,
-                out_zone_vol_accel_block,(__LAPACK_int)ZONES);
+    if (frame_count == 1) {
+        for (int z = 0; z < ZONES; ++z)
+            vDSP_dotprD(plate->mode_to_zone_area + z * PSP_PLATE_MAX_MODES, 1,
+                        modal_accel_block, 1, out_zone_vol_accel_block + z, M);
+    } else {
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    (__LAPACK_int)frame_count,
+                    (__LAPACK_int)ZONES,
+                    (__LAPACK_int)M,
+                    1.0,
+                    modal_accel_block,       (__LAPACK_int)PSP_PLATE_MAX_MODES,
+                    plate->mode_to_zone_area,(__LAPACK_int)PSP_PLATE_MAX_MODES,
+                    0.0,
+                    out_zone_vol_accel_block,(__LAPACK_int)ZONES);
+    }
 
     const double lp_coeff = 1.0 - exp(-2.0 * M_PI * 2400.0 * dt);
     const double eff_rad_factor = (1.6e-4 / dt) * 0.015;
@@ -664,8 +670,26 @@ void psp_plate_fem_step_block(PSPPlateFEM *plate,
     }
 }
 
-void psp_plate_fem_step_sample(PSPPlateFEM *plate,
-                               const double *pin_forces_N,
+void psp_plate_fem_step_block(PSPPlateFEM *plate, const double *pin_forces_block,
+                              double *out_zone_vol_accel_block, int32_t frame_count) {
+    if (!plate || !pin_forces_block || !out_zone_vol_accel_block || frame_count <= 0) return;
+    double forces[32 * PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double accel[32 * PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    while (frame_count > 0) {
+        int n = frame_count > 32 ? 32 : frame_count;
+        step_frames(plate, pin_forces_block, out_zone_vol_accel_block, n, forces, accel);
+        pin_forces_block += n * plate->num_pins;
+        out_zone_vol_accel_block += n * plate->num_zones;
+        frame_count -= n;
+    }
+}
+
+// Feedback instruments need a new plate velocity before the next sample.
+// Keep only one frame of scratch here, independent of the block capacity.
+void psp_plate_fem_step_sample(PSPPlateFEM *plate, const double *pin_forces_N,
                                double *out_zone_vol_accel_m3_s2) {
-    psp_plate_fem_step_block(plate, pin_forces_N, out_zone_vol_accel_m3_s2, 1);
+    if (!plate || !pin_forces_N || !out_zone_vol_accel_m3_s2) return;
+    double forces[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double accel[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    step_frames(plate, pin_forces_N, out_zone_vol_accel_m3_s2, 1, forces, accel);
 }

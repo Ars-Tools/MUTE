@@ -112,6 +112,19 @@ double psp_stiff_string_step_hammer_sub4(PSPModalString *strings,
                                          double hysteresis_s_m,
                                          double dt);
 
+/// Same contact integration, returning the conjugate pin force at the final substep.
+double psp_stiff_string_step_hammer_sub4_endpoint(PSPModalString *strings,
+                                                  int32_t num_strings,
+                                                  const double * _Nullable string_hit_scales,
+                                                  double *io_hammer_pos_m,
+                                                  double *io_hammer_vel_m_s,
+                                                  bool *io_hammer_active,
+                                                  double hammer_mass_kg,
+                                                  double K_per_string,
+                                                  double hammer_p,
+                                                  double hysteresis_s_m,
+                                                  double dt);
+
 /// Advance 1 sample of free-ringing / bridge-coupled strings (`1..num_strings`) using 128-bit SIMD rotation;
 /// returns net transverse termination force at bridge pin [N] and writes `out_bridge_vel_sig` if non-null.
 double psp_stiff_string_step_free_coupled(PSPModalString *strings,

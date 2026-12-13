@@ -2,6 +2,7 @@
 //  PhysicalAcousticsTests.swift
 //  MUTE — Generic SI Physical Acoustic Engines Verification (StiffString, FEM.Plate2D, BEM.OpenScreen3D)
 //
+import Acoustica
 import Testing
 import simd
 @testable import PSP
@@ -145,5 +146,67 @@ struct PhysicalAcousticsTests {
         }
         #expect(channelEnergy.allSatisfy { $0 > 0.0 })
         #expect(abs(channelEnergy[0] - channelEnergy[2]) > 0.0)
+    }
+
+    @Test("256 plate modes give the same radiation for sample feedback and block stepping")
+    func plateFeedback() throws {
+        let params = PSPPlateParamsSI(
+            width_x_m: 1.48, length_y_m: 1.18, center_thickness_m: 0.0088,
+            edge_thickness_m: 0.0062, density_kg_m3: 410, Ex_Pa: 12.5e9,
+            Ey_Pa: 0.85e9, Gxy_Pa: 0.75e9, poisson_xy: 0.37,
+            rib_stiffness_factor: 6.5, rib_mass_ratio: 0.22, bridge_mass_kg_m: 0.65,
+            rim_rot_stiffness: 18_000, crown_arch_stiffness: 2.8e5, wood_loss_factor: 0.022
+        )
+        let pins = (0..<88).map { 0.2 + Double($0) * 0.68 / 87 }
+        let plate = try #require(FEM.Plate2D(params: params, pinNormalizedX: pins, pinNormalizedY: pins,
+                                             maxModalFreqHz: 22_000))
+        #expect(plate.modeCount == 256)
+        let frames = 129
+        var input = [Double](repeating: 0, count: frames * pins.count)
+        for i in 0..<(65 * pins.count) { input[i] = sin(Double(i) * 0.04) }
+        var block = [Double](repeating: 0, count: frames * 4)
+        var single = block
+        plate.stepBlock(pinForces: input, zoneVolumeAccelerations: &block, frameCount: frames)
+        plate.reset()
+        input.withUnsafeBufferPointer { f in
+            single.withUnsafeMutableBufferPointer { y in
+                for i in 0..<frames {
+                    psp_plate_fem_step_sample(plate.rawPointer, f.baseAddress! + i * pins.count, y.baseAddress! + i * 4)
+                }
+            }
+        }
+        let peak = block.map(abs).max() ?? 0
+        #expect(peak > 0 && zip(block, single).allSatisfy { abs($0 - $1) < 1e-10 * peak })
+    }
+
+    @Test("Endpoint and mean force contact solvers advance the same modal state")
+    func endpointContact() {
+        var a = PSPModalString()
+        a.num_modes = 9
+        a.cur_si = PSPStringParamsSI(length_m: 0.65, core_diameter_m: 0.00095,
+                                   linear_density_kg_m: 0.0056, tension_N: 620,
+                                   youngs_modulus_Pa: 2.02e11, loss_b1_inv_s: 0.45, loss_b3_s: 3.2e-9)
+        let dt = 1.0 / 48000
+        psp_stiff_string_update_modes_vforce(&a, dt, 48000, 0, 0.092, .infinity, true)
+        psp_stiff_string_update_strike_weights(&a, 0.12, 0.005)
+        var b = a
+        var pos = 0.0, posB = 0.0, vel = 2.4, velB = 2.4, active = true, activeB = true
+        var difference = 0.0
+        for _ in 0..<128 {
+            let mean = psp_stiff_string_step_hammer_sub4(&a, 1, nil, &pos, &vel, &active,
+                                                         0.008, 4.5e9, 2.5, 0.14, dt)
+            let end = psp_stiff_string_step_hammer_sub4_endpoint(&b, 1, nil, &posB, &velB, &activeB,
+                                                                 0.008, 4.5e9, 2.5, 0.14, dt)
+            let projected = withUnsafeBytes(of: b.bridge_force_coeff) { weights in
+                withUnsafeBytes(of: b.u) { coordinates in
+                    zip(weights.bindMemory(to: Double.self), coordinates.bindMemory(to: Double.self))
+                        .prefix(9).reduce(0.0) { $0 + $1.0 * $1.1 }
+                }
+            }
+            #expect(abs(end - projected) < 1e-10)
+            difference = max(difference, abs(mean - end))
+        }
+        #expect(difference > 0.001)
+        #expect(abs(vel - velB) < 1e-10 && abs(pos - posB) < 1e-12)
     }
 }

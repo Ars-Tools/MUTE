@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 #define PSP_PLATE_MAX_PINS 128
-#define PSP_PLATE_MAX_MODES 192
+#define PSP_PLATE_MAX_MODES 256
 #define PSP_PLATE_MAX_ZONES 8
 #define PSP_PLATE_DEFAULT_NX 9
 #define PSP_PLATE_DEFAULT_NY 8
@@ -101,14 +101,14 @@ void psp_plate_fem_reset_state(PSPPlateFEM *plate);
 /// Update modal damping/rotation coefficients without re-solving FEM
 void psp_plate_fem_update_damping(PSPPlateFEM *plate, double loss_factor);
 
-/// Block-vectorized stepping across `frame_count <= 32` samples via AMX `cblas_dgemm` + `simd_double2`
+/// Block-vectorized stepping in chunks of at most 32 samples via AMX `cblas_dgemm` + `simd_double2`
 /// `pin_forces_block` has shape `[frame_count x num_pins]`; `out_zone_vol_accel_block` has shape `[frame_count x num_zones]`.
 void psp_plate_fem_step_block(PSPPlateFEM *plate,
                               const double *pin_forces_block,
                               double *out_zone_vol_accel_block,
                               int32_t frame_count);
 
-/// Single-sample convenience wrapper around `psp_plate_fem_step_block`
+/// Single-sample feedback path with one frame of scratch storage
 void psp_plate_fem_step_sample(PSPPlateFEM *plate,
                                const double *pin_forces_N,
                                double *out_zone_vol_accel_m3_s2);
