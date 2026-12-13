@@ -35,6 +35,7 @@ module Acoustica {
     header "psp_stiff_string.h"
     header "psp_plate_fem.h"
     header "psp_screen_bem.h"
+    header "psp_room.h"
     export *
 }
 //module ComplexSolvers {
