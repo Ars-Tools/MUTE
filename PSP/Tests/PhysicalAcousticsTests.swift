@@ -148,7 +148,7 @@ struct PhysicalAcousticsTests {
         #expect(abs(channelEnergy[0] - channelEnergy[2]) > 0.0)
     }
 
-    @Test("256 plate modes give the same radiation for sample feedback and block stepping")
+    @Test("288 plate modes give the same radiation for sample feedback and block stepping")
     func plateFeedback() throws {
         let params = PSPPlateParamsSI(
             width_x_m: 1.48, length_y_m: 1.18, center_thickness_m: 0.0088,
@@ -160,7 +160,7 @@ struct PhysicalAcousticsTests {
         let pins = (0..<88).map { 0.2 + Double($0) * 0.68 / 87 }
         let plate = try #require(FEM.Plate2D(params: params, pinNormalizedX: pins, pinNormalizedY: pins,
                                              maxModalFreqHz: 22_000))
-        #expect(plate.modeCount == 256)
+        #expect(plate.modeCount == 288)
         let frames = 129
         var input = [Double](repeating: 0, count: frames * pins.count)
         for i in 0..<(65 * pins.count) { input[i] = sin(Double(i) * 0.04) }

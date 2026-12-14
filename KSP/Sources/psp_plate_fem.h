@@ -15,7 +15,8 @@ extern "C" {
 #endif
 
 #define PSP_PLATE_MAX_PINS 128
-#define PSP_PLATE_MAX_MODES 256
+// Full free basis of the default 9 × 8 Hermite mesh after rim constraints.
+#define PSP_PLATE_MAX_MODES 288
 #define PSP_PLATE_MAX_ZONES 8
 #define PSP_PLATE_DEFAULT_NX 9
 #define PSP_PLATE_DEFAULT_NY 8
