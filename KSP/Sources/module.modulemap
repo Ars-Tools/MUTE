@@ -33,6 +33,7 @@ module Acoustica {
     header "gl_quadrature.h"
     header "bem.h"
     header "psp_stiff_string.h"
+    textual header "psp_stiff_string_contact.h"
     header "psp_plate_fem.h"
     header "psp_screen_bem.h"
     header "psp_room.h"
