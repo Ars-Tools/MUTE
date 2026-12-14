@@ -140,6 +140,20 @@ bool psp_plate_fem_init(PSPPlateFEM *plate,
     plate->num_pins = PINS;
     plate->num_zones = ZONES;
 
+    // The broadband path interpolates by pin index, independent of the FEM
+    // shape functions. Unused entries are zero from the plate initialization.
+    if (ZONES > 1) {
+        const double denom = PINS > 1 ? (double)(PINS - 1) : 1.0;
+        for (int32_t k = 0; k < PINS; ++k) {
+            const double zp = ((double)k / denom) * (double)(ZONES - 1);
+            int32_t z0 = (int32_t)zp;
+            if (z0 > ZONES - 2) z0 = ZONES - 2;
+            const double zf = zp - (double)z0;
+            plate->hf_pin_weights[z0 * PSP_PLATE_MAX_PINS + k] = 1.0 - zf;
+            plate->hf_pin_weights[(z0 + 1) * PSP_PLATE_MAX_PINS + k] = zf;
+        }
+    }
+
     const int32_t nodes_x = NX + 1;
     const int32_t nodes_y = NY + 1;
     const int32_t num_nodes = nodes_x * nodes_y;
@@ -646,18 +660,8 @@ void step_frames(PSPPlateFEM *plate, const double *pin_forces_block,
             if (ZONES == 1) {
                 for (int32_t k = 0; k < PINS; k++) zone_force[0] += bf[k];
             } else {
-                double const denom = (PINS > 1) ? (double)(PINS - 1) : 1.0;
-                double const max_z_span = (double)(ZONES - 1);
-                for (int32_t k = 0; k < PINS; k++) {
-                    double f = bf[k];
-                    if (f == 0.0) continue;
-                    double zp = ((double)k / denom) * max_z_span;
-                    int z0 = (int)zp;
-                    if (z0 > ZONES - 2) z0 = ZONES - 2;
-                    double zf = zp - (double)z0;
-                    zone_force[z0] += f * (1.0 - zf);
-                    zone_force[z0 + 1] += f * zf;
-                }
+                for (int32_t z = 0; z < ZONES; ++z)
+                    zone_force[z] = cblas_ddot(PINS, plate->hf_pin_weights + z * PSP_PLATE_MAX_PINS, 1, bf, 1);
             }
         }
 

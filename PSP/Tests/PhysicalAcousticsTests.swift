@@ -161,6 +161,23 @@ struct PhysicalAcousticsTests {
         let plate = try #require(FEM.Plate2D(params: params, pinNormalizedX: pins, pinNormalizedY: pins,
                                              maxModalFreqHz: 22_000))
         #expect(plate.modeCount == 288)
+        // Reproduce the scalar broadband interpolation, including both endpoints.
+        var expected = [Double](repeating: 0, count: 4)
+        let drive = pins.indices.map { cos(Double($0) * 0.17) }
+        for (k, force) in drive.enumerated() {
+            let x = Double(k) / Double(pins.count - 1) * 3
+            let z = min(Int(x), 2)
+            let fraction = x - Double(z)
+            expected[z] += force * (1 - fraction)
+            expected[z + 1] += force * fraction
+        }
+        var radiation = [Double](repeating: 0, count: 4)
+        plate.stepBlock(pinForces: drive, zoneVolumeAccelerations: &radiation, frameCount: 1)
+        withUnsafeBytes(of: plate.rawPointer.pointee.hf_prev_force) { bytes in
+            let actual = bytes.bindMemory(to: Double.self)
+            for z in 0..<4 { #expect(abs(actual[z] - 0.92 * expected[z]) < 1e-13) }
+        }
+        plate.reset()
         let frames = 129
         var input = [Double](repeating: 0, count: frames * pins.count)
         for i in 0..<(65 * pins.count) { input[i] = sin(Double(i) * 0.04) }

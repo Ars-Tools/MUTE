@@ -79,6 +79,9 @@ typedef struct {
     double hf_accel_lp[PSP_PLATE_MAX_ZONES];
     double hf_prev_force[PSP_PLATE_MAX_ZONES];
     double zone_center_xyz_m[PSP_PLATE_MAX_ZONES][3];
+
+    /* Linear pin interpolation into the broadband radiation zones, fixed at init. */
+    double hf_pin_weights[PSP_PLATE_MAX_ZONES * PSP_PLATE_MAX_PINS] __attribute__((aligned(16)));
 } PSPPlateFEM;
 
 /// Assemble 2D Bogner-Fox-Schmit C1 plate FEM & solve generalized eigenproblem via LAPACK `dsygvd_`.
