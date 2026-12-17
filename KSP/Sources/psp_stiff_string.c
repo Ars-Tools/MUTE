@@ -47,10 +47,21 @@ double psp_stiff_string_tension_for_hz(const PSPStringParamsSI *p, double target
 
 int32_t psp_stiff_string_recommended_modes(const PSPStringParamsSI *p, double fs_out) {
     if (!p || fs_out <= 0.0) return 8;
-    double const f_est = sqrt(fmax(10.0, p->tension_N) / fmax(1.0e-5, p->linear_density_kg_m))
-                       / (2.0 * fmax(0.03, p->length_m));
-    int32_t m = (int32_t)floor((0.47 * fs_out) / fmax(15.0, f_est));
+    // Count partials of the stiff string, f_m = m f0 sqrt(1 + B m^2), below the 0.47 fs
+    // ceiling of psp_stiff_string_update_modes_vforce. Use its clamps so both agree.
+    // Counting with the ideal harmonic series kept up to 45 % of a treble wire's modes
+    // above the ceiling, where they ran at a clamped angle with no bridge port.
+    double const L = clampd(p->length_m, 0.03, 3.5);
+    double const mu = clampd(p->linear_density_kg_m, 1.0e-4, 0.5);
+    double const T = clampd(p->tension_N, 10.0, 5000.0);
+    double const f0 = fmax(15.0, sqrt(T / mu) / (2.0 * L));
+    double const B = fmax(0.0, psp_stiff_string_inharmonicity_B(p));
+    double const X = (0.47 * fs_out) / f0;
+    // Positive root of B m^4 + m^2 = X^2, written to avoid cancellation as B -> 0.
+    double const m2 = 2.0 * X * X / (1.0 + sqrt(1.0 + 4.0 * B * X * X));
+    int32_t m = (int32_t)floor(sqrt(m2));
     if (m > PSP_MAX_MODES_PER_STRING) m = PSP_MAX_MODES_PER_STRING;
+    while (m > 4 && (double)m * f0 * sqrt(1.0 + B * (double)m * (double)m) >= 0.47 * fs_out) --m;
     if (m < 4) m = 4;
     return m;
 }

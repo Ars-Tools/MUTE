@@ -72,7 +72,7 @@ double psp_stiff_string_fundamental_hz(const PSPStringParamsSI *p);
 /// Exact inverse SI tension T [N] required to achieve `target_f0_hz` given L, mu, d, E
 double psp_stiff_string_tension_for_hz(const PSPStringParamsSI *p, double target_f0_hz);
 
-/// Recommended alias-free modal count for sample rate `fs_out` [4 .. PSP_MAX_MODES_PER_STRING]
+/// Number of stiff-string partials below 0.47 `fs_out`, inharmonicity included [4 .. PSP_MAX_MODES_PER_STRING]
 int32_t psp_stiff_string_recommended_modes(const PSPStringParamsSI *p, double fs_out);
 
 /// Derive Hunt-Crossley nonlinear contact stiffness K [N/m^p] and exponent p from SI felt parameters
