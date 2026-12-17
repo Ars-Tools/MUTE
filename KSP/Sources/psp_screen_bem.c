@@ -1,6 +1,6 @@
 //
 //  psp_screen_bem.c
-//  MUTE — Generic 3D Phase-Extracted Open-Screen Helmholtz BEM & Arbitrary N-Mic FIR Convolver
+//  MUTE — 3D Open-Space Complex-Frequency Helmholtz BEM & Zero-Latency Partitioned N-Mic Convolver
 //
 #include <complex.h>
 #include "psp_screen_bem.h"
@@ -15,8 +15,39 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+#define PSP_BEM_GL2D_ORDER 5
+#define PSP_BEM_GL2D_PTS (PSP_BEM_GL2D_ORDER * PSP_BEM_GL2D_ORDER)
+#define PSP_BEM_DIAG_GL_ORDER 12
+
+typedef struct {
+    simd_double3 pos;
+    simd_double3 tx;
+    simd_double3 ty;
+    simd_double3 n;
+    double ax;
+    double ay;
+    double area;
+    double a_eq;
+    double compliance;
+} BEMPanel3D;
+
+typedef struct {
+    double r_tot[PSP_BEM_GL2D_PTS];
+    double r_mic[PSP_BEM_GL2D_PTS];
+    double gx_sub[PSP_BEM_GL2D_PTS];
+    double gy_sub[PSP_BEM_GL2D_PTS];
+    double base_scale[PSP_BEM_GL2D_PTS];
+    double inner_weight;
+    double max_r_tot;
+} PrecompRadQuad;
+
 static inline double clampd(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static inline double smoothstep_d(double edge0, double edge1, double x) {
+    double const t = clampd((x - edge0) / fmax(1.0e-9, edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 static inline int32_t clamp_mics(int32_t n) {
@@ -31,6 +62,326 @@ static inline int32_t clamp_zones(int32_t z) {
     return z;
 }
 
+static inline vDSP_Length select_fir_log2n(double fs) {
+    if (fs <= 52000.0) return 10; /* 1024 taps (~21.3 ms @ 48 kHz) */
+    if (fs <= 104000.0) return 11; /* 2048 taps (~21.3 ms @ 96 kHz) */
+    return 12; /* 4096 taps (~21.3 ms @ 192 kHz) */
+}
+
+static inline void compute_fir_support(const double *fir, int32_t L, int32_t *out_off, int32_t *out_len) {
+    int32_t k0 = 0;
+    while (k0 < L && fir[k0] == 0.0) k0++;
+    if (k0 >= L) {
+        *out_off = 0;
+        *out_len = 0;
+        return;
+    }
+    int32_t k1 = L - 1;
+    while (k1 > k0 && fir[k1] == 0.0) k1--;
+    *out_off = k0;
+    *out_len = k1 - k0 + 1;
+}
+
+static void map_sinh_1d_gl5(const double *gl_t,
+                            const double *gl_w,
+                            double lo, double hi,
+                            double u0, double b_raw,
+                            double out_u[PSP_BEM_GL2D_ORDER],
+                            double out_w[PSP_BEM_GL2D_ORDER]) {
+    double const b = fmax(1.0e-3, b_raw);
+    double const eta_lo = asinh((lo - u0) / b);
+    double const eta_hi = asinh((hi - u0) / b);
+    double const mu  = 0.5 * (eta_hi - eta_lo);
+    double const mid = 0.5 * (eta_hi + eta_lo);
+
+    double tau[PSP_BEM_GL2D_ORDER];
+    double sh[PSP_BEM_GL2D_ORDER];
+    double ch[PSP_BEM_GL2D_ORDER];
+    int const n_i = PSP_BEM_GL2D_ORDER;
+
+    vDSP_vsmsaD(gl_t, 1, &mu, &mid, tau, 1, PSP_BEM_GL2D_ORDER);
+    vvsinh(sh, tau, &n_i);
+    vvcosh(ch, tau, &n_i);
+
+    vDSP_vsmsaD(sh, 1, &b, &u0, out_u, 1, PSP_BEM_GL2D_ORDER);
+    double const jac_scale = b * mu;
+    vDSP_vmulD(gl_w, 1, ch, 1, out_w, 1, PSP_BEM_GL2D_ORDER);
+    vDSP_vsmulD(out_w, 1, &jac_scale, out_w, 1, PSP_BEM_GL2D_ORDER);
+}
+
+static void build_sinh_2d_gl5(const gl_quadrature_t *gl5,
+                              double ax, double ay,
+                              simd_double2 proj, double standoff,
+                              simd_double2 out_pts[PSP_BEM_GL2D_PTS],
+                              double out_w2d[PSP_BEM_GL2D_PTS],
+                              double out_du[PSP_BEM_GL2D_PTS],
+                              double out_dv[PSP_BEM_GL2D_PTS]) {
+    const double *gl_t = gl5->factor;
+    const double *gl_w = gl5->factor + PSP_BEM_GL2D_ORDER;
+    double u[PSP_BEM_GL2D_ORDER], wu[PSP_BEM_GL2D_ORDER];
+    double v[PSP_BEM_GL2D_ORDER], wv[PSP_BEM_GL2D_ORDER];
+
+    double const px = clampd(proj.x, -0.65 * ax, +0.65 * ax);
+    double const py = clampd(proj.y, -0.65 * ay, +0.65 * ay);
+
+    map_sinh_1d_gl5(gl_t, gl_w, -0.5 * ax, +0.5 * ax, px, standoff, u, wu);
+    map_sinh_1d_gl5(gl_t, gl_w, -0.5 * ay, +0.5 * ay, py, standoff, v, wv);
+
+    for (int ix = 0; ix < PSP_BEM_GL2D_ORDER; ix++) {
+        for (int iy = 0; iy < PSP_BEM_GL2D_ORDER; iy++) {
+            int const q = ix * PSP_BEM_GL2D_ORDER + iy;
+            out_pts[q] = (simd_double2){u[ix], v[iy]};
+            out_w2d[q] = wu[ix] * wv[iy];
+            out_du[q]  = wu[ix];
+            out_dv[q]  = wv[iy];
+        }
+    }
+}
+
+/* Exact Hadamard finite-part integral over an equivalent disk r < a_eq for an oblique
+ * phase-extracted wave e^(-i k r sin(theta_inc) cos(phi)):
+ *   I = -J0(s_w a) e^(-i k_c a) / (2 a) - i k_c / 2 - (1/2) int_0^a (s_w J1(s_w r) / r) e^(-i k_c r) dr
+ * Matches static -1/(2a) at k->0, exterior boundary phase e^(-i k_c a) across r=a,
+ * and Kirchhoff oblique wave impedance -i k_c cos(theta_inc) / 2 at k*a >> 1. */
+static inline double _Complex exact_oblique_disk_diag(double _Complex k_c,
+                                                      double k_real,
+                                                      double c_inc,
+                                                      double a_eq,
+                                                      const double *gl12_t,
+                                                      const double *gl12_w) {
+    double const s_inc = sqrt(fmax(0.0, 1.0 - c_inc * c_inc));
+    double const s_w = k_real * s_inc;
+    double _Complex const term_bdy =
+        -j0(s_w * a_eq) * cexp(-I * k_c * a_eq) / (2.0 * a_eq) - 0.5 * I * k_c;
+
+    if (s_w * a_eq < 1.0e-9) {
+        return term_bdy;
+    }
+
+    double const half_a = 0.5 * a_eq;
+    double _Complex integ = 0.0;
+    for (int q = 0; q < PSP_BEM_DIAG_GL_ORDER; q++) {
+        double const r = half_a * (gl12_t[q] + 1.0);
+        double const w = half_a * gl12_w[q];
+        double const kernel_r = (s_w * r > 1.0e-8) ? (s_w * j1(s_w * r) / r) : (0.5 * s_w * s_w);
+        integ += w * kernel_r * cexp(-I * k_c * r);
+    }
+    return term_bdy - 0.5 * integ;
+}
+
+static void build_lid_panels(const PSPScreenBEM *bem,
+                             double rho0,
+                             BEMPanel3D out_panels[PSP_BEM_NUM_PANELS]) {
+    const int32_t NX = PSP_BEM_SCREEN_NX;
+    const int32_t NY = PSP_BEM_SCREEN_NY;
+    const double wx = fmax(0.05, bem->si.screen_width_x_m);
+    const double ly = fmax(0.05, bem->si.screen_length_y_m);
+
+    /* Closed lid (0 deg) rests on felt/music-desk rail (~2 cm front clearance on a grand piano) */
+    const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
+    const double eff_deg = fmax(0.8, angle_deg);
+    const double theta = eff_deg * (M_PI / 180.0);
+    const double cos_t = cos(theta);
+    const double sin_t = sin(theta);
+
+    const simd_double3 lid_tx = {cos_t,  0.0, sin_t};
+    const simd_double3 lid_ty = {0.0,    1.0, 0.0};
+    const simd_double3 lid_n  = {-sin_t, 0.0, cos_t}; /* +n = outer/shadow side, -n = inner reflective face */
+
+    const double lid_ax = wx / (double)NX;
+    const double lid_ay = ly / (double)NY;
+    const double lid_area = lid_ax * lid_ay;
+    const double lid_a_eq = sqrt(lid_area / M_PI);
+    /* Hardwood lacquered lid (~20 mm maple/mahogany, areal mass ~18 kg/m^2) low-bass mass-law compliance */
+    const double lid_compliance = rho0 / 18.0;
+
+    int32_t count = 0;
+    for (int32_t iy = 0; iy < NY; iy++) {
+        for (int32_t ix = 0; ix < NX; ix++) {
+            double const u_s = ((double)ix + 0.5) * lid_ax;
+            double const v_s = ((double)iy + 0.5) * lid_ay;
+            out_panels[count++] = (BEMPanel3D){
+                .pos = {u_s * cos_t, v_s, bem->si.hinge_z_m + u_s * sin_t},
+                .tx = lid_tx,
+                .ty = lid_ty,
+                .n = lid_n,
+                .ax = lid_ax,
+                .ay = lid_ay,
+                .area = lid_area,
+                .a_eq = lid_a_eq,
+                .compliance = lid_compliance
+            };
+        }
+    }
+}
+
+/* Excess path length over the top edge of the case rim (z = hinge_z_m) when a receiver
+ * is placed outside [0, wx] x [0, ly] below rim height while the soundboard is recessed inside.
+ * Returns 0.0 identically whenever the straight line of sight passes through the top rim aperture. */
+static double compute_rim_lip_detour(const PSPScreenBEM *bem,
+                                     simd_double3 vz,
+                                     simd_double3 vm) {
+    if (bem->si.case_rim_depth_m <= 0.005) return 0.0;
+    double const z_rim = bem->si.hinge_z_m;
+    if (vz.z >= z_rim - 0.01) return 0.0;
+
+    double const wx = fmax(0.05, bem->si.screen_width_x_m);
+    double const ly = fmax(0.05, bem->si.screen_length_y_m);
+
+    if (vm.z > vz.z + 1.0e-4) {
+        double const t = (z_rim - vz.z) / (vm.z - vz.z);
+        if (t > 0.0 && t <= 1.0) {
+            double const x_hit = vz.x + t * (vm.x - vz.x);
+            double const y_hit = vz.y + t * (vm.y - vz.y);
+            if (x_hit >= -0.02 && x_hit <= wx + 0.02 && y_hit >= -0.02 && y_hit <= ly + 0.02) {
+                return 0.0;
+            }
+        }
+    }
+
+    /* Closest point on the rectangular rim lip [0, wx] x [0, ly] at z = z_rim to the direct chord */
+    simd_double3 const mid = 0.5 * (vz + vm);
+    simd_double3 const p_lip = {
+        clampd(mid.x, 0.0, wx),
+        clampd(mid.y, 0.0, ly),
+        z_rim
+    };
+    double const r_dir = fmax(0.05, simd_distance(vz, vm));
+    double const r_via = simd_distance(vz, p_lip) + simd_distance(p_lip, vm);
+    return fmax(0.0, r_via - r_dir);
+}
+
+static bool ensure_bem_fft_and_buffers(PSPScreenBEM *bem,
+                                       int32_t zones,
+                                       int32_t mics,
+                                       vDSP_Length req_log2n) {
+    if (!bem->fft_setup || bem->fft_log2n != req_log2n) {
+        if (bem->fft_setup) {
+            vDSP_destroy_fftsetupD(bem->fft_setup);
+        }
+        bem->fft_log2n = req_log2n;
+        bem->fft_setup = vDSP_create_fftsetupD(req_log2n, kFFTRadix2);
+        if (!bem->fft_setup) return false;
+    }
+
+    if (!bem->part_fft_setup) {
+        bem->part_fft_setup = vDSP_create_fftsetupD(7, kFFTRadix2); /* 2^7 = 128-pt overlap-save */
+        if (!bem->part_fft_setup) return false;
+    }
+
+    int32_t const fir_len = 1 << req_log2n;
+    int32_t const num_parts = fir_len / PSP_BEM_PART_LEN;
+    int32_t const p_tail = (num_parts > 1) ? (num_parts - 1) : 1;
+
+    size_t const slots = (size_t)mics * (size_t)p_tail * (size_t)zones * 2u;
+    size_t const spec_elems = slots * (size_t)(2 * PSP_BEM_PART_LEN);
+
+    if (!bem->tail_spec || bem->tail_spec_elems < spec_elems) {
+        double *new_spec = (double *)calloc(spec_elems, sizeof(double));
+        if (!new_spec) return false;
+        free(bem->tail_spec);
+        bem->tail_spec = new_spec;
+        bem->tail_spec_elems = spec_elems;
+    } else {
+        memset(bem->tail_spec, 0, spec_elems * sizeof(double));
+    }
+
+    if (!bem->tail_active || bem->tail_active_elems < slots) {
+        uint8_t *new_act = (uint8_t *)calloc(slots, sizeof(uint8_t));
+        if (!new_act) return false;
+        free(bem->tail_active);
+        bem->tail_active = new_act;
+        bem->tail_active_elems = slots;
+    } else {
+        memset(bem->tail_active, 0, slots * sizeof(uint8_t));
+    }
+
+    bem->fir_len = fir_len;
+    bem->num_parts = num_parts;
+    return true;
+}
+
+/* Real-time zero-allocation evaluation of next 64-sample tail partition from FDL spectra */
+static void eval_tail_partition_rt(PSPScreenBEM *bem) {
+    int32_t const num_parts = bem->num_parts;
+    int32_t const M_avail = clamp_mics(bem->si.num_mics > 0 ? bem->si.num_mics : 2);
+    if (num_parts <= 1 || !bem->part_fft_setup || !bem->tail_spec || !bem->tail_active) {
+        for (int32_t ch = 0; ch < M_avail; ch++) {
+            memset(bem->tail_out[ch], 0, PSP_BEM_PART_LEN * sizeof(double));
+        }
+        return;
+    }
+
+    int32_t const ZONES = clamp_zones(bem->num_zones > 0 ? bem->num_zones : 4);
+    int32_t const p_tail = num_parts - 1;
+    int32_t const head = bem->fdl_head;
+    int32_t const ring_mask = PSP_BEM_MAX_PARTS - 1;
+
+    double acc_re[PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double acc_im[PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double y_time[2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+
+    DSPDoubleSplitComplex acc_split = {acc_re, acc_im};
+    DSPDoubleSplitComplex acc_tail  = {acc_re + 1, acc_im + 1};
+    vDSP_Length const tail_bins = (vDSP_Length)(PSP_BEM_PART_LEN - 1);
+
+    for (int32_t ch = 0; ch < M_avail; ch++) {
+        memset(acc_re, 0, sizeof(acc_re));
+        memset(acc_im, 0, sizeof(acc_im));
+        double dc_sum = 0.0;
+        double nyq_sum = 0.0;
+        bool any_active = false;
+
+        for (int32_t pt = 0; pt < p_tail; pt++) {
+            int32_t const ring_idx = (head + pt) & ring_mask;
+            size_t const base_slot = (((size_t)ch * (size_t)p_tail + (size_t)pt) * (size_t)ZONES) * 2u;
+
+            for (int32_t z = 0; z < ZONES; z++) {
+                size_t const s_dir = base_slot + (size_t)z * 2u;
+                if (bem->tail_active[s_dir]) {
+                    any_active = true;
+                    double *u_re = bem->fdl_dir_re[ring_idx][z];
+                    double *u_im = bem->fdl_dir_im[ring_idx][z];
+                    double *h_re = bem->tail_spec + s_dir * (size_t)(2 * PSP_BEM_PART_LEN);
+                    double *h_im = h_re + PSP_BEM_PART_LEN;
+
+                    dc_sum  += u_re[0] * h_re[0];
+                    nyq_sum += u_im[0] * h_im[0];
+                    DSPDoubleSplitComplex u_tail = {u_re + 1, u_im + 1};
+                    DSPDoubleSplitComplex h_tail = {h_re + 1, h_im + 1};
+                    vDSP_zvmaD(&u_tail, 1, &h_tail, 1, &acc_tail, 1, &acc_tail, 1, tail_bins);
+                }
+
+                size_t const s_refl = s_dir + 1u;
+                if (bem->tail_active[s_refl]) {
+                    any_active = true;
+                    double *u_re = bem->fdl_refl_re[ring_idx][z];
+                    double *u_im = bem->fdl_refl_im[ring_idx][z];
+                    double *h_re = bem->tail_spec + s_refl * (size_t)(2 * PSP_BEM_PART_LEN);
+                    double *h_im = h_re + PSP_BEM_PART_LEN;
+
+                    dc_sum  += u_re[0] * h_re[0];
+                    nyq_sum += u_im[0] * h_im[0];
+                    DSPDoubleSplitComplex u_tail = {u_re + 1, u_im + 1};
+                    DSPDoubleSplitComplex h_tail = {h_re + 1, h_im + 1};
+                    vDSP_zvmaD(&u_tail, 1, &h_tail, 1, &acc_tail, 1, &acc_tail, 1, tail_bins);
+                }
+            }
+        }
+
+        if (!any_active) {
+            memset(bem->tail_out[ch], 0, PSP_BEM_PART_LEN * sizeof(double));
+        } else {
+            acc_re[0] = dc_sum;
+            acc_im[0] = nyq_sum;
+            vDSP_fft_zripD(bem->part_fft_setup, &acc_split, 1, 7, kFFTDirection_Inverse);
+            vDSP_ztocD(&acc_split, 1, (DSPDoubleComplex *)y_time, 2, PSP_BEM_PART_LEN);
+            /* Overlap-save keeps the valid linear-convolution second half [64 .. 127] */
+            memcpy(bem->tail_out[ch], y_time + PSP_BEM_PART_LEN, PSP_BEM_PART_LEN * sizeof(double));
+        }
+    }
+}
+
 bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                                const double (*zone_centers_xyz_m)[3]) {
     if (!bem || !zone_centers_xyz_m) return false;
@@ -40,47 +391,23 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     const int32_t M_MICS = clamp_mics(bem->si.num_mics > 0 ? bem->si.num_mics : 2);
     bem->si.num_mics = M_MICS;
 
-    const int32_t NX = PSP_BEM_SCREEN_NX;
-    const int32_t NY = PSP_BEM_SCREEN_NY;
-    const int32_t N_PANELS = PSP_BEM_NUM_PANELS;
-    const int32_t N_FFT = PSP_BEM_FIR_LEN;
-    const int32_t N_BINS = N_FFT / 2 + 1;
+    const double fs = (bem->fs_out > 8000.0) ? bem->fs_out : 48000.0;
+    bem->fs_out = fs;
 
-    const double fs = bem->fs_out;
+    const vDSP_Length req_log2n = select_fir_log2n(fs);
+    if (!ensure_bem_fft_and_buffers(bem, ZONES, M_MICS, req_log2n)) {
+        return false;
+    }
+
+    const int32_t N_FFT = bem->fir_len;
+    const int32_t N_BINS = N_FFT / 2 + 1;
+    const int32_t P_TAIL = bem->num_parts - 1;
+    const int32_t N_PANELS = PSP_BEM_NUM_PANELS;
+
     const double c0 = clampd(bem->si.speed_of_sound_m_s, 300.0, 400.0);
     const double rho0 = clampd(bem->si.air_density_kg_m3, 0.8, 1.6);
-
     const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
-    const double eff_deg = fmax(2.0, angle_deg);
-    const double theta = eff_deg * (M_PI / 180.0);
-    const double cos_t = cos(theta);
-    const double sin_t = sin(theta);
-
-    const simd_double3 v_tx = {cos_t,  0.0, sin_t};
-    const simd_double3 v_ty = {0.0,    1.0, 0.0};
-    const simd_double3 v_n  = {-sin_t, 0.0, cos_t};
-
-    const double ax = fmax(0.05, bem->si.screen_width_x_m) / (double)NX;
-    const double ay = fmax(0.05, bem->si.screen_length_y_m) / (double)NY;
-    const double panel_area = ax * ay;
-    const double inv_panel_area = 1.0 / panel_area;
-    const double a_eq = sqrt(panel_area / M_PI);
-    const simd_double2 panel_lo = {-0.5 * ax, -0.5 * ay};
-    const simd_double2 panel_hi = {+0.5 * ax, +0.5 * ay};
-
-    simd_double3 panel_pos[PSP_BEM_NUM_PANELS];
-    for (int32_t iy = 0; iy < NY; iy++) {
-        for (int32_t ix = 0; ix < NX; ix++) {
-            int32_t idx = iy * NX + ix;
-            double u_s = ((double)ix + 0.5) * ax;
-            double v_s = ((double)iy + 0.5) * ay;
-            panel_pos[idx] = (simd_double3){
-                u_s * cos_t,
-                v_s,
-                bem->si.hinge_z_m + u_s * sin_t
-            };
-        }
-    }
+    const double open_gate = smoothstep_d(2.0, 9.0, angle_deg);
 
     simd_double3 v_mics[PSP_BEM_MAX_MICS];
     for (int32_t ch = 0; ch < M_MICS; ch++) {
@@ -100,115 +427,229 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         };
     }
 
-    double R_pz[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double g_inc_x[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double g_inc_y[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    simd_double2 src_proj[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double src_standoff[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double rhs_moment_r3[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double rhs_moment_r2[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    BEMPanel3D panels[PSP_BEM_NUM_PANELS];
+    build_lid_panels(bem, rho0, panels);
 
-    gl_quadrature_t const * const gl2 = gl_quadrature_create(2);
-    gl_quadrature_t const * const gl4 = gl_quadrature_create(4);
-    gl_quadrature_t const * const gl6 = gl_quadrature_create(6);
-    if (!gl2 || !gl4 || !gl6) {
-        if (gl2) gl_quadrature_destroy(gl2);
-        if (gl4) gl_quadrature_destroy(gl4);
-        if (gl6) gl_quadrature_destroy(gl6);
+    gl_quadrature_t const * const gl5 = gl_quadrature_create(PSP_BEM_GL2D_ORDER);
+    gl_quadrature_t const * const gl12 = gl_quadrature_create(PSP_BEM_DIAG_GL_ORDER);
+    if (!gl5 || !gl12) {
+        if (gl5) gl_quadrature_destroy(gl5);
+        if (gl12) gl_quadrature_destroy(gl12);
         return false;
     }
+
+    PrecompRadQuad *rad_quad = (PrecompRadQuad *)calloc(
+        (size_t)(ZONES * M_MICS * N_PANELS), sizeof(PrecompRadQuad));
+
+    size_t const spec_elems = (size_t)(ZONES * M_MICS * N_BINS);
+    double _Complex *H_dir  = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
+    double _Complex *H_refl = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
+    double _Complex *A_base = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
+    double _Complex *A_zone = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
+    double _Complex *rhs_z  = (double _Complex *)malloc((size_t)N_PANELS * sizeof(double _Complex));
+    __LAPACK_int *ipiv      = (__LAPACK_int *)malloc((size_t)N_PANELS * sizeof(__LAPACK_int));
+    double *fir_work        = (double *)malloc((size_t)N_FFT * sizeof(double));
+    double *split_buf       = (double *)malloc((size_t)N_FFT * sizeof(double));
+    double *unweight_buf    = (double *)malloc((size_t)N_FFT * sizeof(double));
+
+    if (!rad_quad || !H_dir || !H_refl || !A_base || !A_zone || !rhs_z || !ipiv || !fir_work || !split_buf || !unweight_buf) {
+        gl_quadrature_destroy(gl5);
+        gl_quadrature_destroy(gl12);
+        free(rad_quad);
+        free(H_dir); free(H_refl);
+        free(A_base); free(A_zone); free(rhs_z); free(ipiv);
+        free(fir_work); free(split_buf); free(unweight_buf);
+        return false;
+    }
+
+    double R_pz[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double rn_pz[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double g_inc_x[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double g_inc_y[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double cos_inc[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double dR_rim[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
+    double max_r_lid[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
 
     for (int32_t z = 0; z < ZONES; z++) {
         simd_double3 const vz = v_zones[z];
         for (int32_t e = 0; e < N_PANELS; e++) {
-            simd_double3 const vp = panel_pos[e];
-            simd_double3 const d = vp - vz;
-            double const r_exact = fmax(1.0e-3, simd_length(d));
-            R_pz[z][e] = r_exact;
-            g_inc_x[z][e] = simd_dot(d, v_tx) / r_exact;
-            g_inc_y[z][e] = simd_dot(d, v_ty) / r_exact;
-
-            simd_double3 const rel = vz - vp;
-            simd_double2 const proj = {simd_dot(rel, v_tx), simd_dot(rel, v_ty)};
-            double const h_perp = fmax(0.01, fabs(simd_dot(rel, v_n)));
-            src_proj[z][e] = proj;
-            src_standoff[z][e] = h_perp;
-
-            __complex double const moments = gl_quadrature_integrate_sinh(
-                gl4, panel_lo, panel_hi, proj, h_perp,
-                ^(simd_double2 const * _Nonnull const pts,
-                  __complex double * _Nonnull const vals,
-                  intptr_t const n2) {
-                    for (intptr_t q = 0; q < n2; ++q) {
-                        simd_double3 const r_vec = (vp + pts[q].x * v_tx + pts[q].y * v_ty) - vz;
-                        double const R2 = fmax(1.0e-6, simd_length_squared(r_vec));
-                        double const R = sqrt(R2);
-                        double const rn = simd_dot(r_vec, v_n);
-                        vals[q] = (rn / (R2 * R)) + I * (rn / R2);
-                    }
-                });
-            rhs_moment_r3[z][e] = creal(moments) * inv_panel_area;
-            rhs_moment_r2[z][e] = cimag(moments) * inv_panel_area;
+            const BEMPanel3D *pan = &panels[e];
+            simd_double3 const d = pan->pos - vz;
+            double const r_c = fmax(1.0e-3, simd_length(d));
+            R_pz[z][e] = r_c;
+            rn_pz[z][e] = simd_dot(d, pan->n);
+            g_inc_x[z][e] = simd_dot(d, pan->tx) / r_c;
+            g_inc_y[z][e] = simd_dot(d, pan->ty) / r_c;
+            cos_inc[z][e] = fmax(0.10, fabs(rn_pz[z][e]) / r_c);
         }
     }
 
-    simd_double2 mic_proj[PSP_BEM_MAX_MICS][PSP_BEM_NUM_PANELS];
-    double mic_standoff[PSP_BEM_MAX_MICS][PSP_BEM_NUM_PANELS];
-    for (int32_t ch = 0; ch < M_MICS; ch++) {
-        for (int32_t e = 0; e < N_PANELS; e++) {
-            simd_double3 const rel = v_mics[ch] - panel_pos[e];
-            mic_proj[ch][e] = (simd_double2){simd_dot(rel, v_tx), simd_dot(rel, v_ty)};
-            mic_standoff[ch][e] = fmax(0.01, fabs(simd_dot(rel, v_n)));
+    simd_double2 pts_2d[PSP_BEM_GL2D_PTS];
+    double w_2d[PSP_BEM_GL2D_PTS];
+    double du_2d[PSP_BEM_GL2D_PTS];
+    double dv_2d[PSP_BEM_GL2D_PTS];
+
+    for (int32_t z = 0; z < ZONES; z++) {
+        simd_double3 const vz = v_zones[z];
+        for (int32_t ch = 0; ch < M_MICS; ch++) {
+            simd_double3 const vm = v_mics[ch];
+            dR_rim[z][ch] = compute_rim_lip_detour(bem, vz, vm);
+            double max_path = simd_distance(vz, vm) + dR_rim[z][ch];
+
+            for (int32_t e = 0; e < N_PANELS; e++) {
+                const BEMPanel3D *pan = &panels[e];
+                double const r_c = R_pz[z][e];
+                simd_double3 const rel_m = vm - pan->pos;
+                simd_double3 const rel_s = vz - pan->pos;
+                double const h_m = fmax(0.02, fabs(simd_dot(rel_m, pan->n)));
+                double const h_s = fmax(0.02, fabs(simd_dot(rel_s, pan->n)));
+
+                /* Focus Johnston sinh quadrature on the stationary-phase / ray-piercing point of R_s + R_m */
+                simd_double2 const p_s = {simd_dot(rel_s, pan->tx), simd_dot(rel_s, pan->ty)};
+                simd_double2 const p_m = {simd_dot(rel_m, pan->tx), simd_dot(rel_m, pan->ty)};
+                simd_double2 const proj = (h_m * p_s + h_s * p_m) / (h_s + h_m);
+                double const h_eff = fmax(0.02, (h_s * h_m) / (h_s + h_m));
+
+                build_sinh_2d_gl5(gl5, pan->ax, pan->ay, proj, h_eff, pts_2d, w_2d, du_2d, dv_2d);
+
+                PrecompRadQuad *rq = &rad_quad[(z * M_MICS + ch) * N_PANELS + e];
+
+                /* Coordinate-free inner-vs-shadow separation:
+                 * Only separate inner-face specular reflection into H_refl when BOTH source and mic
+                 * lie on the inner (-n) face of an open lid. Shadow-side diffraction/cancellation
+                 * stays 100% in H_dir so destructive interference p_free + p_scat = 0 is exact! */
+                double w_in = 0.0;
+                double const cos_m = simd_dot(rel_m, pan->n) / fmax(1.0e-3, simd_length(rel_m));
+                double const cos_s = simd_dot(rel_s, pan->n) / fmax(1.0e-3, simd_length(rel_s));
+                if (cos_m < 0.0 && cos_s < 0.0) {
+                    w_in = open_gate * smoothstep_d(0.005, 0.08, (-cos_m) * (-cos_s));
+                }
+                rq->inner_weight = w_in;
+
+                double pan_max_r = 0.0;
+                for (int q = 0; q < PSP_BEM_GL2D_PTS; q++) {
+                    simd_double3 const v_sp = pan->pos + pts_2d[q].x * pan->tx + pts_2d[q].y * pan->ty;
+                    simd_double3 const d_src = v_sp - vz;
+                    simd_double3 const d_mic = vm - v_sp;
+
+                    double const R_s = fmax(0.01, simd_length(d_src));
+                    double const R_m2 = fmax(1.0e-4, simd_length_squared(d_mic));
+                    double const R_m = sqrt(R_m2);
+
+                    double const tot_gx = simd_dot(d_src, pan->tx) / R_s - simd_dot(d_mic, pan->tx) / R_m;
+                    double const tot_gy = simd_dot(d_src, pan->ty) / R_s - simd_dot(d_mic, pan->ty) / R_m;
+                    double const r_tot = R_s + R_m;
+                    if (r_tot > pan_max_r) pan_max_r = r_tot;
+
+                    /* Spherical incident basis shape r_c / R_s keeps Kirchhoff jump uniform across near-field panels */
+                    double const sph_shape = r_c / R_s;
+                    rq->r_tot[q] = r_tot;
+                    rq->r_mic[q] = R_m;
+                    rq->gx_sub[q] = 0.5 * tot_gx * du_2d[q];
+                    rq->gy_sub[q] = 0.5 * tot_gy * dv_2d[q];
+                    rq->base_scale[q] = sph_shape * w_2d[q] * simd_dot(d_mic, pan->n) / (4.0 * M_PI * R_m2 * R_m);
+                }
+                rq->max_r_tot = pan_max_r;
+                if (pan_max_r > max_path) max_path = pan_max_r;
+            }
+            max_r_lid[z][ch] = max_path;
+        }
+    }
+
+    gl_quadrature_destroy(gl5);
+
+    const double *gl12_t = gl12->factor;
+    const double *gl12_w = gl12->factor + PSP_BEM_DIAG_GL_ORDER;
+
+    /* Precompute coplanar panel-to-panel 3D geometric tensors */
+    double pan_R[PSP_BEM_NUM_PANELS][PSP_BEM_NUM_PANELS];
+    double pan_ndot[PSP_BEM_NUM_PANELS][PSP_BEM_NUM_PANELS];
+    double pan_rn_prod[PSP_BEM_NUM_PANELS][PSP_BEM_NUM_PANELS];
+    double pan_gxr[PSP_BEM_NUM_PANELS][PSP_BEM_NUM_PANELS];
+    double pan_gyr[PSP_BEM_NUM_PANELS][PSP_BEM_NUM_PANELS];
+
+    for (int32_t col = 0; col < N_PANELS; col++) {
+        for (int32_t row = 0; row < N_PANELS; row++) {
+            if (row == col) {
+                pan_R[col][row] = 0.0;
+                pan_ndot[col][row] = 1.0;
+                pan_rn_prod[col][row] = 0.0;
+                pan_gxr[col][row] = 0.0;
+                pan_gyr[col][row] = 0.0;
+            } else {
+                simd_double3 const r_vec = panels[row].pos - panels[col].pos;
+                double const R = fmax(1.0e-3, simd_length(r_vec));
+                simd_double3 const r_hat = r_vec / R;
+                pan_R[col][row] = R;
+                pan_ndot[col][row] = simd_dot(panels[row].n, panels[col].n);
+                pan_rn_prod[col][row] = simd_dot(r_hat, panels[row].n) * simd_dot(r_hat, panels[col].n);
+
+                simd_double3 const dp = panels[col].pos - panels[row].pos;
+                pan_gxr[col][row] = simd_dot(dp, panels[col].tx) / R;
+                pan_gyr[col][row] = simd_dot(dp, panels[col].ty) / R;
+            }
         }
     }
 
     double min_dist = 100.0;
     for (int32_t z = 0; z < ZONES; z++) {
         for (int32_t ch = 0; ch < M_MICS; ch++) {
-            double d = simd_distance(v_zones[z], v_mics[ch]);
+            double const d = simd_distance(v_zones[z], v_mics[ch]);
             if (d < min_dist) min_dist = d;
         }
     }
+    /* Shared time origin with forte_room.c (earliest direct arrival lands at sample +8.0) */
     const double t_pre_offset = fmax(0.0, (min_dist / c0) - (8.0 / fs));
 
-    size_t spec_elems = (size_t)(ZONES * M_MICS * N_BINS);
-    double _Complex *H_dir = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
-    double _Complex *H_refl = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
-    double _Complex *A_base = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
-    double _Complex *A_zone = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
-    double _Complex *rhs_z  = (double _Complex *)malloc((size_t)N_PANELS * sizeof(double _Complex));
-    __LAPACK_int *ipiv = (__LAPACK_int *)malloc((size_t)N_PANELS * sizeof(__LAPACK_int));
+    /* Laplace Complex-Frequency Convolution Quadrature (CQ-BEM):
+     * Gentle contour shift sigma = 1.5 / T_fft avoids circular wrap-around while keeping
+     * time-domain unweighting exp(+sigma * t) < 1.8 across all open-space reflections. */
+    const double t_fft = (double)N_FFT / fs;
+    const double sigma_lap = 1.5 / t_fft;
+    const double k_imag_neg = sigma_lap / c0;
 
-    if (!H_dir || !H_refl || !A_base || !A_zone || !rhs_z || !ipiv) {
-        gl_quadrature_destroy(gl2); gl_quadrature_destroy(gl4); gl_quadrature_destroy(gl6);
-        free(H_dir); free(H_refl); free(A_base); free(A_zone); free(rhs_z); free(ipiv);
-        return false;
-    }
+    /* Open-bottom finite soundboard front-to-back dipole short-circuit roll-off when case rim is active */
+    const bool has_open_back_baffle = (bem->si.case_rim_depth_m > 0.005);
+    const double a_sb = sqrt((fmax(0.05, bem->si.screen_width_x_m) * fmax(0.05, bem->si.screen_length_y_m)) / M_PI);
+    const double omega_baffle = c0 / (0.40 * a_sb);
 
-    const double rim_enclosure_escape = 0.35 + 0.65 * clampd(angle_deg / 18.0, 0.0, 1.0);
-    const double screen_open_vis = clampd((angle_deg - 2.5) / 34.0, 0.0, 1.0);
-    const double panel_span = hypot(ax, ay);
+    const double f_nyq = 0.5 * fs;
+    const double f_aa_lo = 0.85 * f_nyq;
 
-    for (int32_t bin = 1; bin < N_BINS; bin++) {
+    for (int32_t bin = 0; bin < N_BINS; bin++) {
         double const freq = ((double)bin * fs) / (double)N_FFT;
+        double aa_win = 1.0;
+        if (freq >= f_nyq) {
+            aa_win = 0.0;
+        } else if (freq > f_aa_lo) {
+            aa_win = 0.5 * (1.0 + cos(M_PI * (freq - f_aa_lo) / (f_nyq - f_aa_lo)));
+        }
+
+        if (aa_win <= 0.0) {
+            continue;
+        }
+
         double const omega = 2.0 * M_PI * freq;
-        double const k_wav = omega / c0;
-        double _Complex const phase_advance = cexp(I * omega * t_pre_offset);
+        double const k_real = omega / c0;
+        double _Complex const s_lap = sigma_lap + I * omega;
+        double _Complex const k_c = k_real - I * k_imag_neg;
+        double _Complex const baffle_tf = has_open_back_baffle ? (s_lap / (s_lap + omega_baffle)) : 1.0;
+        double _Complex const phase_advance = aa_win * baffle_tf * cexp(s_lap * t_pre_offset);
 
-        double const ka = k_wav * panel_span;
-        gl_quadrature_t const * const gl_rad = (ka < 1.8) ? gl2 : ((ka < 5.5) ? gl4 : gl6);
-        double const sub_ax = ax / (double)gl_rad->length;
-        double const sub_ay = ay / (double)gl_rad->length;
-
-        double _Complex const diag_val = -(cexp(-I * k_wav * a_eq) + I * k_wav * a_eq) / (2.0 * a_eq);
+        /* Assemble 3D off-diagonal hypersingular dipole interaction matrix A_base */
         for (int32_t col = 0; col < N_PANELS; col++) {
+            double const s_col = panels[col].area;
             for (int32_t row = 0; row < N_PANELS; row++) {
                 if (row == col) {
-                    A_base[col * N_PANELS + row] = diag_val;
+                    A_base[col * N_PANELS + row] = 0.0;
                 } else {
-                    double const R = simd_distance(panel_pos[row], panel_pos[col]);
+                    double const R = pan_R[col][row];
+                    double _Complex const ikR = I * k_c * R;
+                    double _Complex const k2R2 = (k_c * R) * (k_c * R);
+                    double _Complex const tensor = pan_ndot[col][row] * (1.0 + ikR)
+                                                 - pan_rn_prod[col][row] * (3.0 + 3.0 * ikR - k2R2);
                     A_base[col * N_PANELS + row] =
-                        panel_area * (1.0 + I * k_wav * R) * cexp(-I * k_wav * R) / (4.0 * M_PI * R * R * R);
+                        s_col * tensor * cexp(-ikR) / (4.0 * M_PI * R * R * R);
                 }
             }
         }
@@ -217,28 +658,29 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
             simd_double3 const v_src = v_zones[z];
 
             for (int32_t col = 0; col < N_PANELS; col++) {
+                const BEMPanel3D *pan_c = &panels[col];
                 double const r_col = R_pz[z][col];
                 double const gx_c = g_inc_x[z][col];
                 double const gy_c = g_inc_y[z][col];
 
+                double _Complex const diag_z =
+                    exact_oblique_disk_diag(k_c, k_real, cos_inc[z][col], pan_c->a_eq, gl12_t, gl12_w)
+                    - pan_c->compliance;
+
                 for (int32_t row = 0; row < N_PANELS; row++) {
                     if (row == col) {
-                        A_zone[col * N_PANELS + row] = A_base[col * N_PANELS + row];
+                        A_zone[col * N_PANELS + row] = diag_z;
                     } else {
-                        simd_double3 const dp = panel_pos[col] - panel_pos[row];
-                        double const R = simd_length(dp);
-                        double const gx_r = simd_dot(dp, v_tx) / R;
-                        double const gy_r = simd_dot(dp, v_ty) / R;
-                        double const w_sinc = _simd_sinc(0.5 * k_wav * (gx_c + gx_r) * ax)
-                                            * _simd_sinc(0.5 * k_wav * (gy_c + gy_r) * ay);
-                        double const d_phase = k_wav * (R_pz[z][row] - r_col);
-                        A_zone[col * N_PANELS + row] =
-                            A_base[col * N_PANELS + row] * cexp(I * d_phase) * w_sinc;
+                        double const w_sinc = _simd_sinc(0.5 * k_real * (gx_c + pan_gxr[col][row]) * pan_c->ax)
+                                            * _simd_sinc(0.5 * k_real * (gy_c + pan_gyr[col][row]) * pan_c->ay);
+                        double _Complex const d_phase = I * k_c * (R_pz[z][row] - r_col);
+                        A_zone[col * N_PANELS + row] = A_base[col * N_PANELS + row] * cexp(d_phase) * w_sinc;
                     }
                 }
 
-                rhs_z[col] = (rho0 / (4.0 * M_PI))
-                           * (rhs_moment_r3[z][col] + I * k_wav * rhs_moment_r2[z][col]);
+                /* Spherical-basis collocated normal incident derivative -dp_free/dn * e^(+i k_c r_col) */
+                rhs_z[col] = (rho0 / (4.0 * M_PI)) * (rn_pz[z][col] / (r_col * r_col * r_col))
+                           * (1.0 + I * k_c * r_col);
             }
 
             __LAPACK_int n_lp = (__LAPACK_int)N_PANELS;
@@ -250,136 +692,215 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
 
             for (int32_t ch = 0; ch < M_MICS; ch++) {
                 simd_double3 const v_mic = v_mics[ch];
-                double _Complex p_scat = 0.0;
+                double _Complex p_scat_dir = 0.0;
+                double _Complex p_scat_refl = 0.0;
 
                 if (info == 0) {
+                    int const n_q = PSP_BEM_GL2D_PTS;
+                    double ph_r[PSP_BEM_GL2D_PTS];
+                    double sin_r[PSP_BEM_GL2D_PTS];
+                    double cos_r[PSP_BEM_GL2D_PTS];
+                    double neg_ki_rtot[PSP_BEM_GL2D_PTS];
+                    double damp_r[PSP_BEM_GL2D_PTS];
+
                     for (int32_t e = 0; e < N_PANELS; e++) {
                         double _Complex const mu_tilde = rhs_z[e];
-                        simd_double3 const v_pan = panel_pos[e];
+                        const PrecompRadQuad *rq = &rad_quad[(z * M_MICS + ch) * N_PANELS + e];
 
-                        bool const src_closer = (src_standoff[z][e] < mic_standoff[ch][e]);
-                        simd_double2 const proj = src_closer ? src_proj[z][e] : mic_proj[ch][e];
-                        double const standoff   = src_closer ? src_standoff[z][e] : mic_standoff[ch][e];
+                        for (int q = 0; q < PSP_BEM_GL2D_PTS; q++) {
+                            ph_r[q] = -k_real * rq->r_tot[q];
+                            neg_ki_rtot[q] = -k_imag_neg * rq->r_tot[q];
+                        }
+                        vvsincos(sin_r, cos_r, ph_r, &n_q);
+                        vvexp(damp_r, neg_ki_rtot, &n_q);
 
-                        double _Complex const panel_int = gl_quadrature_integrate_sinh(
-                            gl_rad, panel_lo, panel_hi, proj, standoff,
-                            ^(simd_double2 const * _Nonnull const pts,
-                              __complex double * _Nonnull const vals,
-                              intptr_t const n2) {
-                                double phase_arr[36];
-                                double sin_arr[36];
-                                double cos_arr[36];
-                                double amp_re[36];
-                                double amp_im[36];
+                        double _Complex panel_int = 0.0;
+                        for (int q = 0; q < PSP_BEM_GL2D_PTS; q++) {
+                            double const sinc_2d = _simd_sinc(k_real * rq->gx_sub[q])
+                                                 * _simd_sinc(k_real * rq->gy_sub[q]);
+                            double const sc = sinc_2d * rq->base_scale[q] * damp_r[q];
+                            double _Complex const ikRm = 1.0 + I * k_c * rq->r_mic[q];
+                            double _Complex const e_ph = cos_r[q] + I * sin_r[q];
+                            panel_int += sc * ikRm * e_ph;
+                        }
 
-                                for (intptr_t q = 0; q < n2; ++q) {
-                                    simd_double3 const v_sp = v_pan + pts[q].x * v_tx + pts[q].y * v_ty;
-                                    simd_double3 const d_src = v_sp - v_src;
-                                    simd_double3 const d_mic = v_mic - v_sp;
-
-                                    double const R_src = fmax(0.01, simd_length(d_src));
-                                    double const R_mic2 = fmax(1.0e-4, simd_length_squared(d_mic));
-                                    double const R_mic = sqrt(R_mic2);
-
-                                    double const tot_gx = simd_dot(d_src, v_tx) / R_src
-                                                        - simd_dot(d_mic, v_tx) / R_mic;
-                                    double const tot_gy = simd_dot(d_src, v_ty) / R_src
-                                                        - simd_dot(d_mic, v_ty) / R_mic;
-
-                                    double const sinc_2d = _simd_sinc(0.5 * k_wav * tot_gx * sub_ax)
-                                                         * _simd_sinc(0.5 * k_wav * tot_gy * sub_ay);
-
-                                    double const scale = sinc_2d * simd_dot(d_mic, v_n)
-                                                       / (4.0 * M_PI * R_mic2 * R_mic);
-                                    amp_re[q] = scale;
-                                    amp_im[q] = scale * k_wav * R_mic;
-                                    phase_arr[q] = -k_wav * (R_src + R_mic);
-                                }
-
-                                int const count_i = (int)n2;
-                                vvsincos(sin_arr, cos_arr, phase_arr, &count_i);
-
-                                for (intptr_t q = 0; q < n2; ++q) {
-                                    double const c = cos_arr[q];
-                                    double const s = sin_arr[q];
-                                    vals[q] = (amp_re[q] * c - amp_im[q] * s)
-                                            + I * (amp_re[q] * s + amp_im[q] * c);
-                                }
-                            });
-
-                        p_scat += mu_tilde * panel_int;
+                        double _Complex const p_pan = mu_tilde * panel_int;
+                        double const w_in = rq->inner_weight;
+                        p_scat_dir  += (1.0 - w_in) * p_pan;
+                        p_scat_refl += w_in * p_pan;
                     }
                 }
 
-                double const R_dir = fmax(0.10, simd_distance(v_src, v_mic));
-                double _Complex const p_free = rho0 * cexp(-I * k_wav * R_dir) / (4.0 * M_PI * R_dir);
+                double const R_dir = fmax(0.05, simd_distance(v_src, v_mic));
+                double const detour = dR_rim[z][ch];
+                double _Complex rim_diff = 1.0;
+                if (detour > 1.0e-5) {
+                    /* Causal minimum-phase Sommerfeld/Keller edge diffraction over the case rim lip */
+                    rim_diff = cexp(-I * k_c * detour) / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
+                }
+                double _Complex const p_free = (rho0 * cexp(-I * k_c * R_dir) / (4.0 * M_PI * R_dir)) * rim_diff;
 
                 size_t const idx = (size_t)((z * M_MICS + ch) * N_BINS + bin);
-                H_dir[idx]  = (p_free + (1.0 - screen_open_vis) * p_scat) * rim_enclosure_escape * phase_advance;
-                H_refl[idx] = (screen_open_vis * p_scat) * phase_advance;
+                H_dir[idx]  = (p_free + p_scat_dir) * phase_advance;
+                H_refl[idx] = p_scat_refl * phase_advance;
             }
         }
     }
 
+    gl_quadrature_destroy(gl12);
+
+    /* Enforce real values at DC (s = sigma + i*0) and Nyquist */
     for (int32_t z = 0; z < ZONES; z++) {
         for (int32_t ch = 0; ch < M_MICS; ch++) {
-            size_t base = (size_t)((z * M_MICS + ch) * N_BINS);
-            H_dir[base + 0] = 0.0;
-            H_refl[base + 0] = 0.0;
-            H_dir[base + N_BINS - 1]  = creal(H_dir[base + N_BINS - 1]);
-            H_refl[base + N_BINS - 1] = creal(H_refl[base + N_BINS - 1]);
+            size_t const base = (size_t)((z * M_MICS + ch) * N_BINS);
+            H_dir[base + 0]  = creal(H_dir[base + 0]);
+            H_refl[base + 0] = creal(H_refl[base + 0]);
+            H_dir[base + N_BINS - 1]  = 0.0;
+            H_refl[base + N_BINS - 1] = 0.0;
         }
     }
 
-    if (!bem->fft_setup) {
-        gl_quadrature_destroy(gl2); gl_quadrature_destroy(gl4); gl_quadrature_destroy(gl6);
-        free(H_dir); free(H_refl); free(A_base); free(A_zone); free(rhs_z); free(ipiv);
-        return false;
+    double const inv_nfft = 1.0 / (double)N_FFT;
+    for (int32_t n = 0; n < N_FFT; n++) {
+        unweight_buf[n] = exp(sigma_lap * ((double)n / fs)) * inv_nfft;
     }
 
-    double split_re[PSP_BEM_FIR_LEN / 2];
-    double split_im[PSP_BEM_FIR_LEN / 2];
-    DSPDoubleSplitComplex split = {split_re, split_im};
     const vDSP_Length half_n = (vDSP_Length)(N_FFT / 2);
+    double *split_re = split_buf;
+    double *split_im = split_buf + half_n;
+    DSPDoubleSplitComplex split = {split_re, split_im};
+
+    double const part_prescale = 1.0 / (4.0 * (2.0 * (double)PSP_BEM_PART_LEN));
+    double g_pad[2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+
+    memset(bem->fir_direct_rev, 0, sizeof(bem->fir_direct_rev));
+    memset(bem->fir_refl_rev, 0, sizeof(bem->fir_refl_rev));
+    memset(bem->head_dir_rev, 0, sizeof(bem->head_dir_rev));
+    memset(bem->head_refl_rev, 0, sizeof(bem->head_refl_rev));
 
     for (int32_t z = 0; z < ZONES; z++) {
         for (int32_t ch = 0; ch < M_MICS; ch++) {
+            /* Earliest physical wavefront arrival and Huygens open-space tail bound for (z, ch) */
+            double const r_first = simd_distance(v_zones[z], v_mics[ch]) + dR_rim[z][ch];
+            double const n_arrival = ((r_first / c0) - t_pre_offset) * fs;
+            int32_t const n_guard_end = (int32_t)floor(fmax(0.0, n_arrival - 6.0));
+
+            double const n_last_scat = ((max_r_lid[z][ch] / c0) - t_pre_offset) * fs;
+            int32_t tail_start = (int32_t)ceil(n_last_scat + 0.0045 * fs);
+            int32_t tail_end   = tail_start + (int32_t)ceil(0.0030 * fs);
+            if (tail_end > N_FFT) tail_end = N_FFT;
+            if (tail_start > tail_end - 8) tail_start = (tail_end > 8) ? (tail_end - 8) : 0;
+
             const double _Complex *specs[2] = {
                 &H_dir[(z * M_MICS + ch) * N_BINS],
                 &H_refl[(z * M_MICS + ch) * N_BINS]
             };
-            double *dsts[2] = {
-                bem->fir_direct_rev[z][ch],
-                bem->fir_refl_rev[z][ch]
-            };
 
             for (int kind = 0; kind < 2; kind++) {
                 const double _Complex *hs = specs[kind];
-                double *fir = dsts[kind];
 
-                split_re[0] = 2.0 * creal(hs[0]);
-                split_im[0] = 2.0 * creal(hs[N_BINS - 1]);
+                /* Exact 1.0x DC & Nyquist packing for vDSP_fft_zripD Inverse */
+                split_re[0] = creal(hs[0]);
+                split_im[0] = creal(hs[N_BINS - 1]);
                 DSPDoubleSplitComplex tail_split = {split_re + 1, split_im + 1};
                 vDSP_ctozD((const DSPDoubleComplex *)(hs + 1), 2, &tail_split, 1, half_n - 1);
 
                 vDSP_fft_zripD(bem->fft_setup, &split, 1, bem->fft_log2n, kFFTDirection_Inverse);
-                vDSP_ztocD(&split, 1, (DSPDoubleComplex *)fir, 2, half_n);
+                vDSP_ztocD(&split, 1, (DSPDoubleComplex *)fir_work, 2, half_n);
 
-                vDSP_vmulD(fir, 1, bem->ifft_win_scale, 1, fir, 1, (vDSP_Length)N_FFT);
-                vDSP_vrvrsD(fir, 1, (vDSP_Length)N_FFT);
+                /* Undo Laplace attenuation e^(+sigma * n / fs) / N_FFT */
+                vDSP_vmulD(fir_work, 1, unweight_buf, 1, fir_work, 1, (vDSP_Length)N_FFT);
+
+                /* 1. Enforce Fermat causal silence ahead of compact anti-aliasing mainlobe */
+                if (n_guard_end > 0) {
+                    int32_t const fade_start = (n_guard_end > 3) ? (n_guard_end - 3) : 0;
+                    for (int32_t n = 0; n < fade_start && n < N_FFT; n++) {
+                        fir_work[n] = 0.0;
+                    }
+                    int32_t const fade_len = n_guard_end - fade_start;
+                    for (int32_t k = 0; k < fade_len && (fade_start + k) < N_FFT; k++) {
+                        double const w = 0.5 * (1.0 - __cospi((double)k / (double)fade_len));
+                        fir_work[fade_start + k] *= w;
+                    }
+                } else {
+                    fir_work[0] = 0.0;
+                }
+
+                /* 2. Smooth 3D Huygens open-space completion taper */
+                int32_t const fade_out_len = fmax(1, tail_end - tail_start);
+                for (int32_t n = tail_start; n < tail_end; n++) {
+                    double const u = (double)(n - tail_start) / (double)fade_out_len;
+                    fir_work[n] *= 0.5 * (1.0 + __cospi(u));
+                }
+                if (tail_end < N_FFT) {
+                    memset(fir_work + tail_end, 0, (size_t)(N_FFT - tail_end) * sizeof(double));
+                }
+
+                double peak_abs = 0.0;
+                vDSP_maxmgvD(fir_work, 1, &peak_abs, (vDSP_Length)N_FFT);
+                double const eps_floor = fmax(1.0e-15, peak_abs * 1.0e-8);
+                for (int32_t n = 0; n < N_FFT; n++) {
+                    if (fabs(fir_work[n]) < eps_floor) {
+                        fir_work[n] = 0.0;
+                    }
+                }
+
+                /* Populate reversed 256-tap diagnostics preview */
+                double *diag_rev = (kind == 0) ? bem->fir_direct_rev[z][ch] : bem->fir_refl_rev[z][ch];
+                int32_t const n_diag = (N_FFT < PSP_BEM_FIR_LEN) ? N_FFT : PSP_BEM_FIR_LEN;
+                for (int32_t i = 0; i < n_diag; i++) {
+                    diag_rev[PSP_BEM_FIR_LEN - 1 - i] = fir_work[i];
+                }
+
+                /* Populate reversed 64-tap zero-latency head kernel & support bounds */
+                double *head_rev = (kind == 0) ? bem->head_dir_rev[z][ch] : bem->head_refl_rev[z][ch];
+                for (int32_t i = 0; i < PSP_BEM_PART_LEN; i++) {
+                    head_rev[PSP_BEM_PART_LEN - 1 - i] = fir_work[i];
+                }
+                if (kind == 0) {
+                    compute_fir_support(head_rev, PSP_BEM_PART_LEN, &bem->dir_offset[z][ch], &bem->dir_len[z][ch]);
+                } else {
+                    compute_fir_support(head_rev, PSP_BEM_PART_LEN, &bem->refl_offset[z][ch], &bem->refl_len[z][ch]);
+                }
+
+                /* Populate 128-pt overlap-save FFT partitions p = 1 .. num_parts - 1 */
+                for (int32_t pt = 0; pt < P_TAIL; pt++) {
+                    const double *slice = fir_work + (size_t)(pt + 1) * PSP_BEM_PART_LEN;
+                    double part_max = 0.0;
+                    vDSP_maxmgvD(slice, 1, &part_max, PSP_BEM_PART_LEN);
+
+                    size_t const slot_idx =
+                        (((size_t)ch * (size_t)P_TAIL + (size_t)pt) * (size_t)ZONES + (size_t)z) * 2u + (size_t)kind;
+                    double *h_re = bem->tail_spec + slot_idx * (size_t)(2 * PSP_BEM_PART_LEN);
+                    double *h_im = h_re + PSP_BEM_PART_LEN;
+
+                    if (part_max == 0.0) {
+                        bem->tail_active[slot_idx] = 0;
+                        memset(h_re, 0, (size_t)(2 * PSP_BEM_PART_LEN) * sizeof(double));
+                    } else {
+                        bem->tail_active[slot_idx] = 1;
+                        memcpy(g_pad, slice, PSP_BEM_PART_LEN * sizeof(double));
+                        memset(g_pad + PSP_BEM_PART_LEN, 0, PSP_BEM_PART_LEN * sizeof(double));
+                        DSPDoubleSplitComplex h_sp = {h_re, h_im};
+                        vDSP_ctozD((const DSPDoubleComplex *)g_pad, 2, &h_sp, 1, PSP_BEM_PART_LEN);
+                        vDSP_fft_zripD(bem->part_fft_setup, &h_sp, 1, 7, kFFTDirection_Forward);
+                        vDSP_vsmulD(h_re, 1, &part_prescale, h_re, 1, 2 * PSP_BEM_PART_LEN);
+                    }
+                }
             }
         }
     }
 
-    gl_quadrature_destroy(gl2);
-    gl_quadrature_destroy(gl4);
-    gl_quadrature_destroy(gl6);
+    free(unweight_buf);
+    free(rad_quad);
     free(H_dir);
     free(H_refl);
     free(A_base);
     free(A_zone);
     free(rhs_z);
     free(ipiv);
+    free(fir_work);
+    free(split_buf);
     return true;
 }
 
@@ -395,25 +916,10 @@ bool psp_screen_bem_init(PSPScreenBEM *bem,
     bem->si.num_mics = clamp_mics(params->num_mics > 0 ? params->num_mics : 2);
     bem->fs_out = (fs_out > 8000.0) ? fs_out : 48000.0;
 
-    bem->fft_log2n = (vDSP_Length)__builtin_ctz(PSP_BEM_FIR_LEN);
-    bem->fft_setup = vDSP_create_fftsetupD(bem->fft_log2n, kFFTRadix2);
-    if (!bem->fft_setup) return false;
-
-    const double inv_n = 1.0 / (double)PSP_BEM_FIR_LEN;
-    for (int32_t n = 0; n < PSP_BEM_FIR_LEN; n++) {
-        double win = 1.0;
-        if (n < 4) {
-            win = 0.5 * (1.0 - __cospi((double)n / 4.0));
-        } else if (n > PSP_BEM_FIR_LEN - 48) {
-            win = 0.5 * (1.0 + __cospi((double)(n - (PSP_BEM_FIR_LEN - 48)) / 48.0));
-        }
-        bem->ifft_win_scale[n] = win * inv_n;
-    }
-
     bem->refl_cur = clampd(params->reflectivity, 0.0, 1.2);
     bem->refl_step = 0.0;
 
-    double fc = 1800.0 + 14000.0 * clampd(params->surface_brightness, 0.0, 1.0);
+    double const fc = 1800.0 + 14000.0 * clampd(params->surface_brightness, 0.0, 1.0);
     bem->refl_lp_coeff = 1.0 - exp(-2.0 * M_PI * fc / bem->fs_out);
 
     if (!psp_screen_bem_solve_firs(bem, zone_centers_xyz_m)) {
@@ -426,19 +932,60 @@ bool psp_screen_bem_init(PSPScreenBEM *bem,
 bool psp_screen_bem_clone_slot(const PSPScreenBEM *src, PSPScreenBEM *dst) {
     if (!src || !dst) return false;
     *dst = *src;
+    dst->fft_setup = NULL;
+    dst->part_fft_setup = NULL;
+    dst->tail_spec = NULL;
+    dst->tail_active = NULL;
+
     dst->fft_setup = vDSP_create_fftsetupD(src->fft_log2n, kFFTRadix2);
-    return (dst->fft_setup != NULL);
+    dst->part_fft_setup = vDSP_create_fftsetupD(7, kFFTRadix2);
+    if (!dst->fft_setup || !dst->part_fft_setup) {
+        psp_screen_bem_destroy(dst);
+        return false;
+    }
+
+    if (src->tail_spec && src->tail_spec_elems > 0) {
+        dst->tail_spec = (double *)malloc(src->tail_spec_elems * sizeof(double));
+        if (!dst->tail_spec) {
+            psp_screen_bem_destroy(dst);
+            return false;
+        }
+        memcpy(dst->tail_spec, src->tail_spec, src->tail_spec_elems * sizeof(double));
+    }
+
+    if (src->tail_active && src->tail_active_elems > 0) {
+        dst->tail_active = (uint8_t *)malloc(src->tail_active_elems * sizeof(uint8_t));
+        if (!dst->tail_active) {
+            psp_screen_bem_destroy(dst);
+            return false;
+        }
+        memcpy(dst->tail_active, src->tail_active, src->tail_active_elems * sizeof(uint8_t));
+    }
+
+    return true;
 }
 
 void psp_screen_bem_copy_runtime_state(const PSPScreenBEM *src, PSPScreenBEM *dst) {
     if (!src || !dst) return;
-    memcpy(dst->hist_direct, src->hist_direct, sizeof(dst->hist_direct));
-    memcpy(dst->hist_refl_filt, src->hist_refl_filt, sizeof(dst->hist_refl_filt));
+    memcpy(dst->head_hist_dir, src->head_hist_dir, sizeof(dst->head_hist_dir));
+    memcpy(dst->head_hist_refl, src->head_hist_refl, sizeof(dst->head_hist_refl));
+    memcpy(dst->block_prev_dir, src->block_prev_dir, sizeof(dst->block_prev_dir));
+    memcpy(dst->block_cur_dir, src->block_cur_dir, sizeof(dst->block_cur_dir));
+    memcpy(dst->block_prev_refl, src->block_prev_refl, sizeof(dst->block_prev_refl));
+    memcpy(dst->block_cur_refl, src->block_cur_refl, sizeof(dst->block_cur_refl));
+    memcpy(dst->fdl_dir_re, src->fdl_dir_re, sizeof(dst->fdl_dir_re));
+    memcpy(dst->fdl_dir_im, src->fdl_dir_im, sizeof(dst->fdl_dir_im));
+    memcpy(dst->fdl_refl_re, src->fdl_refl_re, sizeof(dst->fdl_refl_re));
+    memcpy(dst->fdl_refl_im, src->fdl_refl_im, sizeof(dst->fdl_refl_im));
     memcpy(dst->refl_lp_state, src->refl_lp_state, sizeof(dst->refl_lp_state));
     memcpy(dst->dc_x, src->dc_x, sizeof(dst->dc_x));
     memcpy(dst->dc_y, src->dc_y, sizeof(dst->dc_y));
-    dst->write_pos = src->write_pos;
+    dst->in_cursor = src->in_cursor;
+    dst->fdl_head = src->fdl_head;
     dst->refl_cur = src->refl_cur;
+
+    /* Evaluate dst's tail output from the shared FDL history using dst's newly solved partitions */
+    eval_tail_partition_rt(dst);
 }
 
 void psp_screen_bem_destroy(PSPScreenBEM *bem) {
@@ -447,6 +994,20 @@ void psp_screen_bem_destroy(PSPScreenBEM *bem) {
         vDSP_destroy_fftsetupD(bem->fft_setup);
         bem->fft_setup = NULL;
     }
+    if (bem->part_fft_setup) {
+        vDSP_destroy_fftsetupD(bem->part_fft_setup);
+        bem->part_fft_setup = NULL;
+    }
+    if (bem->tail_spec) {
+        free(bem->tail_spec);
+        bem->tail_spec = NULL;
+    }
+    if (bem->tail_active) {
+        free(bem->tail_active);
+        bem->tail_active = NULL;
+    }
+    bem->tail_spec_elems = 0;
+    bem->tail_active_elems = 0;
 }
 
 void psp_screen_bem_set_surface_character(PSPScreenBEM *bem,
@@ -455,23 +1016,33 @@ void psp_screen_bem_set_surface_character(PSPScreenBEM *bem,
                                           int32_t subvector_frames) {
     if (!bem) return;
     (void)subvector_frames;
-    double target_r = clampd(reflectivity_0_to_1, 0.0, 1.2);
+    double const target_r = clampd(reflectivity_0_to_1, 0.0, 1.2);
     bem->si.reflectivity = target_r;
     bem->si.surface_brightness = clampd(brightness_0_to_1, 0.0, 1.0);
     bem->refl_step = 0.0;
 
-    double fc = 1800.0 + 14000.0 * bem->si.surface_brightness;
-    bem->refl_lp_coeff = 1.0 - exp(-2.0 * M_PI * fc / bem->fs_out);
+    double const fc = 1800.0 + 14000.0 * bem->si.surface_brightness;
+    bem->refl_lp_coeff = 1.0 - exp(-2.0 * M_PI * fc / fmax(8000.0, bem->fs_out));
 }
 
 void psp_screen_bem_reset_state(PSPScreenBEM *bem) {
     if (!bem) return;
-    memset(bem->hist_direct, 0, sizeof(bem->hist_direct));
-    memset(bem->hist_refl_filt, 0, sizeof(bem->hist_refl_filt));
+    memset(bem->head_hist_dir, 0, sizeof(bem->head_hist_dir));
+    memset(bem->head_hist_refl, 0, sizeof(bem->head_hist_refl));
+    memset(bem->block_prev_dir, 0, sizeof(bem->block_prev_dir));
+    memset(bem->block_cur_dir, 0, sizeof(bem->block_cur_dir));
+    memset(bem->block_prev_refl, 0, sizeof(bem->block_prev_refl));
+    memset(bem->block_cur_refl, 0, sizeof(bem->block_cur_refl));
+    memset(bem->fdl_dir_re, 0, sizeof(bem->fdl_dir_re));
+    memset(bem->fdl_dir_im, 0, sizeof(bem->fdl_dir_im));
+    memset(bem->fdl_refl_re, 0, sizeof(bem->fdl_refl_re));
+    memset(bem->fdl_refl_im, 0, sizeof(bem->fdl_refl_im));
+    memset(bem->tail_out, 0, sizeof(bem->tail_out));
     memset(bem->refl_lp_state, 0, sizeof(bem->refl_lp_state));
     memset(bem->dc_x, 0, sizeof(bem->dc_x));
     memset(bem->dc_y, 0, sizeof(bem->dc_y));
-    bem->write_pos = 0;
+    bem->in_cursor = 0;
+    bem->fdl_head = 0;
 }
 
 void psp_screen_bem_step_block_multich(PSPScreenBEM *bem,
@@ -480,68 +1051,130 @@ void psp_screen_bem_step_block_multich(PSPScreenBEM *bem,
                                        int32_t num_mics,
                                        int32_t frame_count) {
     if (!bem || !zone_vol_accel_block || !out_pressures_Pa || frame_count <= 0) return;
+    if (frame_count > 32) frame_count = 32;
 
     const int32_t ZONES = clamp_zones(bem->num_zones > 0 ? bem->num_zones : 4);
     const int32_t M_req = clamp_mics(num_mics);
     const int32_t M_avail = clamp_mics(bem->si.num_mics > 0 ? bem->si.num_mics : 2);
     const int32_t M_eval = (M_req <= M_avail) ? M_req : M_avail;
 
-    const int32_t L = PSP_BEM_FIR_LEN;
-    const vDSP_Length N_v = (vDSP_Length)frame_count;
-    const vDSP_Length L_v = (vDSP_Length)L;
+    const int32_t B = PSP_BEM_PART_LEN;
     const double lp_a = bem->refl_lp_coeff;
-
     const double target_r = clampd(bem->si.reflectivity, 0.0, 1.2);
     const double refl_slew = 1.0 - exp(-1.0 / (0.004 * fmax(8000.0, bem->fs_out)));
+
     double refl_vec[32];
-    for (int32_t i = 0; i < frame_count; i++) {
-        bem->refl_cur += refl_slew * (target_r - bem->refl_cur);
-        refl_vec[i] = bem->refl_cur;
-    }
-
     double accum[PSP_BEM_MAX_MICS][32];
-    for (int32_t ch = 0; ch < M_req; ch++) {
-        memset(accum[ch], 0, (size_t)frame_count * sizeof(double));
-    }
     double conv_tmp[32];
+    double u_time[2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
 
-    for (int32_t z = 0; z < ZONES; z++) {
-        double *h_dir = bem->hist_direct[z];
-        double *h_refl = bem->hist_refl_filt[z];
-        double lp_st = bem->refl_lp_state[z];
+    int32_t offset = 0;
+    while (offset < frame_count) {
+        int32_t const cur = bem->in_cursor;
+        int32_t const rem_part = B - cur;
+        int32_t chunk = frame_count - offset;
+        if (chunk > rem_part) chunk = rem_part;
+        vDSP_Length const N_v = (vDSP_Length)chunk;
 
-        for (int32_t i = 0; i < frame_count; i++) {
-            double x_in = zone_vol_accel_block[i * ZONES + z];
-            lp_st += lp_a * (x_in - lp_st);
-            h_dir[L - 1 + i] = x_in;
-            h_refl[L - 1 + i] = lp_st * refl_vec[i];
+        for (int32_t i = 0; i < chunk; i++) {
+            bem->refl_cur += refl_slew * (target_r - bem->refl_cur);
+            refl_vec[i] = bem->refl_cur;
         }
-        bem->refl_lp_state[z] = lp_st;
 
         for (int32_t ch = 0; ch < M_eval; ch++) {
-            vDSP_convD(h_dir, 1, bem->fir_direct_rev[z][ch], 1, conv_tmp, 1, N_v, L_v);
-            vDSP_vaddD(accum[ch], 1, conv_tmp, 1, accum[ch], 1, N_v);
-
-            vDSP_convD(h_refl, 1, bem->fir_refl_rev[z][ch], 1, conv_tmp, 1, N_v, L_v);
-            vDSP_vaddD(accum[ch], 1, conv_tmp, 1, accum[ch], 1, N_v);
+            memcpy(accum[ch], &bem->tail_out[ch][cur], (size_t)chunk * sizeof(double));
         }
 
-        memmove(h_dir, &h_dir[frame_count], (size_t)(L - 1) * sizeof(double));
-        memmove(h_refl, &h_refl[frame_count], (size_t)(L - 1) * sizeof(double));
-    }
+        for (int32_t z = 0; z < ZONES; z++) {
+            double *h_dir = bem->head_hist_dir[z];
+            double *h_refl = bem->head_hist_refl[z];
+            double *blk_dir = bem->block_cur_dir[z];
+            double *blk_refl = bem->block_cur_refl[z];
+            double lp_st = bem->refl_lp_state[z];
 
-    for (int32_t ch = 0; ch < M_eval; ch++) {
-        double dx = bem->dc_x[ch];
-        double dy = bem->dc_y[ch];
-        for (int32_t i = 0; i < frame_count; i++) {
-            double p = accum[ch][i];
-            double y = p - dx + 0.9986 * dy;
-            dx = p;
-            dy = y;
-            out_pressures_Pa[ch][i] = y;
+            for (int32_t i = 0; i < chunk; i++) {
+                double const x_in = zone_vol_accel_block[(offset + i) * ZONES + z];
+                lp_st += lp_a * (x_in - lp_st);
+                double const x_rf = lp_st * refl_vec[i];
+
+                h_dir[B - 1 + i] = x_in;
+                h_refl[B - 1 + i] = x_rf;
+                blk_dir[cur + i] = x_in;
+                blk_refl[cur + i] = x_rf;
+            }
+            bem->refl_lp_state[z] = lp_st;
+
+            for (int32_t ch = 0; ch < M_eval; ch++) {
+                int32_t const d_len = bem->dir_len[z][ch];
+                if (d_len > 0) {
+                    int32_t const d_off = bem->dir_offset[z][ch];
+                    vDSP_convD(h_dir + d_off, 1, bem->head_dir_rev[z][ch] + d_off, 1,
+                               conv_tmp, 1, N_v, (vDSP_Length)d_len);
+                    vDSP_vaddD(accum[ch], 1, conv_tmp, 1, accum[ch], 1, N_v);
+                }
+
+                int32_t const r_len = bem->refl_len[z][ch];
+                if (r_len > 0) {
+                    int32_t const r_off = bem->refl_offset[z][ch];
+                    vDSP_convD(h_refl + r_off, 1, bem->head_refl_rev[z][ch] + r_off, 1,
+                               conv_tmp, 1, N_v, (vDSP_Length)r_len);
+                    vDSP_vaddD(accum[ch], 1, conv_tmp, 1, accum[ch], 1, N_v);
+                }
+            }
+
+            memmove(h_dir, &h_dir[chunk], (size_t)(B - 1) * sizeof(double));
+            memmove(h_refl, &h_refl[chunk], (size_t)(B - 1) * sizeof(double));
         }
-        bem->dc_x[ch] = dx;
-        bem->dc_y[ch] = dy;
+
+        for (int32_t ch = 0; ch < M_eval; ch++) {
+            double dx = bem->dc_x[ch];
+            double dy = bem->dc_y[ch];
+            for (int32_t i = 0; i < chunk; i++) {
+                double const p = accum[ch][i];
+                double const y = p - dx + 0.9986 * dy;
+                dx = p;
+                dy = y;
+                out_pressures_Pa[ch][offset + i] = y;
+            }
+            bem->dc_x[ch] = dx;
+            bem->dc_y[ch] = dy;
+        }
+
+        bem->in_cursor = cur + chunk;
+        offset += chunk;
+
+        /* Strictly at global multiples of B = 64 samples, push [prev | cur] into FDL & compute next tail */
+        if (bem->in_cursor == B) {
+            bem->in_cursor = 0;
+            if (bem->num_parts > 1 && bem->part_fft_setup) {
+                int32_t const new_head = (bem->fdl_head + PSP_BEM_MAX_PARTS - 1) & (PSP_BEM_MAX_PARTS - 1);
+                bem->fdl_head = new_head;
+
+                for (int32_t z = 0; z < ZONES; z++) {
+                    memcpy(u_time, bem->block_prev_dir[z], B * sizeof(double));
+                    memcpy(u_time + B, bem->block_cur_dir[z], B * sizeof(double));
+                    memcpy(bem->block_prev_dir[z], bem->block_cur_dir[z], B * sizeof(double));
+                    DSPDoubleSplitComplex u_dir_sp = {
+                        bem->fdl_dir_re[new_head][z],
+                        bem->fdl_dir_im[new_head][z]
+                    };
+                    vDSP_ctozD((const DSPDoubleComplex *)u_time, 2, &u_dir_sp, 1, B);
+                    vDSP_fft_zripD(bem->part_fft_setup, &u_dir_sp, 1, 7, kFFTDirection_Forward);
+
+                    memcpy(u_time, bem->block_prev_refl[z], B * sizeof(double));
+                    memcpy(u_time + B, bem->block_cur_refl[z], B * sizeof(double));
+                    memcpy(bem->block_prev_refl[z], bem->block_cur_refl[z], B * sizeof(double));
+                    DSPDoubleSplitComplex u_refl_sp = {
+                        bem->fdl_refl_re[new_head][z],
+                        bem->fdl_refl_im[new_head][z]
+                    };
+                    vDSP_ctozD((const DSPDoubleComplex *)u_time, 2, &u_refl_sp, 1, B);
+                    vDSP_fft_zripD(bem->part_fft_setup, &u_refl_sp, 1, 7, kFFTDirection_Forward);
+                }
+
+                eval_tail_partition_rt(bem);
+            }
+        }
     }
 
     for (int32_t ch = M_eval; ch < M_req; ch++) {

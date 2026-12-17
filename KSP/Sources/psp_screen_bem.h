@@ -1,12 +1,13 @@
 //
 //  psp_screen_bem.h
-//  MUTE — Generic 3D Phase-Extracted Open-Screen Helmholtz BEM & Arbitrary N-Mic FIR Convolver
+//  MUTE — 3D Open-Space Complex-Frequency Helmholtz BEM & Zero-Latency Partitioned N-Mic Convolver
 //
 #ifndef MUTE_PSP_SCREEN_BEM_H
 #define MUTE_PSP_SCREEN_BEM_H
 
 #include <Accelerate/Accelerate.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #pragma clang assume_nonnull begin
@@ -18,11 +19,14 @@ extern "C" {
 #define PSP_BEM_MAX_ZONES 8
 #define PSP_BEM_MAX_MICS 16
 #define PSP_BEM_FIR_LEN 256
+#define PSP_BEM_MAX_FIR_LEN 4096
+#define PSP_BEM_PART_LEN 64
+#define PSP_BEM_MAX_PARTS (PSP_BEM_MAX_FIR_LEN / PSP_BEM_PART_LEN)
 #define PSP_BEM_SCREEN_NX 6
 #define PSP_BEM_SCREEN_NY 5
 #define PSP_BEM_NUM_PANELS (PSP_BEM_SCREEN_NX * PSP_BEM_SCREEN_NY)
 
-/// Instrument-agnostic SI acoustic & geometric parameters for 3D open-screen BEM diffraction/reflection
+/// Instrument-agnostic SI acoustic & geometric parameters for 3D open-space BEM diffraction/reflection
 typedef struct {
     double screen_width_x_m;    ///< Hinged open screen width along rotated X [m]
     double screen_length_y_m;   ///< Hinged open screen length along Y [m]
@@ -36,27 +40,58 @@ typedef struct {
     double mic_xyz_m[PSP_BEM_MAX_MICS][3];          ///< 3D receiver coordinates [x, y, z] [m]
 
     /* Real-time zero-latency controllable inner surface properties (no BEM re-solve needed) */
-    double reflectivity;        ///< Specular reflection gain [0.0 = absorptive .. 1.0+ = specular]
-    double surface_brightness;  ///< High-frequency sheen [0.0 = matte .. 1.0 = bright lacquer]
+    double reflectivity;        ///< Inner-face specular reflection gain [0.0 = absorptive .. 1.0+ = rigid lacquer]
+    double surface_brightness;  ///< Inner-face high-frequency sheen [0.0 = matte .. 1.0 = bright lacquer]
+
+    /* Optional 3D perimeter case rim depth below hinge_z_m [m] (0.0 = open screen in free space) */
+    double case_rim_depth_m;
 } PSPScreenBEMParamsSI;
 
-/// Real-time M-zone-to-N-mic BEM FIR convolver with Direct / Screen-Reflection decomposition
+/// Real-time M-zone-to-N-mic causal CQ-BEM convolver (64-tap direct head + 128-pt overlap-save FDL tail)
 typedef struct {
     PSPScreenBEMParamsSI si;
     int32_t num_zones;          ///< Active acoustic source zones [1 .. PSP_BEM_MAX_ZONES]
     double fs_out;
+    int32_t fir_len;            ///< Active causal FIR length (1024 @ 48k, 2048 @ 96k, 4096 @ 192k)
+    int32_t num_parts;          ///< Active 64-sample partitions (fir_len / PSP_BEM_PART_LEN)
+
     FFTSetupD _Nullable fft_setup;
     vDSP_Length fft_log2n;
-    double ifft_win_scale[PSP_BEM_FIR_LEN] __attribute__((aligned(16)));
+    FFTSetupD _Nullable part_fft_setup;
 
-    /* Reversed FIR kernels [Pa / (m^3/s^2)] = [kg / m^4] for contiguous vDSP_convD */
+    double * _Nullable tail_spec;
+    uint8_t * _Nullable tail_active;
+    size_t tail_spec_elems;
+    size_t tail_active_elems;
+
+    /* Reversed 256-tap preview kernels [Pa / (m^3/s^2)] = [kg / m^4] for diagnostics inspection */
     double fir_direct_rev[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS][PSP_BEM_FIR_LEN] __attribute__((aligned(16)));
     double fir_refl_rev[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS][PSP_BEM_FIR_LEN] __attribute__((aligned(16)));
 
-    /* Contiguous sliding history buffers (length 2 * FIR_LEN) */
-    double hist_direct[PSP_BEM_MAX_ZONES][2 * PSP_BEM_FIR_LEN] __attribute__((aligned(16)));
-    double hist_refl_filt[PSP_BEM_MAX_ZONES][2 * PSP_BEM_FIR_LEN] __attribute__((aligned(16)));
-    int32_t write_pos;
+    /* Zero-latency 64-tap head kernels (reversed for contiguous vDSP_convD) & non-zero support */
+    double head_dir_rev[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double head_refl_rev[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    int32_t dir_offset[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
+    int32_t dir_len[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
+    int32_t refl_offset[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
+    int32_t refl_len[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
+
+    /* Sample-boundary-invariant head histories & uniform partitioned frequency-domain delay line (FDL) */
+    double head_hist_dir[PSP_BEM_MAX_ZONES][2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double head_hist_refl[PSP_BEM_MAX_ZONES][2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double block_prev_dir[PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double block_cur_dir[PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double block_prev_refl[PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double block_cur_refl[PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+
+    double fdl_dir_re[PSP_BEM_MAX_PARTS][PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double fdl_dir_im[PSP_BEM_MAX_PARTS][PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double fdl_refl_re[PSP_BEM_MAX_PARTS][PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double fdl_refl_im[PSP_BEM_MAX_PARTS][PSP_BEM_MAX_ZONES][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double tail_out[PSP_BEM_MAX_MICS][PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+
+    int32_t in_cursor;
+    int32_t fdl_head;
 
     double refl_lp_state[PSP_BEM_MAX_ZONES];
     double refl_cur;
@@ -67,23 +102,23 @@ typedef struct {
     double dc_y[PSP_BEM_MAX_MICS];
 } PSPScreenBEM;
 
-/// Initialize 3D open-screen BEM engine, allocate `FFTSetupD`, and solve initial transfer FIRs via LAPACK `zgesv_`
+/// Initialize 3D open-space BEM engine, allocate FFT setups, and solve initial causal FIRs via LAPACK `zgesv_`
 bool psp_screen_bem_init(PSPScreenBEM *bem,
                          const PSPScreenBEMParamsSI *params,
                          int32_t num_zones,
                          const double (*zone_centers_xyz_m)[3],
                          double fs_out);
 
-/// Clone a solved `PSPScreenBEM` into a second double-buffer slot with its own independent `FFTSetupD`
+/// Clone a solved `PSPScreenBEM` into a second double-buffer slot with independent FFT & partition storage
 bool psp_screen_bem_clone_slot(const PSPScreenBEM *src, PSPScreenBEM *dst);
 
-/// Copy real-time FIR delay-line and filter states from `src` to `dst` before an audio-thread crossfade
+/// Copy real-time FIR/FDL delay-line and filter states from `src` to `dst` before an audio-thread crossfade
 void psp_screen_bem_copy_runtime_state(const PSPScreenBEM *src, PSPScreenBEM *dst);
 
-/// Release `FFTSetupD` resources owned by `bem`
+/// Release FFT and partition spectrum resources owned by `bem`
 void psp_screen_bem_destroy(PSPScreenBEM *bem);
 
-/// Re-solve full-band phase-extracted 3D Helmholtz open-screen BEM via LAPACK `zgesv_`
+/// Re-solve full-band phase-extracted 3D Helmholtz CQ-BEM via LAPACK `zgesv_`
 bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                                const double (*zone_centers_xyz_m)[3]);
 
@@ -93,10 +128,10 @@ void psp_screen_bem_set_surface_character(PSPScreenBEM *bem,
                                           double brightness_0_to_1,
                                           int32_t subvector_frames);
 
-/// Clear FIR history and DC-blocking filter states
+/// Clear FIR/FDL history and DC-blocking filter states
 void psp_screen_bem_reset_state(PSPScreenBEM *bem);
 
-/// Block-vectorized M-zone-to-N-mic BEM FIR convolution via `vDSP_convD` (`frame_count <= 32`)
+/// Sample-boundary-invariant M-zone-to-N-mic BEM convolution (`frame_count <= 32`)
 void psp_screen_bem_step_block_multich(PSPScreenBEM *bem,
                                        const double *zone_vol_accel_block,
                                        double out_pressures_Pa[_Nonnull PSP_BEM_MAX_MICS][32],
