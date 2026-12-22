@@ -26,10 +26,15 @@ extern "C" {
 #define PSP_BEM_SCREEN_NY 5
 #define PSP_BEM_NUM_PANELS (PSP_BEM_SCREEN_NX * PSP_BEM_SCREEN_NY)
 
+typedef enum {
+    PSP_BEM_HINGE_SPINE_Y = 0, ///< Horizontal grand lid hinged along spine Y at (hinge_x_m, y, hinge_z_m), opening across +X/+Z
+    PSP_BEM_HINGE_REAR_X  = 1  ///< Vertical upright top lid hinged along rear X at (x, hinge_y_m, hinge_z_m), opening toward -Y/+Z
+} PSPBEMHingeAxis;
+
 /// Instrument-agnostic SI acoustic & geometric parameters for 3D open-space BEM diffraction/reflection
 typedef struct {
-    double screen_width_x_m;    ///< Hinged open screen width along rotated X [m]
-    double screen_length_y_m;   ///< Hinged open screen length along Y [m]
+    double screen_width_x_m;    ///< Hinged open screen width along X (or rotated X) [m]
+    double screen_length_y_m;   ///< Hinged open screen length along Y (or forward depth from rear X hinge) [m]
     double hinge_z_m;           ///< Screen hinge / rim elevation z [m]
     double open_angle_deg;      ///< Opening angle [deg] (0 = closed .. 88 = wide open)
 
@@ -45,6 +50,16 @@ typedef struct {
 
     /* Optional 3D perimeter case rim depth below hinge_z_m [m] (0.0 = open screen in free space) */
     double case_rim_depth_m;
+
+    /* Optional 3D hinge axis, world origin offsets, soundboard baffle radius, and curved/tapered lateral spans */
+    int32_t hinge_axis;                     ///< `PSPBEMHingeAxis` (0 = spine Y [default], 1 = rear top X)
+    double hinge_x_m;                       ///< Spine hinge X coordinate [m] (default 0.0)
+    double hinge_y_m;                       ///< Rear top hinge Y coordinate [m] when `hinge_axis == 1`
+    double screen_origin_y_m;               ///< Front Y coordinate [m] of screen when `hinge_axis == 0` (default 0.0)
+    double baffle_radius_m;                 ///< Equivalent soundboard dipole radius [m] (0.0 = derive from screen area)
+    bool has_custom_planform;               ///< When true, `row_span_lo/hi` define normalized [0..1] width bounds per row
+    double row_span_lo[PSP_BEM_SCREEN_NY];  ///< Lower lateral fraction [0..1] for row `0 .. PSP_BEM_SCREEN_NY-1`
+    double row_span_hi[PSP_BEM_SCREEN_NY];  ///< Upper lateral fraction [0..1] for row `0 .. PSP_BEM_SCREEN_NY-1`
 } PSPScreenBEMParamsSI;
 
 /// Real-time M-zone-to-N-mic causal CQ-BEM convolver (64-tap direct head + 128-pt overlap-save FDL tail)

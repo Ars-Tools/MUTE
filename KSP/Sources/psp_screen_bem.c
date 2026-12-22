@@ -169,39 +169,75 @@ static inline double _Complex exact_oblique_disk_diag(double _Complex k_c,
     return term_bdy - 0.5 * integ;
 }
 
-static void build_lid_panels(const PSPScreenBEM *bem,
-                             double rho0,
-                             BEMPanel3D out_panels[PSP_BEM_NUM_PANELS]) {
+static inline void screen_row_bounds_x(const PSPScreenBEM *bem,
+                                       int32_t iy,
+                                       double wx,
+                                       double *out_lo,
+                                       double *out_hi) {
+    if (bem->si.has_custom_planform && iy >= 0 && iy < PSP_BEM_SCREEN_NY) {
+        double const lo = clampd(bem->si.row_span_lo[iy], 0.0, 0.92);
+        double const hi = clampd(bem->si.row_span_hi[iy], lo + 0.08, 1.0);
+        *out_lo = lo * wx;
+        *out_hi = hi * wx;
+    } else {
+        *out_lo = 0.0;
+        *out_hi = wx;
+    }
+}
+
+static double build_lid_panels(const PSPScreenBEM *bem,
+                               double rho0,
+                               BEMPanel3D out_panels[PSP_BEM_NUM_PANELS]) {
     const int32_t NX = PSP_BEM_SCREEN_NX;
     const int32_t NY = PSP_BEM_SCREEN_NY;
     const double wx = fmax(0.05, bem->si.screen_width_x_m);
     const double ly = fmax(0.05, bem->si.screen_length_y_m);
 
-    /* Closed lid (0 deg) rests on felt/music-desk rail (~2 cm front clearance on a grand piano) */
+    /* Closed lid (0 deg) rests on felt/music-desk rail (~0.8 deg front clearance) */
     const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
     const double eff_deg = fmax(0.8, angle_deg);
     const double theta = eff_deg * (M_PI / 180.0);
     const double cos_t = cos(theta);
     const double sin_t = sin(theta);
 
-    const simd_double3 lid_tx = {cos_t,  0.0, sin_t};
-    const simd_double3 lid_ty = {0.0,    1.0, 0.0};
-    const simd_double3 lid_n  = {-sin_t, 0.0, cos_t}; /* +n = outer/shadow side, -n = inner reflective face */
+    const bool rear_x = (bem->si.hinge_axis == PSP_BEM_HINGE_REAR_X);
+    /* +n = outer/shadow side, -n = inner reflective face */
+    const simd_double3 lid_tx = rear_x ? (simd_double3){1.0, 0.0, 0.0}      : (simd_double3){cos_t,  0.0, sin_t};
+    const simd_double3 lid_ty = rear_x ? (simd_double3){0.0, -cos_t, sin_t} : (simd_double3){0.0,    1.0, 0.0};
+    const simd_double3 lid_n  = rear_x ? (simd_double3){0.0,  sin_t, cos_t} : (simd_double3){-sin_t, 0.0, cos_t};
 
-    const double lid_ax = wx / (double)NX;
     const double lid_ay = ly / (double)NY;
-    const double lid_area = lid_ax * lid_ay;
-    const double lid_a_eq = sqrt(lid_area / M_PI);
     /* Hardwood lacquered lid (~20 mm maple/mahogany, areal mass ~18 kg/m^2) low-bass mass-law compliance */
     const double lid_compliance = rho0 / 18.0;
 
     int32_t count = 0;
+    double total_area = 0.0;
     for (int32_t iy = 0; iy < NY; iy++) {
+        double u_lo = 0.0, u_hi = wx;
+        screen_row_bounds_x(bem, iy, wx, &u_lo, &u_hi);
+        const double lid_ax = fmax(0.01, (u_hi - u_lo) / (double)NX);
+        const double lid_area = lid_ax * lid_ay;
+        const double lid_a_eq = sqrt(lid_area / M_PI);
+        const double v_local = ((double)iy + 0.5) * lid_ay;
+
         for (int32_t ix = 0; ix < NX; ix++) {
-            double const u_s = ((double)ix + 0.5) * lid_ax;
-            double const v_s = ((double)iy + 0.5) * lid_ay;
+            double const u_s = u_lo + ((double)ix + 0.5) * lid_ax;
+            simd_double3 pos;
+            if (rear_x) {
+                pos = (simd_double3){
+                    bem->si.hinge_x_m + u_s,
+                    bem->si.hinge_y_m - v_local * cos_t,
+                    bem->si.hinge_z_m + v_local * sin_t
+                };
+            } else {
+                pos = (simd_double3){
+                    bem->si.hinge_x_m + u_s * cos_t,
+                    bem->si.screen_origin_y_m + v_local,
+                    bem->si.hinge_z_m + u_s * sin_t
+                };
+            }
             out_panels[count++] = (BEMPanel3D){
-                .pos = {u_s * cos_t, v_s, bem->si.hinge_z_m + u_s * sin_t},
+                .pos = pos,
                 .tx = lid_tx,
                 .ty = lid_ty,
                 .n = lid_n,
@@ -211,39 +247,60 @@ static void build_lid_panels(const PSPScreenBEM *bem,
                 .a_eq = lid_a_eq,
                 .compliance = lid_compliance
             };
+            total_area += lid_area;
         }
     }
+    return total_area;
 }
 
-/* Excess path length over the top edge of the case rim (z = hinge_z_m) when a receiver
- * is placed outside [0, wx] x [0, ly] below rim height while the soundboard is recessed inside.
- * Returns 0.0 identically whenever the straight line of sight passes through the top rim aperture. */
+/* Excess path length over the top edge of the horizontal case rim (z = hinge_z_m) when a receiver
+ * is placed outside the rim planform below rim height while the soundboard is recessed inside.
+ * Returns 0.0 identically for rear-hinged vertical uprights or whenever the straight line of sight
+ * passes through the top rim aperture. */
 static double compute_rim_lip_detour(const PSPScreenBEM *bem,
                                      simd_double3 vz,
                                      simd_double3 vm) {
+    if (bem->si.hinge_axis != PSP_BEM_HINGE_SPINE_Y) return 0.0;
     if (bem->si.case_rim_depth_m <= 0.005) return 0.0;
     double const z_rim = bem->si.hinge_z_m;
     if (vz.z >= z_rim - 0.01) return 0.0;
 
     double const wx = fmax(0.05, bem->si.screen_width_x_m);
     double const ly = fmax(0.05, bem->si.screen_length_y_m);
+    double const y0 = bem->si.screen_origin_y_m;
+    double const y1 = y0 + ly;
 
     if (vm.z > vz.z + 1.0e-4) {
         double const t = (z_rim - vz.z) / (vm.z - vz.z);
         if (t > 0.0 && t <= 1.0) {
             double const x_hit = vz.x + t * (vm.x - vz.x);
             double const y_hit = vz.y + t * (vm.y - vz.y);
-            if (x_hit >= -0.02 && x_hit <= wx + 0.02 && y_hit >= -0.02 && y_hit <= ly + 0.02) {
-                return 0.0;
+            if (y_hit >= y0 - 0.02 && y_hit <= y1 + 0.02) {
+                int32_t const iy_hit = (int32_t)clampd(
+                    floor(((y_hit - y0) / ly) * (double)PSP_BEM_SCREEN_NY),
+                    0.0, (double)(PSP_BEM_SCREEN_NY - 1));
+                double u_lo = 0.0, u_hi = wx;
+                screen_row_bounds_x(bem, iy_hit, wx, &u_lo, &u_hi);
+                double const x_lo = bem->si.hinge_x_m + u_lo;
+                double const x_hi = bem->si.hinge_x_m + u_hi;
+                if (x_hit >= x_lo - 0.02 && x_hit <= x_hi + 0.02) {
+                    return 0.0;
+                }
             }
         }
     }
 
-    /* Closest point on the rectangular rim lip [0, wx] x [0, ly] at z = z_rim to the direct chord */
+    /* Closest point on the planform rim lip at z = z_rim to the direct chord */
     simd_double3 const mid = 0.5 * (vz + vm);
+    double const y_lip = clampd(mid.y, y0, y1);
+    int32_t const iy_lip = (int32_t)clampd(
+        floor(((y_lip - y0) / ly) * (double)PSP_BEM_SCREEN_NY),
+        0.0, (double)(PSP_BEM_SCREEN_NY - 1));
+    double u_lo = 0.0, u_hi = wx;
+    screen_row_bounds_x(bem, iy_lip, wx, &u_lo, &u_hi);
     simd_double3 const p_lip = {
-        clampd(mid.x, 0.0, wx),
-        clampd(mid.y, 0.0, ly),
+        clampd(mid.x, bem->si.hinge_x_m + u_lo, bem->si.hinge_x_m + u_hi),
+        y_lip,
         z_rim
     };
     double const r_dir = fmax(0.05, simd_distance(vz, vm));
@@ -428,7 +485,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     }
 
     BEMPanel3D panels[PSP_BEM_NUM_PANELS];
-    build_lid_panels(bem, rho0, panels);
+    const double total_lid_area = build_lid_panels(bem, rho0, panels);
 
     gl_quadrature_t const * const gl5 = gl_quadrature_create(PSP_BEM_GL2D_ORDER);
     gl_quadrature_t const * const gl12 = gl_quadrature_create(PSP_BEM_DIAG_GL_ORDER);
@@ -608,9 +665,11 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     const double sigma_lap = 1.5 / t_fft;
     const double k_imag_neg = sigma_lap / c0;
 
-    /* Open-bottom finite soundboard front-to-back dipole short-circuit roll-off when case rim is active */
-    const bool has_open_back_baffle = (bem->si.case_rim_depth_m > 0.005);
-    const double a_sb = sqrt((fmax(0.05, bem->si.screen_width_x_m) * fmax(0.05, bem->si.screen_length_y_m)) / M_PI);
+    /* Open-bottom finite soundboard front-to-back dipole short-circuit roll-off when case rim or baffle radius is active */
+    const bool has_open_back_baffle = (bem->si.case_rim_depth_m > 0.005) || (bem->si.baffle_radius_m > 0.005);
+    const double a_sb = (bem->si.baffle_radius_m > 0.005)
+        ? bem->si.baffle_radius_m
+        : sqrt(fmax(2.5e-3, total_lid_area) / M_PI);
     const double omega_baffle = c0 / (0.40 * a_sb);
 
     const double f_nyq = 0.5 * fs;
