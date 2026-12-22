@@ -622,20 +622,22 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     const double *gl12_t = gl12->factor;
     const double *gl12_w = gl12->factor + PSP_BEM_DIAG_GL_ORDER;
 
-    /* Precompute panel-to-panel 3D geometric tensors, using 3x3 Gauss-Legendre sub-quadrature
-     * for near-neighbor panels (especially high-aspect-ratio tapered or upright lid strips). */
-    enum { SUB_GL = 3, SUB_PTS = SUB_GL * SUB_GL };
-    static const double gl3_t[SUB_GL] = {-0.3872983346207416885, 0.0, +0.3872983346207416885};
-    static const double gl3_w[SUB_GL] = {5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0};
+    /* Precompute panel-to-panel 3D geometric tensors, using 3x3 contiguous sub-tile sinc integration
+     * for high-aspect-ratio near-neighbor strips (upright top lids and tapered wing tails). */
+    enum { SUB_NY = 3, SUB_NX = 3, SUB_PTS = SUB_NX * SUB_NY };
 
     typedef struct {
         bool is_near;
+        double sub_ax;
+        double sub_ay;
+        double sub_area;
         double r_q[SUB_PTS];
         double ndot_q[SUB_PTS];
         double rn_prod_q[SUB_PTS];
+        double gxr_q[SUB_PTS];
+        double gyr_q[SUB_PTS];
         double u_q[SUB_PTS];
         double v_q[SUB_PTS];
-        double area_q[SUB_PTS];
     } NearPanelPair;
 
     NearPanelPair *near_pairs = (NearPanelPair *)calloc(
@@ -657,7 +659,10 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
 
     for (int32_t col = 0; col < N_PANELS; col++) {
         const BEMPanel3D *pc = &panels[col];
-        const double near_thresh = 2.4 * hypot(pc->ax, pc->ay);
+        const double max_side = fmax(pc->ax, pc->ay);
+        const double min_side = fmax(1.0e-4, fmin(pc->ax, pc->ay));
+        const bool high_aspect = (max_side > 1.35 * min_side);
+        const double near_thresh = 2.2 * max_side;
         for (int32_t row = 0; row < N_PANELS; row++) {
             if (row == col) {
                 pan_R[col][row] = 0.0;
@@ -678,24 +683,29 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 pan_gxr[col][row] = simd_dot(dp, pc->tx) / R;
                 pan_gyr[col][row] = simd_dot(dp, pc->ty) / R;
 
-                if (R < near_thresh) {
+                if (high_aspect && R < near_thresh) {
                     NearPanelPair *np = &near_pairs[col * N_PANELS + row];
                     np->is_near = true;
+                    np->sub_ax = pc->ax / (double)SUB_NX;
+                    np->sub_ay = pc->ay / (double)SUB_NY;
+                    np->sub_area = pc->area / (double)SUB_PTS;
                     int q = 0;
-                    for (int ix = 0; ix < SUB_GL; ++ix) {
-                        const double u = gl3_t[ix] * pc->ax;
-                        for (int iy = 0; iy < SUB_GL; ++iy, ++q) {
-                            const double v = gl3_t[iy] * pc->ay;
+                    for (int ix = 0; ix < SUB_NX; ++ix) {
+                        const double u = ((double)ix - 1.0) * np->sub_ax;
+                        for (int iy = 0; iy < SUB_NY; ++iy, ++q) {
+                            const double v = ((double)iy - 1.0) * np->sub_ay;
                             const simd_double3 y_pt = pc->pos + u * pc->tx + v * pc->ty;
                             const simd_double3 rv = pr->pos - y_pt;
                             const double rq = fmax(1.0e-3, simd_length(rv));
                             const simd_double3 rh = rv / rq;
+                            const simd_double3 dpq = y_pt - pr->pos;
                             np->r_q[q] = rq;
                             np->ndot_q[q] = pan_ndot[col][row];
                             np->rn_prod_q[q] = simd_dot(rh, pr->n) * simd_dot(rh, pc->n);
+                            np->gxr_q[q] = simd_dot(dpq, pc->tx) / rq;
+                            np->gyr_q[q] = simd_dot(dpq, pc->ty) / rq;
                             np->u_q[q] = u;
                             np->v_q[q] = v;
-                            np->area_q[q] = gl3_w[ix] * gl3_w[iy] * pc->area;
                         }
                     }
                 }
@@ -795,8 +805,11 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                                 double _Complex const k2R2 = (k_c * rq) * (k_c * rq);
                                 double _Complex const tensor = np->ndot_q[q] * (1.0 + ikR)
                                                              - np->rn_prod_q[q] * (3.0 + 3.0 * ikR - k2R2);
+                                double const w_sinc =
+                                    _simd_sinc(0.5 * k_real * (gx_c + np->gxr_q[q]) * np->sub_ax) *
+                                    _simd_sinc(0.5 * k_real * (gy_c + np->gyr_q[q]) * np->sub_ay);
                                 double const inc_ph = -k_real * (np->u_q[q] * gx_c + np->v_q[q] * gy_c);
-                                sub_sum += np->area_q[q] * tensor
+                                sub_sum += (np->sub_area * w_sinc) * tensor
                                          * cexp(-ikR + I * inc_ph) / (4.0 * M_PI * rq * rq * rq);
                             }
                             A_zone[col * N_PANELS + row] = sub_sum * cexp(d_phase);
