@@ -5,6 +5,7 @@
 #ifndef MUTE_PSP_STIFF_STRING_H
 #define MUTE_PSP_STIFF_STRING_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -24,9 +25,122 @@ typedef struct {
     double linear_density_kg_m; ///< Effective linear mass density mu [kg/m]
     double tension_N;           ///< Axial tension T [N]
     double youngs_modulus_Pa;   ///< Core Young's modulus E [Pa = N/m^2]
-    double loss_b1_inv_s;       ///< Frequency-independent viscous/air damping [1/s]
-    double loss_b3_s;           ///< High-frequency internal friction damping [s]
+    double loss_b1_inv_s;       ///< Fundamental air + termination decay rate at f_1 [1/s]
+    double loss_b3_s;           ///< Core viscoelastic / thermoelastic friction scale [s]
 } PSPStringParamsSI;
+
+/// Precomputed per-string physical constants for Cuesta & Valette (1988) / Valette (1995)
+/// transverse stiff-string damping:
+///   1. Stokes cylindrical viscous air boundary layer (Landau & Lifshitz §24) + pin support residual
+///   2. Core bending viscoelasticity (0.5 * delta_ve * omega_m * B m^2 / (1 + B m^2))
+///   3. Zener transverse thermoelastic heat relaxation across core diameter d_core
+///   4. Helical copper overwinding inter-coil slip on wound bass strings (mu > mu_core)
+typedef struct {
+    double B;           ///< Core bending inharmonicity B = pi^2 E I_core / (T L^2)
+    double B_wrap;      ///< Outer overwound coil bending factor B * (d_ext / d_core)^2
+    double c_const;     ///< Frequency-flat termination support + static Stokes drag [1/s]
+    double c_sqrt;      ///< Stokes cylindrical boundary-layer sqrt(omega) drag [s^-1/2]
+    double half_d_ve;   ///< 0.5 * delta_ve (core Young's modulus viscoelastic loss tangent)
+    double half_d_th;   ///< 0.5 * Delta_th (Zener transverse thermoelastic strength)
+    double tau_th;      ///< Zener transverse thermal diffusion relaxation time [s]
+    double half_d_wrap; ///< 0.5 * delta_wrap * (mu_wrap / mu) (helical overwinding slip)
+} PSPTransverseLossModel;
+
+/// Populate Cuesta-Valette transverse damping constants from SI string parameters.
+/// Strictly zero-preserving (`loss_b1_inv_s <= 0 && loss_b3_s <= 0` => exact lossless vacuum).
+static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParamsSI *p,
+                                                            PSPTransverseLossModel *out) {
+    const double b1 = (p->loss_b1_inv_s > 0.0) ? p->loss_b1_inv_s : 0.0;
+    const double b3 = (p->loss_b3_s > 0.0) ? p->loss_b3_s : 0.0;
+    if (b1 <= 0.0 && b3 <= 0.0) {
+        *out = (PSPTransverseLossModel){0};
+        return;
+    }
+
+    const double pi_c = 3.14159265358979323846;
+    const double L = (p->length_m < 0.03) ? 0.03 : ((p->length_m > 3.5) ? 3.5 : p->length_m);
+    const double d_core = (p->core_diameter_m < 1.0e-4) ? 1.0e-4 : ((p->core_diameter_m > 0.01) ? 0.01 : p->core_diameter_m);
+    const double mu = (p->linear_density_kg_m < 1.0e-4) ? 1.0e-4 : ((p->linear_density_kg_m > 0.5) ? 0.5 : p->linear_density_kg_m);
+    const double T = (p->tension_N < 10.0) ? 10.0 : ((p->tension_N > 5000.0) ? 5000.0 : p->tension_N);
+    const double E = p->youngs_modulus_Pa;
+
+    const double d2 = d_core * d_core;
+    const double I_core = (pi_c * d2 * d2) / 64.0;
+    const double B_raw = (pi_c * pi_c * E * I_core) / (T * L * L);
+    const double B = (B_raw > 0.0) ? B_raw : 0.0;
+
+    double rho_core = 7850.0, chi_th = 1.2e-5, d_th_nom = 3.5e-3, b3_nom = 3.4e-9, d_ve_nom = 5.0e-4;
+    if (E < 45.0e9) {
+        rho_core = 1300.0; chi_th = 1.5e-7; d_th_nom = 0.0;    b3_nom = 1.9e-8; d_ve_nom = 0.018;
+    } else if (E < 107.5e9) {
+        rho_core = 8470.0; chi_th = 3.4e-5; d_th_nom = 3.6e-3; b3_nom = 6.8e-9; d_ve_nom = 1.0e-3;
+    } else if (E < 110.8e9) {
+        rho_core = 8960.0; chi_th = 1.14e-4; d_th_nom = 3.0e-3; b3_nom = 7.4e-9; d_ve_nom = 1.1e-3;
+    } else if (E < 135.0e9) {
+        rho_core = 8800.0; chi_th = 1.8e-5; d_th_nom = 2.8e-3; b3_nom = 6.0e-9; d_ve_nom = 8.8e-4;
+    } else if (E < 187.0e9) {
+        rho_core = 7750.0; chi_th = 2.0e-5; d_th_nom = 2.4e-3; b3_nom = 5.2e-9; d_ve_nom = 7.6e-4;
+    } else if (E > 240.0e9) {
+        rho_core = 4500.0; chi_th = 0.9e-5; d_th_nom = 1.6e-3; b3_nom = 1.8e-9; d_ve_nom = 2.65e-4;
+    }
+
+    const double mu_core = rho_core * (0.25 * pi_c * d2);
+    const double mu_wrap = (mu > mu_core * 1.005) ? (mu - mu_core) : 0.0;
+    const double d_ext2 = d2 + (16.0 * mu_wrap) / (pi_c * pi_c * 8960.0);
+    const double d_ext = sqrt(d_ext2);
+    const double f_wrap = mu_wrap / mu;
+
+    double c_const = 0.0, c_sqrt = 0.0;
+    if (b1 > 0.0) {
+        const double eta_air = 1.81e-5;
+        const double nu_air  = 1.503e-5;
+        const double c0 = (pi_c * eta_air) / mu;
+        const double c1 = c0 * (0.5 * d_ext * sqrt(2.0 / nu_air));
+        const double om1 = (pi_c / L) * sqrt(T / mu) * sqrt(1.0 + B);
+        const double s1 = c0 + c1 * sqrt(om1);
+        const double g_air = (s1 > 0.0) ? ((b1 < s1) ? (b1 / s1) : 1.0) : 0.0;
+        const double sig_sup = (b1 > s1) ? (b1 - s1) : 0.0;
+        c_const = sig_sup + g_air * c0;
+        c_sqrt  = g_air * c1;
+    }
+
+    double half_d_ve = 0.0, half_d_th = 0.0, tau_th = 0.0, half_d_wrap = 0.0;
+    if (b3 > 0.0) {
+        const double b3_scale = (b3 / b3_nom > 100.0) ? 100.0 : (b3 / b3_nom);
+        const double dve = d_ve_nom * b3_scale;
+        const double dth = d_th_nom * b3_scale;
+        const double dwr = 2.4e-3 * b3_scale * f_wrap;
+        half_d_ve   = 0.5 * ((dve > 0.08) ? 0.08 : dve);
+        half_d_th   = 0.5 * ((dth > 0.08) ? 0.08 : dth);
+        tau_th      = d2 / (13.55 * chi_th);
+        half_d_wrap = 0.5 * ((dwr > 0.08) ? 0.08 : dwr);
+    }
+
+    out->B           = B;
+    out->B_wrap      = B * (d_ext2 / d2);
+    out->c_const     = c_const;
+    out->c_sqrt      = c_sqrt;
+    out->half_d_ve   = half_d_ve;
+    out->half_d_th   = half_d_th;
+    out->tau_th      = tau_th;
+    out->half_d_wrap = half_d_wrap;
+}
+
+/// Branchless, singularity-free Cuesta-Valette transverse modal decay rate sigma_m [1/s].
+static inline double psp_stiff_string_eval_transverse_loss(const PSPTransverseLossModel *lm,
+                                                           double m_sq,
+                                                           double omega,
+                                                           double sqrt_omega) {
+    const double sig_ext = lm->c_const + lm->c_sqrt * sqrt_omega;
+    const double bm2 = lm->B * m_sq;
+    const double u_bend = bm2 / (1.0 + bm2);
+    const double wt = omega * lm->tau_th;
+    const double zener = lm->half_d_th * (wt / (1.0 + wt * wt));
+    const double sig_core = omega * u_bend * (lm->half_d_ve + zener);
+    const double bwm2 = lm->B_wrap * m_sq;
+    const double sig_wrap = omega * lm->half_d_wrap * (bwm2 / (1.0 + bwm2));
+    return sig_ext + sig_core + sig_wrap;
+}
 
 /// Instrument-agnostic SI-unit physical parameters of a nonlinear viscoelastic contact exciter (hammer / mallet / plectrum)
 typedef struct {

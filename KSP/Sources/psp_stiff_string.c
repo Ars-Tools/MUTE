@@ -120,12 +120,16 @@ void psp_stiff_string_update_modes_vforce(PSPModalString *s,
     const double f_fade_start = 0.41 * fs_out;
 
     double stiff_arg[PSP_MAX_MODES_PER_STRING];
-    double stiff_sqrt[PSP_MAX_MODES_PER_STRING];
+    double inv_r_vec[PSP_MAX_MODES_PER_STRING];
+    double sqrt_om_vec[PSP_MAX_MODES_PER_STRING];
     double neg_sigma_dt[PSP_MAX_MODES_PER_STRING];
     double decay_r[PSP_MAX_MODES_PER_STRING];
     double angle_vec[PSP_MAX_MODES_PER_STRING];
     double sin_vec[PSP_MAX_MODES_PER_STRING];
     double cos_vec[PSP_MAX_MODES_PER_STRING];
+
+    PSPTransverseLossModel loss_model;
+    psp_stiff_string_prepare_transverse_loss(p, &loss_model);
 
     for (int32_t i = 0; i < M; i++) {
         double m_d = (double)(i + 1);
@@ -137,16 +141,26 @@ void psp_stiff_string_update_modes_vforce(PSPModalString *s,
     }
 
     int n_modes = (int)M;
-    vvsqrt(stiff_sqrt, stiff_arg, &n_modes);
+    vvrsqrt(inv_r_vec, stiff_arg, &n_modes);
+
+    const double om0_ideal = 2.0 * M_PI * f0_ideal;
+    const double inv_om0_scale = s->inv_sqrt_M / om0_ideal;
+    for (int32_t i = 0; i < M; i++) {
+        double m_d = (double)(i + 1);
+        double r_m = stiff_arg[i] * inv_r_vec[i];
+        double omega_m = om0_ideal * m_d * r_m;
+        s->omega[i] = omega_m;
+        s->inv_sqrt_K[i] = (inv_om0_scale / m_d) * inv_r_vec[i];
+    }
+
+    vvsqrt(sqrt_om_vec, s->omega, &n_modes);
 
     for (int32_t i = 0; i < M; i++) {
         double m_d = (double)(i + 1);
-        double f_m = m_d * f0_ideal * stiff_sqrt[i];
-        double omega_m = 2.0 * M_PI * f_m;
-        s->omega[i] = omega_m;
-        s->inv_sqrt_K[i] = s->inv_sqrt_M / omega_m;
+        double omega_m = s->omega[i];
+        double f_m = omega_m * (1.0 / (2.0 * M_PI));
 
-        double sigma_int = p->loss_b1_inv_s + p->loss_b3_s * omega_m * omega_m;
+        double sigma_int = psp_stiff_string_eval_transverse_loss(&loss_model, m_d * m_d, omega_m, sqrt_om_vec[i]);
         double sigma_dmp = damper_scale * s->damper_sin2[i];
         double sigma_brg = base_bridge_sigma * (1.0 + 0.16 * m_d + 0.008 * m_d * m_d);
         double sigma_tot = sigma_int + sigma_dmp + sigma_brg;
