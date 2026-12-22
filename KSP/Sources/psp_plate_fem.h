@@ -82,6 +82,17 @@ typedef struct {
 
     /* Linear pin interpolation into the broadband radiation zones, fixed at init. */
     double hf_pin_weights[PSP_PLATE_MAX_ZONES * PSP_PLATE_MAX_PINS] __attribute__((aligned(16)));
+
+    /* Vacuum eigenfrequencies, potential-flow air added mass per unit air density [m^3/kg],
+     * applied mass-normalization scale alpha_m = (1 + rho_air * mu_air)^(-1/2), and Rayleigh
+     * surface-integral effective radiation area squared S_rad^2(k_m) [m^4/kg] + d(S_rad^2)/dk. */
+    double baffle_radius_m;
+    double omega_vac[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double air_mass_per_rho[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double air_alpha_cur[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double rayleigh_s2_ref[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double rayleigh_k_ref[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
+    double rayleigh_ds2_dk[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
 } PSPPlateFEM;
 
 /// Assemble 2D Bogner-Fox-Schmit C1 plate FEM & solve generalized eigenproblem via LAPACK `dsygvd_`.
