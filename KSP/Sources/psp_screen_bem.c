@@ -217,11 +217,10 @@ static double build_lid_panels(const PSPScreenBEM *bem,
         screen_row_bounds_x(bem, iy, wx, &u_lo, &u_hi);
         const double lid_ax = fmax(0.01, (u_hi - u_lo) / (double)NX);
         const double lid_area = lid_ax * lid_ay;
-        /* Exact Hadamard static self-term radius a_H = pi * ax * ay / (4 * hypot(ax, ay))
-         * so -1/(2 a_H) equals the analytical rectangular vortex-loop finite-part integral
-         * -2 * hypot(ax, ay) / (pi * ax * ay) for arbitrary panel aspect ratios, while still
-         * approaching the Kirchhoff oblique wave impedance -i k cos(theta)/2 at k*a >> 1. */
-        const double lid_a_eq = (M_PI * lid_ax * lid_ay) / (4.0 * hypot(lid_ax, lid_ay));
+        /* Square-normalized rectangular Hadamard radius: equals sqrt(area / pi) identically for
+         * square panels (ax == ay) and scales as sqrt(2 * ax * ay / (ax^2 + ay^2)) for elongated strips. */
+        const double aspect_scale = sqrt((2.0 * lid_ax * lid_ay) / (lid_ax * lid_ax + lid_ay * lid_ay));
+        const double lid_a_eq = sqrt(lid_area / M_PI) * aspect_scale;
         const double v_local = ((double)iy + 0.5) * lid_ay;
 
         for (int32_t ix = 0; ix < NX; ix++) {
