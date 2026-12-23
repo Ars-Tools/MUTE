@@ -20,6 +20,8 @@ extension Model.Biquad {
     }
 }
 extension Model.Biquad {
+    public static let identity = Self(raw: (.init(1, 0, 0), .init(1, 0, 0)))
+
     @inlinable
     public var ⁻¹: Self {
         .init(raw: (a, b))

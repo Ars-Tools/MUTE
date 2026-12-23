@@ -16,10 +16,16 @@ final class SubscriberRouter: Sendable {
 	private let routes = Mutex<[MIDIEndpointRef: Relay<Output>]>([:])
 	@usableFromInline let activeRouteCount = Atomic<Int>(0)
 	@usableFromInline let onEventList: EventListSink?
+	@usableFromInline let onSourceEventList: (@Sendable (_ list: UnsafePointer<MIDIEventList>, _ sourceEndpoint: MIDIEndpointRef) -> Void)?
 	@usableFromInline let onChannelVoice: ChannelVoiceSink?
 
-	init(onEventList: EventListSink?, onChannelVoice: ChannelVoiceSink?) {
+	init(
+		onEventList: EventListSink?,
+		onSourceEventList: (@Sendable (_ list: UnsafePointer<MIDIEventList>, _ sourceEndpoint: MIDIEndpointRef) -> Void)? = nil,
+		onChannelVoice: ChannelVoiceSink?
+	) {
 		self.onEventList = onEventList
+		self.onSourceEventList = onSourceEventList
 		self.onChannelVoice = onChannelVoice
 	}
 
@@ -51,12 +57,13 @@ final class SubscriberRouter: Sendable {
 
 private func makeInputPortBlock(router: SubscriberRouter) -> CoreMIDIReceiveObjCBlock {
 	{ eventListPtr, srcConnRefCon in
+		let endpoint = MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: srcConnRefCon))
 		router.onEventList?(eventListPtr)
+		router.onSourceEventList?(eventListPtr, endpoint)
 		if let onChannelVoice = router.onChannelVoice {
 			UMP.forEachChannelVoiceMessage(in: eventListPtr, onChannelVoice)
 		}
 		if router.activeRouteCount.load(ordering: .relaxed) > 0 {
-			let endpoint = MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: srcConnRefCon))
 			if let relay = router.lookupRelay(for: endpoint), relay.subscriberCount > 0 {
 				MIDIEventListForEachEvent(eventListPtr, { ctx, ts, msg in
 					guard let ctx else { return }
@@ -98,9 +105,14 @@ public final class Subscriber: Instance {
 		as version: MIDIProtocolID = ._1_0,
 		client parent: Client = .default,
 		onEventList: EventListSink? = nil,
+		onSourceEventList: (@Sendable (_ list: UnsafePointer<MIDIEventList>, _ sourceEndpoint: MIDIEndpointRef) -> Void)? = nil,
 		onChannelVoice: ChannelVoiceSink? = nil
 	) throws {
-		let router = SubscriberRouter(onEventList: onEventList, onChannelVoice: onChannelVoice)
+		let router = SubscriberRouter(
+			onEventList: onEventList,
+			onSourceEventList: onSourceEventList,
+			onChannelVoice: onChannelVoice
+		)
 		self.id = try createCoreMIDIInputPort(clientID: parent.id, name: name, version: version, router: router)
 		self.client = parent
 		self.router = router

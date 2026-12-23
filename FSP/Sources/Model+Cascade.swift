@@ -11,6 +11,7 @@ import func simd.simd_abs
 import func simd.log2
 import func simd.exp2
 import func simd.fma
+import func simd.__cospi
 import typealias Numerics.Complex128
 import typealias Dense.MatBuf
 import typealias Optimise.Graph
@@ -144,5 +145,42 @@ extension Model.Cascade {
     @inlinable
     public var normalized: Array<Float64> {
         flatMap(\.normalized)
+    }
+}
+extension Model.Cascade {
+    /// Even-order Butterworth low-pass cascade (`ω₀ = f / fs` in `(0, 0.5)`).
+    @inlinable
+    public static func butterworthLPF(ω₀: Float64, order: Int) -> Self {
+        let pairs = Swift.max(1, order / 2)
+        let evenOrder = 2 * pairs
+        let clamped = Swift.min(0.495, Swift.max(1e-6, ω₀))
+        return (0..<pairs).map { k in
+            Model.Biquad.LPF(ω₀: clamped, Q⁻¹: 2.0 * __cospi(Float64(2 * k + 1) / Float64(2 * evenOrder)))
+        }
+    }
+
+    /// Even-order Butterworth high-pass cascade (`ω₀ = f / fs` in `(0, 0.5)`).
+    @inlinable
+    public static func butterworthHPF(ω₀: Float64, order: Int) -> Self {
+        let pairs = Swift.max(1, order / 2)
+        let evenOrder = 2 * pairs
+        let clamped = Swift.min(0.495, Swift.max(1e-6, ω₀))
+        return (0..<pairs).map { k in
+            Model.Biquad.HPF(ω₀: clamped, Q⁻¹: 2.0 * __cospi(Float64(2 * k + 1) / Float64(2 * evenOrder)))
+        }
+    }
+
+    /// Linkwitz–Riley (`LR_{4k}`, e.g. 4th-order `-24 dB/oct`, `-6.02 dB` at `ω₀`) low-pass cascade.
+    @inlinable
+    public static func linkwitzRileyLPF(ω₀: Float64, order: Int = 4) -> Self {
+        let half = butterworthLPF(ω₀: ω₀, order: Swift.max(2, order / 2))
+        return half + half
+    }
+
+    /// Linkwitz–Riley (`LR_{4k}`, e.g. 4th-order `-24 dB/oct`, `-6.02 dB` at `ω₀`) high-pass cascade.
+    @inlinable
+    public static func linkwitzRileyHPF(ω₀: Float64, order: Int = 4) -> Self {
+        let half = butterworthHPF(ω₀: ω₀, order: Swift.max(2, order / 2))
+        return half + half
     }
 }

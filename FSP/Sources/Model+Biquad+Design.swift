@@ -51,7 +51,7 @@ extension Model.Biquad {
 // MARK: LPF
 extension Model.Biquad {
     @inlinable@inline(__always)@_transparent
-    static func LPF(ω₀: Float64, Q⁻¹: Float64) -> Self {
+    public static func LPF(ω₀: Float64, Q⁻¹: Float64) -> Self {
         // b₀ = 0.5 * ( 1 - cos(ω₀) ) =     sin²( 0.5 * ω₀ )
         // b₁ =         1 - cos(ω₀)   = 2 * sin²( 0.5 * ω₀ )
         // b₂ = 0.5 * ( 1 - cos(ω₀) ) =     sin²( 0.5 * ω₀ )
@@ -81,7 +81,7 @@ extension Model.Biquad {
 // MARK: HPF
 extension Model.Biquad {
     @inlinable@inline(__always)@_transparent
-    static func HPF(ω₀: Float64, Q⁻¹: Float64) -> Self {
+    public static func HPF(ω₀: Float64, Q⁻¹: Float64) -> Self {
         // b₀ = 0.5 * ( 1 + cos(ω₀) ) =     cos²( 0.5 * ω₀ )
         // b₁ =         1 + cos(ω₀)   = 2 * cos²( 0.5 * ω₀ )
         // b₂ = 0.5 * ( 1 + cos(ω₀) ) =     cos²( 0.5 * ω₀ )

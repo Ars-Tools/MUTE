@@ -6,6 +6,7 @@
 //
 @preconcurrency import typealias CoreFoundation.CFString
 @preconcurrency import typealias CoreMIDI.MIDIProtocolID
+@preconcurrency import typealias CoreMIDI.MIDITimeStamp
 @preconcurrency import typealias CoreMIDI.MIDIPortRef
 @preconcurrency import typealias CoreMIDI.MIDIEventList
 @preconcurrency import typealias CoreMIDI.MIDIEndpointRef
@@ -35,14 +36,32 @@ public final class Transmitter: Instance {
 }
 extension Transmitter {
 	@inlinable
+	public func send(eventList: UnsafePointer<MIDIEventList>, to endpoint: MIDIEndpointRef) throws {
+		switch MIDISendEventList(id, endpoint, eventList) {
+		case .zero:
+			break
+		case let status:
+			throw Error.native(status)
+		}
+	}
+
+	@inlinable
+	public func sendUMPWords(
+		_ words: UnsafeBufferPointer<UInt32>,
+		to endpoint: MIDIEndpointRef,
+		as protocolID: MIDIProtocolID = ._1_0,
+		at timestamp: MIDITimeStamp = 0
+	) throws {
+		guard endpoint != .zero, !words.isEmpty else { return }
+		try MIDICIFraming.withMIDIEventList(words: words, protocolID: protocolID, timestamp: timestamp) { list in
+			try send(eventList: list, to: endpoint)
+		}
+	}
+
+	@inlinable
 	public func send(msg: some Payload, to endpoint: MIDIEndpointRef) throws {
 		try msg.withUnsafeEventListPointer {
-			switch MIDISendEventList(id, endpoint, $0) {
-			case.zero:
-				break
-			case let status:
-				throw Error.native(status)
-			}
+			try send(eventList: $0, to: endpoint)
 		}
 	}
 }

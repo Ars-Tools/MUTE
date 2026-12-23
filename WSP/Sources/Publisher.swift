@@ -46,21 +46,17 @@ extension Publisher {
 		try msg.withUnsafeEventListPointer(publish(eventList:))
 	}
 
-	/// Publishes raw 32-bit UMP words using stack-only temporary storage (zero heap allocation).
+	/// Publishes raw 32-bit UMP words using stack-only temporary storage, automatically slicing large SysEx7 payloads across 64-word `MIDIEventPacket`s.
 	@inlinable
 	public func publishUMPWords(
 		_ words: UnsafeBufferPointer<UInt32>,
 		as protocolID: MIDIProtocolID? = nil,
 		at timestamp: MIDITimeStamp = 0
 	) throws {
-		guard let base = words.baseAddress, !words.isEmpty else { return }
+		guard !words.isEmpty else { return }
 		let proto = protocolID ?? version
-		try withUnsafeTemporaryAllocation(byteCount: MemoryLayout<MIDIEventList>.size + 64, alignment: MemoryLayout<MIDIEventList>.alignment) { scratch in
-			let list = scratch.baseAddress.unsafelyUnwrapped.assumingMemoryBound(to: MIDIEventList.self)
-			let pkt = MIDIEventListInit(list, proto)
-			let next = MIDIEventListAdd(list, scratch.count, pkt, timestamp, words.count, base)
-			guard Int(bitPattern: next) != 0 else { return }
-			try publish(eventList: UnsafePointer(list))
+		try MIDICIFraming.withMIDIEventList(words: words, protocolID: proto, timestamp: timestamp) { list in
+			try publish(eventList: list)
 		}
 	}
 
