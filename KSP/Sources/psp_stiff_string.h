@@ -71,19 +71,19 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
     const double B_raw = (pi_c * pi_c * E * I_core) / (T * L * L);
     const double B = (B_raw > 0.0) ? B_raw : 0.0;
 
-    double rho_core = 7850.0, chi_th = 1.2e-5, d_th_nom = 3.5e-3, b3_nom = 3.4e-9, d_ve_nom = 1.1e-3;
+    double rho_core = 7850.0, chi_th = 1.2e-5, d_th_nom = 3.5e-3, b3_nom = 3.4e-9, d_ve_nom = 1.45e-3;
     if (E < 45.0e9) {
-        rho_core = 1300.0; chi_th = 1.5e-7; d_th_nom = 0.0;    b3_nom = 1.9e-8; d_ve_nom = 0.018;
+        rho_core = 1300.0; chi_th = 1.5e-7; d_th_nom = 0.0;    b3_nom = 1.9e-8; d_ve_nom = 0.020;
     } else if (E < 107.5e9) {
-        rho_core = 8470.0; chi_th = 3.4e-5; d_th_nom = 3.6e-3; b3_nom = 6.8e-9; d_ve_nom = 1.8e-3;
+        rho_core = 8470.0; chi_th = 3.4e-5; d_th_nom = 3.6e-3; b3_nom = 6.8e-9; d_ve_nom = 2.3e-3;
     } else if (E < 110.8e9) {
-        rho_core = 8960.0; chi_th = 1.14e-4; d_th_nom = 3.0e-3; b3_nom = 7.4e-9; d_ve_nom = 1.9e-3;
+        rho_core = 8960.0; chi_th = 1.14e-4; d_th_nom = 3.0e-3; b3_nom = 7.4e-9; d_ve_nom = 2.4e-3;
     } else if (E < 135.0e9) {
-        rho_core = 8800.0; chi_th = 1.8e-5; d_th_nom = 2.8e-3; b3_nom = 6.0e-9; d_ve_nom = 1.6e-3;
+        rho_core = 8800.0; chi_th = 1.8e-5; d_th_nom = 2.8e-3; b3_nom = 6.0e-9; d_ve_nom = 2.1e-3;
     } else if (E < 187.0e9) {
-        rho_core = 7750.0; chi_th = 2.0e-5; d_th_nom = 2.4e-3; b3_nom = 5.2e-9; d_ve_nom = 1.4e-3;
+        rho_core = 7750.0; chi_th = 2.0e-5; d_th_nom = 2.4e-3; b3_nom = 5.2e-9; d_ve_nom = 1.85e-3;
     } else if (E > 240.0e9) {
-        rho_core = 4500.0; chi_th = 0.9e-5; d_th_nom = 1.6e-3; b3_nom = 1.8e-9; d_ve_nom = 5.5e-4;
+        rho_core = 4500.0; chi_th = 0.9e-5; d_th_nom = 1.6e-3; b3_nom = 1.8e-9; d_ve_nom = 7.2e-4;
     }
 
     const double mu_core = rho_core * (0.25 * pi_c * d2);
@@ -113,13 +113,13 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
         const double dve = d_ve_nom * b3_scale;
         const double dth = d_th_nom * b3_scale;
         const double dwr = 2.4e-3 * b3_scale * f_wrap;
-        const double gpin = 2.6e-3 * b3_scale;
+        const double gpin = 3.1e-3 * b3_scale;
         half_d_ve   = 0.5 * ((dve > 0.08) ? 0.08 : dve);
         half_d_th   = 0.5 * ((dth > 0.08) ? 0.08 : dth);
         tau_th      = d2 / (13.55 * chi_th);
         half_d_wrap = 0.5 * ((dwr > 0.08) ? 0.08 : dwr);
         c_pin       = two_f0 * ((gpin > 0.08) ? 0.08 : gpin);
-        tau_pin     = 1.8e-5;
+        tau_pin     = 2.4e-5;
     }
 
     out->B           = B;
