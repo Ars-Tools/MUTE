@@ -1,12 +1,14 @@
 //
 //  Error+.swift
-//  MUTE
+//  MUTE.WSP
 //
-//  Created by Kota on 7/7/R7.
-//
+
 import typealias CoreMIDI.OSStatus
-@usableFromInline
-enum Error: Swift.Error {
+
+public enum MIDIError: Swift.Error, Sendable, Equatable {
 	case noEndpoint
 	case native(OSStatus)
 }
+
+@usableFromInline
+typealias Error = MIDIError

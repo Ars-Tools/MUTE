@@ -1,58 +1,98 @@
 //
 //  Publisher.swift
-//  MUTE
+//  MUTE.WSP — Virtual CoreMIDI Source Endpoint (e.g. App -> Max/MSP)
 //
-//  Created by Kota on 7/18/R7.
-//
+
 @preconcurrency import typealias CoreFoundation.CFString
-@preconcurrency import typealias CoreMIDI.MIDIProtocolID
-@preconcurrency import typealias CoreMIDI.MIDITimeStamp
-@preconcurrency import typealias CoreMIDI.MIDIEventList
-@preconcurrency import typealias CoreMIDI.MIDIEndpointRef
-@preconcurrency import typealias CoreMIDI.MIDIUniversalMessage
-@preconcurrency import func CoreMIDI.MIDISourceCreateWithProtocol
-@preconcurrency import func CoreMIDI.MIDIEndpointDispose
-@preconcurrency import func CoreMIDI.MIDIReceivedEventList
-public final class Publisher: Instance {
+@preconcurrency import CoreMIDI
+
+/// Virtual CoreMIDI Source endpoint visible to external apps such as Max/MSP (`notein` / `midiin`), DAWs, and Thru bridges.
+public final class Publisher: Entity {
 	public let id: MIDIEndpointRef
-	@inlinable
-	public init(name: String, as version: MIDIProtocolID, client: Client = .default) throws {
-		id = try withUnsafePointer(to: 0 as MIDIEndpointRef) {
-			switch MIDISourceCreateWithProtocol(client.id, name as CFString, version, .init(mutating: $0)) {
-			case.zero:
-				$0.pointee
-			case let status:
-				throw Error.native(status)
-			}
+	public let client: Client
+	public let version: MIDIProtocolID
+
+	public init(name: String, as version: MIDIProtocolID = ._1_0, client: Client = .default) throws {
+		var endpoint: MIDIEndpointRef = 0
+		let status = MIDISourceCreateWithProtocol(client.id, name as CFString, version, &endpoint)
+		guard status == .zero else {
+			throw Error.native(status)
+		}
+		self.id = endpoint
+		self.client = client
+		self.version = version
+	}
+
+	deinit {
+		if id != .zero {
+			MIDIEndpointDispose(id)
 		}
 	}
-	deinit {
-		MIDIEndpointDispose(id)
-	}
 }
+
 extension Publisher {
+	/// Publishes an existing `MIDIEventList` directly to all connected external receivers.
+	@inlinable
+	public func publish(eventList: UnsafePointer<MIDIEventList>) throws {
+		let status = MIDIReceivedEventList(id, eventList)
+		if status != .zero {
+			throw Error.native(status)
+		}
+	}
+
+	/// Publishes a payload conforming to `WSP.Payload`.
 	@inlinable
 	public func publish(msg: some Payload) throws {
-		try msg.withUnsafeEventListPointer {
-			switch MIDIReceivedEventList(id, $0) {
-			case.zero:
-				break
-			case let status:
-				throw Error.native(status)
-			}
+		try msg.withUnsafeEventListPointer(publish(eventList:))
+	}
+
+	/// Publishes raw 32-bit UMP words using stack-only temporary storage (zero heap allocation).
+	@inlinable
+	public func publishUMPWords(
+		_ words: UnsafeBufferPointer<UInt32>,
+		as protocolID: MIDIProtocolID? = nil,
+		at timestamp: MIDITimeStamp = 0
+	) throws {
+		guard let base = words.baseAddress, !words.isEmpty else { return }
+		let proto = protocolID ?? version
+		try withUnsafeTemporaryAllocation(byteCount: MemoryLayout<MIDIEventList>.size + 64, alignment: MemoryLayout<MIDIEventList>.alignment) { scratch in
+			let list = scratch.baseAddress.unsafelyUnwrapped.assumingMemoryBound(to: MIDIEventList.self)
+			let pkt = MIDIEventListInit(list, proto)
+			let next = MIDIEventListAdd(list, scratch.count, pkt, timestamp, words.count, base)
+			guard Int(bitPattern: next) != 0 else { return }
+			try publish(eventList: UnsafePointer(list))
 		}
 	}
-}
-extension Publisher {
+
+	/// Publishes a 1-word MIDI 1.0 Channel Voice UMP (`messageType == 0x2`) with zero heap allocation.
+	@inlinable
+	public func publishChannelVoice1(word0: UInt32, at timestamp: MIDITimeStamp = 0) throws {
+		try withUnsafePointer(to: word0) { ptr in
+			try publishUMPWords(UnsafeBufferPointer(start: ptr, count: 1), as: ._1_0, at: timestamp)
+		}
+	}
+
+	/// Publishes a 2-word MIDI 2.0 Channel Voice UMP (`messageType == 0x4`) with zero heap allocation.
+	@inlinable
+	public func publishChannelVoice2(word0: UInt32, word1: UInt32, at timestamp: MIDITimeStamp = 0) throws {
+		let pair: (UInt32, UInt32) = (word0, word1)
+		try withUnsafeBytes(of: pair) { raw in
+			let buf = raw.assumingMemoryBound(to: UInt32.self)
+			try publishUMPWords(buf, as: ._2_0, at: timestamp)
+		}
+	}
+
 	@inlinable
 	public func publish<T: MSG>(msg: some Collection<(MIDITimeStamp, T)>, as version: MIDIProtocolID) throws {
-		try msg.withUnsafeMIDIEventList(as: version, publish)
+		try msg.withUnsafeMIDIEventList(as: version, publish(msg:))
 	}
 }
+
 extension Publisher: Processor {
 	public var `protocol`: MIDIProtocolID {
-		EntityView(rawValue: id).protocol ?? .init(rawValue: 0).unsafelyUnwrapped
+		EntityView(rawValue: id).protocol ?? version
 	}
+
 	public func process(msg: some Payload) throws {
 		try publish(msg: msg)
 	}

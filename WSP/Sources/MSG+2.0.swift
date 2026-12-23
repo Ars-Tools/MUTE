@@ -52,7 +52,7 @@ extension MSG_2_0 {
 				try $0.withMemoryRebound(to: UInt32.self, body)
 			}
 		case.programChange(let value, let bank):
-			try withUnsafeBytes(of: MIDI2ProgramChange(group, channel, bank != .zero, value, .init((bank >> 8) & 0xFF), .init((bank >> 0) & 0x00))) {
+			try withUnsafeBytes(of: MIDI2ProgramChange(group, channel, bank != .zero, value, .init((bank >> 8) & 0xFF), .init(bank & 0xFF))) {
 				try $0.withMemoryRebound(to: UInt32.self, body)
 			}
 		case.channelPressure(let value):

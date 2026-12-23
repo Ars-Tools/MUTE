@@ -36,33 +36,33 @@ extension MSG_1_0: MSG {
 	public func withUnsafeBufferPointer<E, R>(_ body: borrowing (UnsafeBufferPointer<UInt32>) throws(E) -> R) rethrows -> R {
 		switch message {
 		case.noteOff(let number, let velocity):
-			try withUnsafeBytes(of: MIDI1UPNoteOff(0, channel, number, velocity)) {
+			try withUnsafeBytes(of: MIDI1UPNoteOff(group, channel, number, velocity)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.noteOn(let number, let velocity):
-			try withUnsafeBytes(of: MIDI1UPNoteOn(0, channel, number, velocity)) {
+			try withUnsafeBytes(of: MIDI1UPNoteOn(group, channel, number, velocity)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.polyPressure(let number, let pressure):
-			try withUnsafeBytes(of: MIDI1UPPolyPressure(0, channel, number, pressure)) {
+			try withUnsafeBytes(of: MIDI1UPPolyPressure(group, channel, number, pressure)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.controlChange(let index, let value):
-			try withUnsafeBytes(of: MIDI1UPControlChange(0, channel, index, value)) {
+			try withUnsafeBytes(of: MIDI1UPControlChange(group, channel, index, value)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.programChange(let value):
-			try withUnsafeBytes(of: MIDI1UPProgramChange(0, channel, value)) {
+			try withUnsafeBytes(of: MIDI1UPProgramChange(group, channel, value)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.channelPressure(let value):
-			try withUnsafeBytes(of: MIDI1UPChannelPressure(0, channel, value)) {
+			try withUnsafeBytes(of: MIDI1UPChannelPressure(group, channel, value)) {
 				try body($0.assumingMemoryBound(to: UInt32.self))
 			}
 		case.pitchBend(let value):
 			switch unsafeBitCast(value.bigEndian, to: (UInt8, UInt8).self) {
 			case let (msb, lsb):
-				try withUnsafeBytes(of: MIDI1UPPitchBend(0, channel, msb, lsb)) {
+				try withUnsafeBytes(of: MIDI1UPPitchBend(group, channel, msb, lsb)) {
 					try body($0.assumingMemoryBound(to: UInt32.self))
 				}
 			}

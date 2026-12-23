@@ -44,6 +44,10 @@ let package = Package(
         .library(
             name: "MUTE.PSP",
             targets: ["PSP"]
+        ),
+        .library(
+            name: "MUTE.WSP",
+            targets: ["WSP"]
         )
     ],
 	dependencies: [
@@ -62,6 +66,11 @@ let package = Package(
 			cSettings: [
 				.define("ACCELERATE_NEW_LAPACK"),
 				.define("ACCELERATE_LAPACK_ILP64")
+			],
+			linkerSettings: [
+				.linkedFramework("AVFoundation"),
+				.linkedFramework("AudioToolbox"),
+				.linkedFramework("CoreMIDI"),
 			]
 		),
 		.testTarget(
@@ -253,7 +262,10 @@ let package = Package(
 			dependencies: [
 				.product(name: "MUCE.Signal", package: "MUCE"),
 			],
-			path: "WSP/Sources"
+			path: "WSP/Sources",
+			linkerSettings: [
+				.linkedFramework("CoreMIDI"),
+			]
 		),
 		.testTarget(
 			name: "WSPTests",

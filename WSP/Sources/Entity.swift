@@ -14,6 +14,7 @@
 @preconcurrency import let CoreMIDI.kMIDIPropertyOffline
 @preconcurrency import let CoreMIDI.kMIDIPropertyPrivate
 @preconcurrency import let CoreMIDI.kMIDIPropertyProtocolID
+@preconcurrency import let CoreMIDI.kMIDIPropertyUniqueID
 // MARK: Entity, as a foundamental protocol for CoreMIDI entities
 public protocol Entity: Identifiable, Hashable, Sendable {
 	@inlinable
@@ -63,6 +64,10 @@ extension Entity {
 	@inlinable
 	public var isPrivate: Bool {
 		int(for: kMIDIPropertyPrivate).map { $0 != .zero } ?? false
+	}
+	@inlinable
+	public var uniqueID: Optional<Int32> {
+		int(for: kMIDIPropertyUniqueID)
 	}
 }
 extension Entity {

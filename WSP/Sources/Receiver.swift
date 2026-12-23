@@ -1,58 +1,103 @@
 //
 //  Receiver.swift
-//  MUTE
+//  MUTE.WSP — Virtual CoreMIDI Destination Endpoint (e.g. Max/MSP -> App)
 //
-//  Created by Kota on 7/18/R7.
-//
+
 @preconcurrency import typealias CoreFoundation.CFString
+@preconcurrency import CoreMIDI
 import Signal
-@preconcurrency import typealias CoreMIDI.MIDIPortRef
-@preconcurrency import typealias CoreMIDI.MIDIEndpointRef
-@preconcurrency import typealias CoreMIDI.MIDITimeStamp
-@preconcurrency import typealias CoreMIDI.MIDIUniversalMessage
-@preconcurrency import typealias CoreMIDI.MIDIProtocolID
-@preconcurrency import func CoreMIDI.MIDIDestinationCreateWithProtocol
-@preconcurrency import func CoreMIDI.MIDIEventListForEachEvent
-@preconcurrency import func CoreMIDI.MIDIEndpointDispose
-public final class Receiver: Instance {
-	public let id: MIDIEndpointRef
-	@usableFromInline let rx: Relay<(MIDITimeStamp, MIDIUniversalMessage)>
-	@inlinable
-	public init(name: String, as version: MIDIProtocolID, client: Client = .default) throws {
-		let tx = Relay<(MIDITimeStamp, MIDIUniversalMessage)>()
-		id = try withUnsafePointer(to: 0 as MIDIEndpointRef) {
-			let status = MIDIDestinationCreateWithProtocol(client.id, name as CFString, version, .init(mutating: $0)) { msg, ref in
-				MIDIEventListForEachEvent(msg, {
-					guard case.some(let rx) = $0 else { return }
-					Unmanaged<Relay<(MIDITimeStamp, MIDIUniversalMessage)>>
-						.fromOpaque(rx)
-						.takeUnretainedValue()
-						.send(($1, $2))
-				}, Unmanaged.passUnretained(tx).toOpaque())
-			}
-			return switch status {
-			case.zero:
-				$0.pointee
-			case let status:
-				throw Error.native(status)
-			}
-		}
-		rx = tx
-	}
-	deinit {
-		MIDIEndpointDispose(id)
+import Synchronization
+
+@usableFromInline
+final class ReceiverRouter: Sendable {
+	@usableFromInline let relay = Relay<(MIDITimeStamp, MIDIUniversalMessage)>()
+	@usableFromInline let activeSubscribers = Atomic<Int>(0)
+	@usableFromInline let onEventList: EventListSink?
+	@usableFromInline let onChannelVoice: ChannelVoiceSink?
+
+	init(onEventList: EventListSink?, onChannelVoice: ChannelVoiceSink?) {
+		self.onEventList = onEventList
+		self.onChannelVoice = onChannelVoice
 	}
 }
+
+private func makeVirtualDestinationBlock(router: ReceiverRouter) -> CoreMIDIReceiveObjCBlock {
+	{ eventListPtr, _ in
+		router.onEventList?(eventListPtr)
+		if let onChannelVoice = router.onChannelVoice {
+			UMP.forEachChannelVoiceMessage(in: eventListPtr, onChannelVoice)
+		}
+		if router.activeSubscribers.load(ordering: .relaxed) > 0 {
+			MIDIEventListForEachEvent(eventListPtr, { ctx, ts, msg in
+				guard let ctx else { return }
+				Unmanaged<Relay<(MIDITimeStamp, MIDIUniversalMessage)>>
+					.fromOpaque(ctx)
+					.takeUnretainedValue()
+					.send((ts, msg))
+			}, Unmanaged.passUnretained(router.relay).toOpaque())
+		}
+	}
+}
+
+private func createVirtualDestination(
+	clientID: MIDIClientRef,
+	name: String,
+	version: MIDIProtocolID,
+	router: ReceiverRouter
+) throws -> MIDIEndpointRef {
+	var endpoint: MIDIEndpointRef = 0
+	let block = makeVirtualDestinationBlock(router: router)
+	let status = MIDIDestinationCreateWithProtocol(clientID, name as CFString, version, &endpoint, block)
+	guard status == .zero else {
+		throw Error.native(status)
+	}
+	return endpoint
+}
+
+/// Virtual CoreMIDI Destination endpoint visible to external apps such as Max/MSP, Ableton Live, or Logic Pro.
+/// Supports both zero-allocation real-time UMP callbacks (`onChannelVoice`, `onEventList`) and reactive `MUCE.Signal` subscriptions.
+public final class Receiver: Entity {
+	public let id: MIDIEndpointRef
+	public let client: Client
+	@usableFromInline let router: ReceiverRouter
+
+	public init(
+		name: String,
+		as version: MIDIProtocolID = ._1_0,
+		client: Client = .default,
+		onEventList: EventListSink? = nil,
+		onChannelVoice: ChannelVoiceSink? = nil
+	) throws {
+		let router = ReceiverRouter(onEventList: onEventList, onChannelVoice: onChannelVoice)
+		self.client = client
+		self.router = router
+		self.id = try createVirtualDestination(
+			clientID: client.id,
+			name: name,
+			version: version,
+			router: router
+		)
+	}
+
+	deinit {
+		if id != .zero {
+			MIDIEndpointDispose(id)
+		}
+	}
+}
+
 extension Receiver: Signal {
 	public typealias Element = (MIDITimeStamp, MIDIUniversalMessage)
 	public typealias Output = (MIDITimeStamp, MIDIUniversalMessage)
-	@inlinable
+
 	@discardableResult
 	public func subscribe(_ yield: @escaping @Sendable ((MIDITimeStamp, MIDIUniversalMessage)) -> Void) -> any CancellableToken {
-		let token = rx.subscribe(yield)
+		_ = router.activeSubscribers.wrappingAdd(1, ordering: .acquiringAndReleasing)
+		let token = router.relay.subscribe(yield)
 		return SubscriptionToken { [self] in
 			withExtendedLifetime(self) {
 				token.cancel()
+				_ = self.router.activeSubscribers.wrappingSubtract(1, ordering: .acquiringAndReleasing)
 			}
 		}
 	}

@@ -1,16 +1,72 @@
 //
 //  Client.swift
-//  MUTE
+//  MUTE.WSP — CoreMIDI Client & Hot-Plug Endpoint Discovery
 //
-//  Created by Kota on 7/4/R7.
-//
+
 @preconcurrency import CoreMIDI
 import class Foundation.ProcessInfo
 import Signal
+
+private func makeClientNotifyBlock(relay: Relay<Client.Notification>) -> CoreMIDINotifyObjCBlock {
+	{ notification in
+		switch notification.pointee.messageID {
+		case .msgIOError:
+			notification.withMemoryRebound(to: MIDIIOErrorNotification.self, capacity: 1) { ptr in
+				relay.send(.ioError(device: ptr.pointee.driverDevice, status: ptr.pointee.errorCode))
+			}
+		case .msgObjectAdded:
+			notification.withMemoryRebound(to: MIDIObjectAddRemoveNotification.self, capacity: 1) { ptr in
+				relay.send(.add(
+					parentType: ptr.pointee.parentType,
+					parent: ptr.pointee.parent,
+					childType: ptr.pointee.childType,
+					child: ptr.pointee.child
+				))
+			}
+		case .msgObjectRemoved:
+			notification.withMemoryRebound(to: MIDIObjectAddRemoveNotification.self, capacity: 1) { ptr in
+				relay.send(.remove(
+					parentType: ptr.pointee.parentType,
+					parent: ptr.pointee.parent,
+					childType: ptr.pointee.childType,
+					child: ptr.pointee.child
+				))
+			}
+		case .msgPropertyChanged:
+			notification.withMemoryRebound(to: MIDIObjectPropertyChangeNotification.self, capacity: 1) { ptr in
+				relay.send(.property(
+					type: ptr.pointee.objectType,
+					object: ptr.pointee.object,
+					property: ptr.pointee.propertyName.takeUnretainedValue() as String
+				))
+			}
+		case .msgSetupChanged:
+			relay.send(.setupChanged)
+		case .msgSerialPortOwnerChanged:
+			relay.send(.serialPortOwnerChanged)
+		case .msgThruConnectionsChanged:
+			relay.send(.thruConnectionsChanged)
+		@unknown default:
+			break
+		}
+	}
+}
+
+private func createCoreMIDIClient(name: String, relay: Relay<Client.Notification>) throws -> MIDIClientRef {
+	var outClient: MIDIClientRef = 0
+	let block = makeClientNotifyBlock(relay: relay)
+	let status = MIDIClientCreateWithBlock(name as CFString, &outClient, block)
+	guard status == .zero else {
+		throw Error.native(status)
+	}
+	return outClient
+}
+
 public final class Client: Entity {
 	public typealias Element = Notification
 	public typealias Output = Notification
-	public enum Notification: Sendable {
+
+	public enum Notification: Sendable, Equatable {
 		case ioError(device: MIDIDeviceRef, status: OSStatus)
 		case add(parentType: MIDIObjectType, parent: MIDIObjectRef, childType: MIDIObjectType, child: MIDIObjectRef)
 		case remove(parentType: MIDIObjectType, parent: MIDIObjectRef, childType: MIDIObjectType, child: MIDIObjectRef)
@@ -19,63 +75,23 @@ public final class Client: Entity {
 		case serialPortOwnerChanged
 		case thruConnectionsChanged
 	}
+
 	public let id: MIDIClientRef
 	@usableFromInline let tx: Relay<Notification>
-	@inlinable
+
 	public init(name: String) throws {
 		let rx = Relay<Notification>()
-		id = try withUnsafePointer(to: 0 as MIDIClientRef) {
-			switch MIDIClientCreate(name as CFString, {
-				guard let self = $1 else { return }
-				let sender = Unmanaged<Relay<Notification>>.fromOpaque(self).takeUnretainedValue()
-				switch $0.pointer(to: \.messageID).unsafelyUnwrapped.pointee {
-				case.msgIOError:
-					$0.withMemoryRebound(to: MIDIIOErrorNotification.self, capacity: 1) {
-						sender.send(.ioError(device: $0.pointer(to: \.driverDevice).unsafelyUnwrapped.pointee,
-											 status: $0.pointer(to: \.errorCode).unsafelyUnwrapped.pointee))
-					}
-				case.msgObjectAdded:
-					$0.withMemoryRebound(to: MIDIObjectAddRemoveNotification.self, capacity: 1) {
-						sender.send(.add(parentType: $0.pointer(to: \.parentType).unsafelyUnwrapped.pointee,
-										 parent: $0.pointer(to: \.parent).unsafelyUnwrapped.pointee,
-										 childType: $0.pointer(to: \.childType).unsafelyUnwrapped.pointee,
-										 child: $0.pointer(to: \.child).unsafelyUnwrapped.pointee))
-					}
-				case.msgObjectRemoved:
-					$0.withMemoryRebound(to: MIDIObjectAddRemoveNotification.self, capacity: 1) {
-						sender.send(.add(parentType: $0.pointer(to: \.parentType).unsafelyUnwrapped.pointee,
-										 parent: $0.pointer(to: \.parent).unsafelyUnwrapped.pointee,
-										 childType: $0.pointer(to: \.childType).unsafelyUnwrapped.pointee,
-										 child: $0.pointer(to: \.child).unsafelyUnwrapped.pointee))
-					}
-				case.msgPropertyChanged:
-					$0.withMemoryRebound(to: MIDIObjectPropertyChangeNotification.self, capacity: 1) {
-						sender.send(.property(type: $0.pointer(to: \.objectType).unsafelyUnwrapped.pointee,
-											  object: $0.pointer(to: \.object).unsafelyUnwrapped.pointee,
-											  property: $0.pointer(to: \.propertyName).unsafelyUnwrapped.pointee.takeUnretainedValue() as String))
-					}
-				case.msgSetupChanged:
-					sender.send(.setupChanged)
-				case.msgSerialPortOwnerChanged:
-					sender.send(.serialPortOwnerChanged)
-				case.msgThruConnectionsChanged:
-					sender.send(.thruConnectionsChanged)
-				@unknown default:
-					assertionFailure()
-				}
-			}, Unmanaged.passUnretained(rx).toOpaque(), .init(mutating: $0)) {
-			case.zero:
-				$0.pointee
-			case let status:
-				throw Error.native(status)
-			}
-		}
-		tx = rx
+		self.id = try createCoreMIDIClient(name: name, relay: rx)
+		self.tx = rx
 	}
+
 	deinit {
-		MIDIClientDispose(id)
+		if id != .zero {
+			MIDIClientDispose(id)
+		}
 	}
 }
+
 extension Client: Signal {
 	@inlinable
 	@discardableResult
@@ -88,53 +104,71 @@ extension Client: Signal {
 		}
 	}
 }
+
 extension Client {
 	@inlinable
-	public static var Source: some Collection<EntityView> {
-		(0..<MIDIGetNumberOfSources()).map(MIDIGetSource).map(EntityView.init(rawValue:))
+	public static var Source: [EntityView] {
+		let count = MIDIGetNumberOfSources()
+		guard count > 0 else { return [] }
+		return (0..<count).compactMap { idx in
+			let ref = MIDIGetSource(idx)
+			return ref != .zero ? EntityView(rawValue: ref) : nil
+		}
 	}
-	@inlinable
+
 	public var Source: some Signal<Set<EntityView>> {
-		JustSignal(Notification.setupChanged).merge(with: self).scan(.init()) {
-			switch $1 {
-			case.add(_, _, .source, let idx),.add(_, _, .externalSource, let idx):
-				$0.subtracting(CollectionOfOne(EntityView(rawValue: idx)))
-			case.remove(_, _, .source, let idx),.remove(_, _, .externalSource, let idx):
-				$0.union(CollectionOfOne(EntityView(rawValue: idx)))
-			case.setupChanged:
-				.init(Self.Source)
+		JustSignal(Notification.setupChanged).merge(with: self).scan(Set<EntityView>()) { current, note in
+			switch note {
+			case .add(_, _, .source, let idx), .add(_, _, .externalSource, let idx):
+				idx != .zero ? current.union(CollectionOfOne(EntityView(rawValue: idx))) : current
+			case .remove(_, _, .source, let idx), .remove(_, _, .externalSource, let idx):
+				current.subtracting(CollectionOfOne(EntityView(rawValue: idx)))
+			case .setupChanged:
+				Set(Self.Source)
 			default:
-				$0
+				current
 			}
 		}
 	}
+
 	@inlinable
-	public static var Target: some Collection<EntityView> {
-		(0..<MIDIGetNumberOfDestinations()).map(MIDIGetDestination).map(EntityView.init(rawValue:))
+	public static var Target: [EntityView] {
+		let count = MIDIGetNumberOfDestinations()
+		guard count > 0 else { return [] }
+		return (0..<count).compactMap { idx in
+			let ref = MIDIGetDestination(idx)
+			return ref != .zero ? EntityView(rawValue: ref) : nil
+		}
 	}
-	@inlinable
+
 	public var Target: some Signal<Set<EntityView>> {
-		JustSignal(Notification.setupChanged).merge(with: self).scan(.init()) {
-			switch $1 {
-			case.add(_, _, .destination, let idx),.add(_, _, .externalDestination, let idx):
-				$0.subtracting(CollectionOfOne(EntityView(rawValue: idx)))
-			case.remove(_, _, .destination, let idx),.remove(_, _, .externalDestination, let idx):
-				$0.union(CollectionOfOne(EntityView(rawValue: idx)))
-			case.setupChanged:
-				.init(Self.Target)
+		JustSignal(Notification.setupChanged).merge(with: self).scan(Set<EntityView>()) { current, note in
+			switch note {
+			case .add(_, _, .destination, let idx), .add(_, _, .externalDestination, let idx):
+				idx != .zero ? current.union(CollectionOfOne(EntityView(rawValue: idx))) : current
+			case .remove(_, _, .destination, let idx), .remove(_, _, .externalDestination, let idx):
+				current.subtracting(CollectionOfOne(EntityView(rawValue: idx)))
+			case .setupChanged:
+				Set(Self.Target)
 			default:
-				$0
+				current
 			}
 		}
 	}
 }
+
 extension ProcessInfo {
 	@usableFromInline
 	var processDescription: String {
 		"\(processName)(\(processIdentifier))"
 	}
 }
-extension Client {
-	public static let `default` = try!Client(name: ProcessInfo.processInfo.processDescription)
-}
 
+extension Client {
+	public static let `default`: Client = {
+		if let created = try? Client(name: ProcessInfo.processInfo.processDescription) {
+			return created
+		}
+		return try! Client(name: "MUTE")
+	}()
+}
