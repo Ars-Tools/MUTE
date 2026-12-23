@@ -44,6 +44,8 @@ typedef struct {
     double half_d_th;   ///< 0.5 * Delta_th (Zener transverse thermoelastic strength)
     double tau_th;      ///< Zener transverse thermal diffusion relaxation time [s]
     double half_d_wrap; ///< 0.5 * delta_wrap * (mu_wrap / mu) (helical overwinding slip)
+    double c_pin;       ///< Agraffe/bridge-pin viscoelastic reflection ceiling (2 f_0 * gamma_pin) [1/s]
+    double tau_pin;     ///< Termination contact relaxation time [s]
 } PSPTransverseLossModel;
 
 /// Populate Cuesta-Valette transverse damping constants from SI string parameters.
@@ -69,19 +71,19 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
     const double B_raw = (pi_c * pi_c * E * I_core) / (T * L * L);
     const double B = (B_raw > 0.0) ? B_raw : 0.0;
 
-    double rho_core = 7850.0, chi_th = 1.2e-5, d_th_nom = 3.5e-3, b3_nom = 3.4e-9, d_ve_nom = 5.0e-4;
+    double rho_core = 7850.0, chi_th = 1.2e-5, d_th_nom = 3.5e-3, b3_nom = 3.4e-9, d_ve_nom = 1.1e-3;
     if (E < 45.0e9) {
         rho_core = 1300.0; chi_th = 1.5e-7; d_th_nom = 0.0;    b3_nom = 1.9e-8; d_ve_nom = 0.018;
     } else if (E < 107.5e9) {
-        rho_core = 8470.0; chi_th = 3.4e-5; d_th_nom = 3.6e-3; b3_nom = 6.8e-9; d_ve_nom = 1.0e-3;
+        rho_core = 8470.0; chi_th = 3.4e-5; d_th_nom = 3.6e-3; b3_nom = 6.8e-9; d_ve_nom = 1.8e-3;
     } else if (E < 110.8e9) {
-        rho_core = 8960.0; chi_th = 1.14e-4; d_th_nom = 3.0e-3; b3_nom = 7.4e-9; d_ve_nom = 1.1e-3;
+        rho_core = 8960.0; chi_th = 1.14e-4; d_th_nom = 3.0e-3; b3_nom = 7.4e-9; d_ve_nom = 1.9e-3;
     } else if (E < 135.0e9) {
-        rho_core = 8800.0; chi_th = 1.8e-5; d_th_nom = 2.8e-3; b3_nom = 6.0e-9; d_ve_nom = 8.8e-4;
+        rho_core = 8800.0; chi_th = 1.8e-5; d_th_nom = 2.8e-3; b3_nom = 6.0e-9; d_ve_nom = 1.6e-3;
     } else if (E < 187.0e9) {
-        rho_core = 7750.0; chi_th = 2.0e-5; d_th_nom = 2.4e-3; b3_nom = 5.2e-9; d_ve_nom = 7.6e-4;
+        rho_core = 7750.0; chi_th = 2.0e-5; d_th_nom = 2.4e-3; b3_nom = 5.2e-9; d_ve_nom = 1.4e-3;
     } else if (E > 240.0e9) {
-        rho_core = 4500.0; chi_th = 0.9e-5; d_th_nom = 1.6e-3; b3_nom = 1.8e-9; d_ve_nom = 2.65e-4;
+        rho_core = 4500.0; chi_th = 0.9e-5; d_th_nom = 1.6e-3; b3_nom = 1.8e-9; d_ve_nom = 5.5e-4;
     }
 
     const double mu_core = rho_core * (0.25 * pi_c * d2);
@@ -90,13 +92,14 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
     const double d_ext = sqrt(d_ext2);
     const double f_wrap = mu_wrap / mu;
 
+    const double two_f0 = sqrt(T / mu) / L;
     double c_const = 0.0, c_sqrt = 0.0;
     if (b1 > 0.0) {
         const double eta_air = 1.81e-5;
         const double nu_air  = 1.503e-5;
         const double c0 = (pi_c * eta_air) / mu;
         const double c1 = c0 * (0.5 * d_ext * sqrt(2.0 / nu_air));
-        const double om1 = (pi_c / L) * sqrt(T / mu) * sqrt(1.0 + B);
+        const double om1 = pi_c * two_f0 * sqrt(1.0 + B);
         const double s1 = c0 + c1 * sqrt(om1);
         const double g_air = (s1 > 0.0) ? ((b1 < s1) ? (b1 / s1) : 1.0) : 0.0;
         const double sig_sup = (b1 > s1) ? (b1 - s1) : 0.0;
@@ -104,16 +107,19 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
         c_sqrt  = g_air * c1;
     }
 
-    double half_d_ve = 0.0, half_d_th = 0.0, tau_th = 0.0, half_d_wrap = 0.0;
+    double half_d_ve = 0.0, half_d_th = 0.0, tau_th = 0.0, half_d_wrap = 0.0, c_pin = 0.0, tau_pin = 0.0;
     if (b3 > 0.0) {
         const double b3_scale = (b3 / b3_nom > 100.0) ? 100.0 : (b3 / b3_nom);
         const double dve = d_ve_nom * b3_scale;
         const double dth = d_th_nom * b3_scale;
         const double dwr = 2.4e-3 * b3_scale * f_wrap;
+        const double gpin = 2.6e-3 * b3_scale;
         half_d_ve   = 0.5 * ((dve > 0.08) ? 0.08 : dve);
         half_d_th   = 0.5 * ((dth > 0.08) ? 0.08 : dth);
         tau_th      = d2 / (13.55 * chi_th);
         half_d_wrap = 0.5 * ((dwr > 0.08) ? 0.08 : dwr);
+        c_pin       = two_f0 * ((gpin > 0.08) ? 0.08 : gpin);
+        tau_pin     = 1.8e-5;
     }
 
     out->B           = B;
@@ -124,6 +130,8 @@ static inline void psp_stiff_string_prepare_transverse_loss(const PSPStringParam
     out->half_d_th   = half_d_th;
     out->tau_th      = tau_th;
     out->half_d_wrap = half_d_wrap;
+    out->c_pin       = c_pin;
+    out->tau_pin     = tau_pin;
 }
 
 /// Branchless, singularity-free Cuesta-Valette transverse modal decay rate sigma_m [1/s].
@@ -139,7 +147,10 @@ static inline double psp_stiff_string_eval_transverse_loss(const PSPTransverseLo
     const double sig_core = omega * u_bend * (lm->half_d_ve + zener);
     const double bwm2 = lm->B_wrap * m_sq;
     const double sig_wrap = omega * lm->half_d_wrap * (bwm2 / (1.0 + bwm2));
-    return sig_ext + sig_core + sig_wrap;
+    const double wp = omega * lm->tau_pin;
+    const double wp2 = wp * wp;
+    const double sig_pin = lm->c_pin * (wp2 / (1.0 + wp2));
+    return sig_ext + sig_core + sig_wrap + sig_pin;
 }
 
 /// Instrument-agnostic SI-unit physical parameters of a nonlinear viscoelastic contact exciter (hammer / mallet / plectrum)
