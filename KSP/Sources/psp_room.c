@@ -4,7 +4,7 @@
 #include <string.h>
 #include <stdatomic.h>
 
-enum { lines = 8, slots = 4 };
+enum { lines = 16, slots = 4 };
 typedef struct { int delay; double fraction, gain; } ImageTap;
 typedef struct {
     bool enabled;
@@ -12,8 +12,9 @@ typedef struct {
     bool reflections;
     ImageTap image[PSP_ROOM_MAX_RECEIVERS][PSP_ROOM_MAX_EMITTERS][7];
     double diffuse[PSP_ROOM_MAX_RECEIVERS][lines], loop[lines], lp[lines], pole;
-    int length[lines], position[lines], first[lines];
-    double injection[lines];
+    int length[lines], position[lines];
+    int inject_delay[PSP_ROOM_MAX_EMITTERS][lines];
+    double inject_gain[PSP_ROOM_MAX_EMITTERS][lines];
     float *history;
     int cursor, valid;
 } Response;
@@ -88,6 +89,82 @@ static bool finite3(const double a[3]) {
     return isfinite(a[0]) && isfinite(a[1]) && isfinite(a[2]);
 }
 
+static bool is_prime_delay(int n) {
+    if (n < 2) return false;
+    if ((n & 1) == 0) return n == 2;
+    for (int d = 3; d * d <= n; d += 2) {
+        if (n % d == 0) return false;
+    }
+    return true;
+}
+
+static int select_coprime_prime_delay(int target, int lo, int hi, const int *used, int used_count) {
+    int base = target < lo ? lo : (target > hi ? hi : target);
+    if ((base & 1) == 0) base++;
+    int span = hi - lo;
+    for (int delta = 0; delta <= span; delta += 2) {
+        for (int s = -1; s <= 1; s += 2) {
+            int cand = base + s * delta;
+            if (cand < lo || cand > hi || !is_prime_delay(cand)) continue;
+            bool taken = false;
+            for (int i = 0; i < used_count; ++i) {
+                if (used[i] == cand) { taken = true; break; }
+            }
+            if (!taken) return cand;
+        }
+    }
+    return base | 1;
+}
+
+// 16x16 orthogonal Fast Walsh-Hadamard transform composed with a signed coprime
+// stride-3 permutation: Q^T Q = I_16 with |Q_ij| = 1/4 across all 16 delay lines,
+// scattering both monopole and zero-sum dipole zone vectors without 2-cycle ringing.
+static inline void mix_hadamard16(const double x[lines], double y[lines]) {
+    const double a0 = x[0] + x[1],   a1 = x[0] - x[1],   a2 = x[2] + x[3],   a3 = x[2] - x[3];
+    const double a4 = x[4] + x[5],   a5 = x[4] - x[5],   a6 = x[6] + x[7],   a7 = x[6] - x[7];
+    const double a8 = x[8] + x[9],   a9 = x[8] - x[9],   a10= x[10]+ x[11],  a11= x[10]- x[11];
+    const double a12= x[12]+ x[13],  a13= x[12]- x[13],  a14= x[14]+ x[15],  a15= x[14]- x[15];
+
+    const double b0 = a0 + a2,   b1 = a1 + a3,   b2 = a0 - a2,   b3 = a1 - a3;
+    const double b4 = a4 + a6,   b5 = a5 + a7,   b6 = a4 - a6,   b7 = a5 - a7;
+    const double b8 = a8 + a10,  b9 = a9 + a11,  b10= a8 - a10,  b11= a9 - a11;
+    const double b12= a12+ a14,  b13= a13+ a15,  b14= a12- a14,  b15= a13- a15;
+
+    const double c0 = b0 + b4,   c1 = b1 + b5,   c2 = b2 + b6,   c3 = b3 + b7;
+    const double c4 = b0 - b4,   c5 = b1 - b5,   c6 = b2 - b6,   c7 = b3 - b7;
+    const double c8 = b8 + b12,  c9 = b9 + b13,  c10= b10+ b14,  c11= b11+ b15;
+    const double c12= b8 - b12,  c13= b9 - b13,  c14= b10- b14,  c15= b11- b15;
+
+    y[0]  =  0.25 * (c0 + c8);
+    y[1]  = -0.25 * (c3 + c11);
+    y[2]  =  0.25 * (c6 + c14);
+    y[3]  = -0.25 * (c1 - c9);
+    y[4]  = -0.25 * (c4 - c12);
+    y[5]  =  0.25 * (c7 - c15);
+    y[6]  =  0.25 * (c2 + c10);
+    y[7]  = -0.25 * (c5 + c13);
+    y[8]  = -0.25 * (c0 - c8);
+    y[9]  = -0.25 * (c3 - c11);
+    y[10] =  0.25 * (c6 - c14);
+    y[11] =  0.25 * (c1 + c9);
+    y[12] = -0.25 * (c4 + c12);
+    y[13] =  0.25 * (c7 + c15);
+    y[14] = -0.25 * (c2 - c10);
+    y[15] =  0.25 * (c5 - c13);
+}
+
+// 16 quasi-uniform Fibonacci-sphere unit ray directions for physical wave-coherent FDN injection.
+static const double kRayDirs[lines][3] = {
+    { 0.245145,  0.000000,  0.969486}, {-0.388679,  0.349013,  0.852999},
+    { 0.068049, -0.681519,  0.728636}, { 0.451751,  0.692978,  0.562155},
+    {-0.855952, -0.219412,  0.468193}, { 0.848292, -0.371190,  0.377437},
+    {-0.413917,  0.869128,  0.270718}, {-0.207807, -0.966039,  0.153602},
+    { 0.779832,  0.625113,  0.031250}, {-0.992440,  0.062857, -0.105131},
+    { 0.674615, -0.701081, -0.230998}, {-0.072579,  0.933349, -0.351556},
+    {-0.556702, -0.696191, -0.453212}, { 0.808764,  0.171485, -0.562578},
+    {-0.630555,  0.340147, -0.697639}, { 0.219967, -0.452580, -0.864168}
+};
+
 // Six first-order image sources per emitter, plus an optional direct path.
 // A serial producer can replace pending work while transport is stopped.
 bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeometry *sp) {
@@ -119,23 +196,53 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
         double a = bounded(p->walls, .03, .98), b = bounded(p->floor, .03, .98), c = bounded(p->ceiling, .03, .98);
         double air = bounded(p->air, 0, .05);
         double speed = bounded(sp->speed_of_sound_m_s, 300, 380);
-        double area = 2*h*(w+l)*a + w*l*(b+c);
-        double volume = w*l*h;
-        double t60 = bounded(.161*volume/area, .12, 12);
-        double mean = 4*volume/(2*(w*l+h*(w+l))*speed);
-        const double scale[lines] = {.61,.71,.83,.93,1.07,1.19,1.31,1.43};
-        r->pole = exp(-2*M_PI*bounded(11000 - 7000*a - 90000*air, 1500, 12000)/room->rate);
+        double surface = 2 * (w * l + h * (w + l));
+        double area = 2 * h * (w + l) * a + w * l * (b + c);
+        double alpha_mean = bounded(area / surface, .03, .98);
+        double volume = w * l * h;
+        double t60 = bounded(.161 * volume / area, .12, 12);
+        double mean = 4 * volume / (surface * speed);
+        const double scale[lines] = {
+            .53, .58, .63, .69, .75, .81, .88, .95,
+            1.03, 1.11, 1.19, 1.28, 1.37, 1.46, 1.56, 1.67
+        };
+        r->pole = exp(-2 * M_PI * bounded(11000 - 7000 * a - 90000 * air, 1500, 12000) / room->rate);
+        const int max_delay = room->capacity - 2;
         for (int k = 0; k < lines; ++k) {
-            r->first[k] = k % room->count;
-            int copies = 1 + (lines - 1 - r->first[k]) / room->count;
-            r->injection[k] = ((k/room->count) % 2 ? -1.0 : 1.0) / sqrt((double)copies);
-            r->length[k] = (int)round(room->rate * bounded(mean, .015, .072) * scale[k]) | 1;
-            double t = r->length[k]/room->rate;
-            r->loop[k] = pow(10, -3*t/t60 - air*speed*t/20);
+            int target_len = (int)round(room->rate * bounded(mean, .015, .072) * scale[k]);
+            r->length[k] = select_coprime_prime_delay(target_len, 5, max_delay, r->length, k);
+            double t = r->length[k] / room->rate;
+            r->loop[k] = pow(10, -3 * t / t60 - air * speed * t / 20);
         }
         const double *origin = sp->floor_center;
         const double surfaces[6] = {origin[0]-w/2, origin[0]+w/2, origin[1]-l/2,
                                     origin[1]+l/2, origin[2], origin[2]+h};
+        const double ray_norm = 1.0 / sqrt((double)lines);
+        for (int z = 0; z < room->count; ++z) {
+            const PSPAcousticEmitter *source = &sp->emitters[z];
+            for (int k = 0; k < lines; ++k) {
+                const double *u = kRayDirs[k];
+                double d_wall = mean * speed;
+                int hit_face = 0;
+                double t_best = 1.0e9;
+                for (int j = 0; j < 3; ++j) {
+                    if (fabs(u[j]) > 1.0e-9) {
+                        int face = (u[j] > 0.0) ? (2 * j + 1) : (2 * j);
+                        double tj = (surfaces[face] - source->position[j]) / u[j];
+                        if (tj > 0.05 && tj < t_best) {
+                            t_best = tj;
+                            hit_face = face;
+                        }
+                    }
+                }
+                if (t_best < 1.0e8) d_wall = t_best;
+                double alpha_w = hit_face < 4 ? a : (hit_face == 4 ? b : c);
+                int d_samp = (int)llround(bounded((d_wall / speed - sp->advance_seconds) * room->rate, 1.0, (double)max_delay));
+                double rad = pattern(source->direction, u, source->cardioid);
+                r->inject_delay[z][k] = d_samp;
+                r->inject_gain[z][k] = ray_norm * sqrt(1.0 - alpha_w) * pow(10.0, -air * d_wall / 20.0) * rad;
+            }
+        }
         for (int ch = 0; ch < sp->num_mics; ++ch) {
             const double *mic = sp->mic_xyz_m[ch];
             const double directivity = bounded(p->cardioid[ch], 0, 1);
@@ -160,9 +267,14 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
                     r->image[ch][z][f] = (ImageTap){(int)samples,samples-floor(samples),gain};
                 }
             }
+            // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alpha_mean);
+            // normalize late diffuse taps by sqrt((1 - alpha_mean) / surface) to avoid over-driving low-alpha halls.
+            const double diff_gain = 0.082 * sp->air_density_kg_m3 * (1.0 - 0.42 * directivity)
+                                   * sqrt((1.0 - alpha_mean) / surface);
             for (int k = 0; k < lines; ++k) {
-                double phase = (k+1)*(.71 + (mic[0]-origin[0])*1.7 + (mic[1]-origin[1])*2.1 + (mic[2]-origin[2])*.8);
-                r->diffuse[ch][k] = sin(phase)*.065*(1-.42*directivity)/sqrt(area);
+                double phase = (k + 1) * (.71 + (mic[0] - origin[0]) * 1.7 + (mic[1] - origin[1]) * 2.1 + (mic[2] - origin[2]) * .8)
+                             + 0.37 * (double)(k * k);
+                r->diffuse[ch][k] = sin(phase) * diff_gain;
             }
         }
     }
@@ -174,21 +286,31 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
 static void step(Response *r, int cap, const double *in, double *pressure, int stride, int channels, int frame, double gain) {
     if (!r->enabled) return;
     const int zones = r->count;
-    double delayed[lines] = {0}, sum = 0;
+    double delayed[lines] = {0};
     for (int z = 0; z < zones; ++z) r->history[z*cap+r->cursor] = (float)in[z];
     if (r->reflections) {
         for (int k = 0; k < lines; ++k) {
             double x = r->valid >= r->length[k] ? r->history[(zones+k)*cap+r->position[k]] : 0;
             r->lp[k] = x + r->pole*(r->lp[k]-x);
             delayed[k] = r->lp[k] * r->loop[k];
-            sum += delayed[k];
+        }
+        double scattered[lines] = {0};
+        mix_hadamard16(delayed, scattered);
+        for (int z = 0; z < zones; ++z) {
+            const float *zh = r->history + z * cap;
+            const int *idel = r->inject_delay[z];
+            const double *igain = r->inject_gain[z];
+            for (int k = 0; k < lines; ++k) {
+                int d = idel[k];
+                if (d <= r->valid) {
+                    int j = r->cursor - d;
+                    if (j < 0) j += cap;
+                    scattered[k] += (double)zh[j] * igain[k];
+                }
+            }
         }
         for (int k = 0; k < lines; ++k) {
-            // Feed all emitters, including those beyond the eight delay lines.
-            double input = 0;
-            for (int z = r->first[k]; z < zones; z += lines) input += in[z];
-            input *= r->injection[k];
-            r->history[(zones+k)*cap+r->position[k]] = (float)(input + delayed[k] - (2.0/lines)*sum);
+            r->history[(zones+k)*cap+r->position[k]] = (float)scattered[k];
             if (++r->position[k] >= r->length[k]) r->position[k] = 0;
         }
     }

@@ -45,4 +45,59 @@ import PSP
         let silent = try impulse([back], direct: .freeField)
         #expect(silent.allSatisfy { $0 == 0 })
     }
+
+    @Test func cathedralDipoleTailPreservesPitchStability() throws {
+        let rate = 48_000.0
+        let emitters = (0..<8).map { z in
+            let theta = Double(z) * (2.0 * .pi / 8.0)
+            return AcousticEmitter(position: SIMD3(0.45 * cos(theta), 0.45 * sin(theta), 0.95))
+        }
+        let processor = try #require(RoomTransfer(sampleRate: rate, emitterCount: 8))
+        let mic = AcousticEmitter(position: SIMD3(1.45, 0.35, 1.20))
+        let cathedral = RoomDesign.presets[5].design
+        try #require(processor.prepare(room: cathedral, floorCenter: .zero, emitters: emitters,
+                                       microphones: [mic], direct: .freeField))
+
+        // Excite zero-sum dipole soundboard radiation decaying at tau = 0.35 s at f0 = 130.81 Hz (C3)
+        let frames = 48_000
+        let f0 = 130.8128
+        var accel = [Double](repeating: 0, count: frames * 8)
+        for n in 0..<frames {
+            let t = Double(n) / rate
+            let env = exp(-t / 0.35)
+            let s = sin(2.0 * .pi * f0 * t) * env
+            for z in 0..<8 {
+                accel[n * 8 + z] = (z % 2 == 0 ? 1.0 : -1.0) * s
+            }
+        }
+        var pressure = [Double](repeating: 0, count: frames)
+        accel.withUnsafeBufferPointer { src in
+            pressure.withUnsafeMutableBufferPointer { dst in
+                processor.render(acceleration: src, pressure: dst, frames: frames, channels: 1, stride: frames)
+            }
+        }
+
+        // Measure peak frequency in late window (0.55..0.90 s): must remain locked within 2.5 cents of f0
+        let i0 = Int(0.55 * rate), i1 = Int(0.90 * rate)
+        let winN = i1 - i0
+        var bestF = f0, bestP = -1.0
+        var f = f0 * exp2(-40.0 / 1200.0)
+        let fEnd = f0 * exp2(+40.0 / 1200.0)
+        let stepHz = (fEnd - f) / 160.0
+        while f <= fEnd {
+            let om = 2.0 * .pi * f / rate
+            var re = 0.0, im = 0.0
+            for k in 0..<winN {
+                let w = 0.5 * (1.0 - cos(2.0 * .pi * Double(k) / Double(winN - 1)))
+                let x = pressure[i0 + k] * w
+                re += x * cos(om * Double(k))
+                im -= x * sin(om * Double(k))
+            }
+            let p = re * re + im * im
+            if p > bestP { bestP = p; bestF = f }
+            f += stepHz
+        }
+        let driftCents = abs(1200.0 * log2(bestF / f0))
+        #expect(driftCents < 2.5, "Cathedral FDN pulled dipole C3 pitch by \(driftCents) cents")
+    }
 }
