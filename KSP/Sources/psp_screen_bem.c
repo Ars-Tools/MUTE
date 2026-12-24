@@ -752,9 +752,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 }
                 int const n_gl = PSP_BEM_GL2D_PTS;
                 vvexp(damp_s, neg_ki_s, &n_gl);
-                for (int q = 0; q < PSP_BEM_GL2D_PTS; q++) {
-                    bd_s[q] *= damp_s[q];
-                }
+                vDSP_vmulD(bd_s, 1, damp_s, 1, bd_s, 1, PSP_BEM_GL2D_PTS);
 
                 memcpy(rq->r_tot_v,       r_tot_s, sizeof(r_tot_s));
                 memcpy(rq->r_mic_v,       r_mic_s, sizeof(r_mic_s));
@@ -784,10 +782,16 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         double const half_a = 0.5 * a_eq;
         diag_exp_neg_kia[col] = exp(-k_imag_neg * a_eq);
         double wd_s[PSP_BEM_DIAG_GL_ORDER] __attribute__((aligned(32)));
+        double neg_kir[PSP_BEM_DIAG_GL_ORDER];
         for (int q = 0; q < PSP_BEM_DIAG_GL_ORDER; q++) {
             double const r = half_a * (gl12_t[q] + 1.0);
             diag_r[col][q] = r;
-            wd_s[q] = (half_a * gl12_w[q]) * exp(-k_imag_neg * r);
+            neg_kir[q] = -k_imag_neg * r;
+        }
+        int const n_dgl = PSP_BEM_DIAG_GL_ORDER;
+        vvexp(wd_s, neg_kir, &n_dgl);
+        for (int q = 0; q < PSP_BEM_DIAG_GL_ORDER; q++) {
+            wd_s[q] *= half_a * gl12_w[q];
         }
         memcpy(diag_w_damp_v[col], wd_s, sizeof(wd_s));
     }
@@ -878,17 +882,18 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
             const BEMPanel3D *pr = &panels[row];
             simd_double3 const r_vec = pr->pos - pc->pos;
             double const R = fmax(1.0e-3, simd_length(r_vec));
-            simd_double3 const r_hat = r_vec / R;
+            double const inv_R = simd_recip(R);
+            simd_double3 const r_hat = r_vec * inv_R;
             double const ndot = simd_dot(pr->n, pc->n);
             double const rn_prod = simd_dot(r_hat, pr->n) * simd_dot(r_hat, pc->n);
 
-            simd_double3 const dp = pc->pos - pr->pos;
-            double const gxr = simd_dot(dp, pc->tx) / R;
-            double const gyr = simd_dot(dp, pc->ty) / R;
+            simd_double3 const dp = -r_vec;
+            double const gxr = simd_dot(dp, pc->tx) * inv_R;
+            double const gyr = simd_dot(dp, pc->ty) * inv_R;
 
             R_col_s[row]      = R;
-            w_stat_col_s[row] = pc->area * exp(-k_imag_neg * R) / (4.0 * M_PI * R * R * R);
-            c0_col_s[row]     = ndot - 3.0 * rn_prod;
+            w_stat_col_s[row] = -k_imag_neg * R;
+            c0_col_s[row]     = fma(-3.0, rn_prod, ndot);
             rn_col_s[row]     = rn_prod;
 
             if (high_aspect && R < near_thresh) {
@@ -906,16 +911,23 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                     simd_double3 const y_pt = pc->pos + u_s[q] * pc->tx + v_s[q] * pc->ty;
                     simd_double3 const rv = pr->pos - y_pt;
                     double const rq = fmax(1.0e-3, simd_length(rv));
-                    simd_double3 const rh = rv / rq;
-                    simd_double3 const dpq = y_pt - pr->pos;
+                    double const inv_rq = simd_recip(rq);
+                    simd_double3 const rh = rv * inv_rq;
+                    simd_double3 const dpq = -rv;
                     double const rnq = simd_dot(rh, pr->n) * simd_dot(rh, pc->n);
 
                     rq_s[q]  = rq;
-                    ws_s[q]  = sub_area * exp(-k_imag_neg * rq) / (4.0 * M_PI * rq * rq * rq);
-                    c0_s[q]  = ndot - 3.0 * rnq;
+                    ws_s[q]  = -k_imag_neg * rq;
+                    c0_s[q]  = fma(-3.0, rnq, ndot);
                     rn_s[q]  = rnq;
-                    hgx_s[q] = 0.5 * sub_ax * (simd_dot(dpq, pc->tx) / rq);
-                    hgy_s[q] = 0.5 * sub_ay * (simd_dot(dpq, pc->ty) / rq);
+                    hgx_s[q] = 0.5 * sub_ax * (simd_dot(dpq, pc->tx) * inv_rq);
+                    hgy_s[q] = 0.5 * sub_ay * (simd_dot(dpq, pc->ty) * inv_rq);
+                }
+                int const n_sub_pts = SUB_PTS;
+                vvexp(ws_s, ws_s, &n_sub_pts);
+                for (int q = 0; q < SUB_PTS; ++q) {
+                    double const inv_rq = simd_recip(rq_s[q]);
+                    ws_s[q] *= (sub_area * (1.0 / (4.0 * M_PI))) * (inv_rq * inv_rq * inv_rq);
                 }
 
                 memcpy(np->r_v,        rq_s,  sizeof(rq_s));
@@ -931,6 +943,17 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 fcnt++;
             }
         }
+        {
+            int const n_pan_i = N_PANELS;
+            vvexp(w_stat_col_s, w_stat_col_s, &n_pan_i);
+            w_stat_col_s[col] = 0.0;
+            double const area_4pi = pc->area * (1.0 / (4.0 * M_PI));
+            for (int32_t row = 0; row < N_PANELS; row++) {
+                if (row == col) continue;
+                double const inv_R = simd_recip(R_col_s[row]);
+                w_stat_col_s[row] *= area_4pi * (inv_R * inv_R * inv_R);
+            }
+        }
 
         near_count[col] = total_near - near_start[col];
         far_count[col]  = fcnt;
@@ -943,10 +966,17 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     }
 
     double min_dist = 100.0;
+    double R_dir_zm[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS] = {{0}};
+    double p_free_amp_zm[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS] = {{0}};
+    double rim_damp_zm[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS] = {{0}};
     for (int32_t z = 0; z < ZONES; z++) {
         for (int32_t ch = 0; ch < M_MICS; ch++) {
             double const d = simd_distance(v_zones[z], v_mics[ch]);
             if (d < min_dist) min_dist = d;
+            double const r_dir = fmax(0.05, d);
+            R_dir_zm[z][ch] = r_dir;
+            p_free_amp_zm[z][ch] = (rho0 / (4.0 * M_PI * r_dir)) * exp(-k_imag_neg * r_dir);
+            rim_damp_zm[z][ch] = exp(-k_imag_neg * dR_rim[z][ch]);
         }
     }
     /* Shared time origin with forte_room.c (earliest direct arrival lands at sample +8.0) */
@@ -1148,7 +1178,6 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                    (__LAPACK_double_complex *)rhs_z,  &n_lp, &info);
 
             for (int32_t ch = 0; ch < M_MICS; ch++) {
-                simd_double3 const v_mic = v_mics[ch];
                 double _Complex p_scat_dir = 0.0;
                 double _Complex p_scat_refl = 0.0;
 
@@ -1179,14 +1208,19 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                     }
                 }
 
-                double const R_dir = fmax(0.05, simd_distance(v_src, v_mic));
+                double const R_dir = R_dir_zm[z][ch];
                 double const detour = dR_rim[z][ch];
+                double s_dir, c_dir;
+                sincos(-k_real * R_dir, &s_dir, &c_dir);
                 double _Complex rim_diff = 1.0;
                 if (detour > 1.0e-5) {
                     /* Causal minimum-phase Sommerfeld/Keller edge diffraction over the case rim lip */
-                    rim_diff = cexp(-I * k_c * detour) / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
+                    double s_rim, c_rim;
+                    sincos(-k_real * detour, &s_rim, &c_rim);
+                    rim_diff = (rim_damp_zm[z][ch] * (c_rim + I * s_rim))
+                             / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
                 }
-                double _Complex const p_free = (rho0 * cexp(-I * k_c * R_dir) / (4.0 * M_PI * R_dir)) * rim_diff;
+                double _Complex const p_free = (p_free_amp_zm[z][ch] * (c_dir + I * s_dir)) * rim_diff;
 
                 size_t const idx = (size_t)((z * M_MICS + ch) * N_BINS + bin);
                 H_dir[idx]  = (p_free + p_scat_dir) * phase_advance;

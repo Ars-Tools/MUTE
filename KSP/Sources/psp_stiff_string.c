@@ -228,20 +228,23 @@ void psp_stiff_string_update_strike_weights(PSPModalString *s,
     double const w_h = fmax(1.0e-4, contact_width_m);
     double const r_step = w_h / (2.0 * L);
 
-    double sin_x0[PSP_MAX_MODES_PER_STRING];
-    vDSP_vrampD(&alpha, &alpha, sin_x0, 1, (vDSP_Length)M);
-    vvsinpi(sin_x0, sin_x0, &M);
+    double ang[2 * PSP_MAX_MODES_PER_STRING], sn[2 * PSP_MAX_MODES_PER_STRING];
+    vDSP_vrampD(&alpha, &alpha, ang, 1, (vDSP_Length)M);
+    vDSP_vrampD(&r_step, &r_step, ang + M, 1, (vDSP_Length)M);
+    int const n2 = 2 * M;
+    vvsinpi(sn, ang, &n2);
 
     for (int32_t i = 0; i < M; i++) {
-        double const r = (double)(i + 1) * r_step;
+        double const r = ang[M + i];
         double const theta = r * M_PI;
         double win = 0.0;
         if (fabs(r - 1.0) < 1.0e-5 * (1.0 / M_PI)) {
             win = 0.5;
         } else if (r < 2.5) {
-            win = _simd_sinc(theta) / (1.0 - r * r);
+            double const sinc_th = (theta > 1.0e-8) ? (sn[M + i] / theta) : 1.0;
+            win = sinc_th / fma(-r, r, 1.0);
         }
-        s->hammer_weight[i] = sin_x0[i] * win;
+        s->hammer_weight[i] = sn[i] * win;
     }
     if ((M & 1) && M < PSP_MAX_MODES_PER_STRING) {
         s->hammer_weight[M] = 0.0;
@@ -312,7 +315,7 @@ double psp_stiff_string_step_free_coupled(PSPModalString *strings,
             for (int32_t m = 0; m < M2; m++) {
                 acc += bc2[m] * v2[m];
             }
-            unison_bridge_sig += acc.x + acc.y;
+            unison_bridge_sig += simd_reduce_add(acc);
         }
     }
     if (out_bridge_vel_sig) {
@@ -348,7 +351,7 @@ double psp_stiff_string_step_free_coupled(PSPModalString *strings,
             f_pin_vec += bf2[m] * un;
         }
     }
-    F_pin_N = f_pin_vec.x + f_pin_vec.y;
+    F_pin_N = simd_reduce_add(f_pin_vec);
 #else
     double tmp_rs_u[PSP_MAX_MODES_PER_STRING] __attribute__((aligned(16)));
     for (int32_t s = 0; s < S; s++) {
@@ -387,7 +390,7 @@ double psp_stiff_string_total_energy_J(const PSPModalString *strings,
         for (int32_t m = 0; m < M2; m++) {
             e2 += u2[m] * u2[m] + v2[m] * v2[m];
         }
-        e_sum_sq += e2.x + e2.y;
+        e_sum_sq += simd_reduce_add(e2);
     }
     return 0.5 * e_sum_sq;
 }

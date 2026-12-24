@@ -360,7 +360,7 @@ bool psp_plate_fem_init(PSPPlateFEM *plate,
 
     /* Add lumped bridge mass along the drive pin coordinates */
     if (pin_norm_x && pin_norm_y && plate->si.bridge_mass_kg_m > 0.0) {
-        double bridge_seg_len = (0.75 * hypot(lx, ly)) / (double)PINS;
+        double bridge_seg_len = (0.75 * simd_length((simd_double2 const){lx, ly})) / (double)PINS;
         double m_pin = plate->si.bridge_mass_kg_m * bridge_seg_len;
 
         for (int32_t k = 0; k < PINS; k++) {
