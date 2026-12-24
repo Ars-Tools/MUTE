@@ -1,4 +1,6 @@
 #include "psp_room.h"
+#include <Accelerate/Accelerate.h>
+#include <simd/simd.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,10 +13,13 @@ typedef struct {
     int count, paths, microphones;
     bool reflections;
     ImageTap image[PSP_ROOM_MAX_RECEIVERS][PSP_ROOM_MAX_EMITTERS][7];
-    double diffuse[PSP_ROOM_MAX_RECEIVERS][lines], loop[lines], lp[lines], pole;
-    int length[lines], position[lines];
+    _Alignas(32) double diffuse[PSP_ROOM_MAX_RECEIVERS][lines];
+    _Alignas(32) double loop[lines];
+    _Alignas(32) double lp[lines];
+    double pole;
+    int length[lines], position[lines], max_length;
     int inject_delay[PSP_ROOM_MAX_EMITTERS][lines];
-    double inject_gain[PSP_ROOM_MAX_EMITTERS][lines];
+    _Alignas(32) double inject_gain[PSP_ROOM_MAX_EMITTERS][lines];
     float *history;
     int cursor, valid;
 } Response;
@@ -40,8 +45,9 @@ void psp_room_destroy(PSPRoom *room) {
 
 PSPRoom *psp_room_create(double rate, int32_t count) {
     if (!isfinite(rate) || rate < 8000 || rate > 768000 || count < 1 || count > PSP_ROOM_MAX_EMITTERS) return NULL;
-    PSPRoom *room = calloc(1, sizeof *room);
-    if (!room) return NULL;
+    PSPRoom *room = NULL;
+    if (posix_memalign((void **)&room, 32, sizeof *room) != 0 || !room) return NULL;
+    memset(room, 0, sizeof *room);
     room->rate = rate;
     room->count = count;
     room->capacity = (int)ceil(rate * 0.30) + 2;
@@ -68,21 +74,23 @@ void psp_room_reset(PSPRoom *room) {
     room->remaining = 0;
 }
 
-static double distance3(const double *a, const double *b) {
-    return sqrt((a[0]-b[0])*(a[0]-b[0]) + (a[1]-b[1])*(a[1]-b[1]) + (a[2]-b[2])*(a[2]-b[2]));
+static inline simd_double3 load3(const double a[3]) {
+    return (simd_double3){a[0], a[1], a[2]};
 }
 
-static double bounded(double x, double lo, double hi) { return fmin(hi, fmax(lo, x)); }
+static inline double pattern3(simd_double3 axis, simd_double3 ray, double amount) {
+    const double denom = simd_length_squared(axis) * simd_length_squared(ray);
+    if (denom < 1.0e-20) return 1.0;
+    const double cos_th = simd_clamp(simd_dot(axis, ray) / sqrt(denom), -1.0, 1.0);
+    return 1.0 - 0.5 * simd_clamp(amount, 0.0, 1.0) * (1.0 - cos_th);
+}
 
-static double pattern(const double axis[3], const double ray[3], double amount) {
-    double norm = 0, length = 0, dot = 0;
-    for (int i = 0; i < 3; ++i) {
-        norm += axis[i]*axis[i];
-        length += ray[i]*ray[i];
-        dot += axis[i]*ray[i];
+static inline double wall_alpha(int face, double a, double b, double c) {
+    switch (face) {
+    case 4:  return b;
+    case 5:  return c;
+    default: return a;
     }
-    if (norm * length < 1e-20) return 1;
-    return 1 - .5 * bounded(amount, 0, 1) * (1 - bounded(dot / sqrt(norm*length), -1, 1));
 }
 
 static bool finite3(const double a[3]) {
@@ -192,34 +200,44 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
     r->microphones = sp->num_mics;
     r->paths = (p->enabled ? 6 : 0) + (sp->include_direct ? 1 : 0);
     if (r->enabled) {
-        double w = bounded(p->width, 5, 36), l = bounded(p->length, 5, 48), h = bounded(p->height, 2.6, 24);
-        double a = bounded(p->walls, .03, .98), b = bounded(p->floor, .03, .98), c = bounded(p->ceiling, .03, .98);
-        double air = bounded(p->air, 0, .05);
-        double speed = bounded(sp->speed_of_sound_m_s, 300, 380);
-        double surface = 2 * (w * l + h * (w + l));
-        double area = 2 * h * (w + l) * a + w * l * (b + c);
-        double alpha_mean = bounded(area / surface, .03, .98);
+        double w = simd_clamp(p->width, 5.0, 36.0);
+        double l = simd_clamp(p->length, 5.0, 48.0);
+        double h = simd_clamp(p->height, 2.6, 24.0);
+        double a = simd_clamp(p->walls, 0.03, 0.98);
+        double b = simd_clamp(p->floor, 0.03, 0.98);
+        double c = simd_clamp(p->ceiling, 0.03, 0.98);
+        double air = simd_clamp(p->air, 0.0, 0.05);
+        double speed = simd_clamp(sp->speed_of_sound_m_s, 300.0, 380.0);
+        double surface = 2.0 * (w * l + h * (w + l));
+        double area = 2.0 * h * (w + l) * a + w * l * (b + c);
+        double alpha_mean = simd_clamp(area / surface, 0.03, 0.98);
         double volume = w * l * h;
-        double t60 = bounded(.161 * volume / area, .12, 12);
-        double mean = 4 * volume / (surface * speed);
+        double t60 = simd_clamp(0.161 * volume / area, 0.12, 12.0);
+        double mean = 4.0 * volume / (surface * speed);
         const double scale[lines] = {
             .53, .58, .63, .69, .75, .81, .88, .95,
             1.03, 1.11, 1.19, 1.28, 1.37, 1.46, 1.56, 1.67
         };
-        r->pole = exp(-2 * M_PI * bounded(11000 - 7000 * a - 90000 * air, 1500, 12000) / room->rate);
+        r->pole = exp(-2.0 * M_PI * simd_clamp(11000.0 - 7000.0 * a - 90000.0 * air, 1500.0, 12000.0) / room->rate);
         const int max_delay = room->capacity - 2;
+        const double clamped_mean = simd_clamp(mean, 0.015, 0.072);
+        const double loop_rate = -3.0 / t60 - 0.05 * air * speed;
+        int max_len = 0;
         for (int k = 0; k < lines; ++k) {
-            int target_len = (int)round(room->rate * bounded(mean, .015, .072) * scale[k]);
-            r->length[k] = select_coprime_prime_delay(target_len, 5, max_delay, r->length, k);
-            double t = r->length[k] / room->rate;
-            r->loop[k] = pow(10, -3 * t / t60 - air * speed * t / 20);
+            int target_len = (int)round(room->rate * clamped_mean * scale[k]);
+            int len_k = select_coprime_prime_delay(target_len, 5, max_delay, r->length, k);
+            r->length[k] = len_k;
+            if (len_k > max_len) max_len = len_k;
+            r->loop[k] = exp10(loop_rate * (len_k / room->rate));
         }
+        r->max_length = max_len;
         const double *origin = sp->floor_center;
         const double surfaces[6] = {origin[0]-w/2, origin[0]+w/2, origin[1]-l/2,
                                     origin[1]+l/2, origin[2], origin[2]+h};
         const double ray_norm = 1.0 / sqrt((double)lines);
         for (int z = 0; z < room->count; ++z) {
             const PSPAcousticEmitter *source = &sp->emitters[z];
+            const simd_double3 src_dir = load3(source->direction);
             for (int k = 0; k < lines; ++k) {
                 const double *u = kRayDirs[k];
                 double d_wall = mean * speed;
@@ -236,44 +254,55 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
                     }
                 }
                 if (t_best < 1.0e8) d_wall = t_best;
-                double alpha_w = hit_face < 4 ? a : (hit_face == 4 ? b : c);
-                int d_samp = (int)llround(bounded((d_wall / speed - sp->advance_seconds) * room->rate, 1.0, (double)max_delay));
-                double rad = pattern(source->direction, u, source->cardioid);
+                const double alpha_w = wall_alpha(hit_face, a, b, c);
+                const int d_samp = (int)llround(simd_clamp((d_wall / speed - sp->advance_seconds) * room->rate, 1.0, (double)max_delay));
+                const double rad = pattern3(src_dir, load3(u), source->cardioid);
                 r->inject_delay[z][k] = d_samp;
-                r->inject_gain[z][k] = ray_norm * sqrt(1.0 - alpha_w) * pow(10.0, -air * d_wall / 20.0) * rad;
+                r->inject_gain[z][k] = ray_norm * sqrt(1.0 - alpha_w) * exp10(-0.05 * air * d_wall) * rad;
             }
         }
+        const simd_double3 origin_v = load3(origin);
         for (int ch = 0; ch < sp->num_mics; ++ch) {
-            const double *mic = sp->mic_xyz_m[ch];
-            const double directivity = bounded(p->cardioid[ch], 0, 1);
+            const simd_double3 mic_v = load3(sp->mic_xyz_m[ch]);
+            const simd_double3 mic_ax = load3(sp->mic_axis[ch]);
+            const double directivity = simd_clamp(p->cardioid[ch], 0.0, 1.0);
             for (int z = 0; z < room->count; ++z) {
                 const PSPAcousticEmitter *source = &sp->emitters[z];
+                const simd_double3 src_dir = load3(source->direction);
                 for (int f = 0; f < r->paths; ++f) {
-                    bool direct = !p->enabled || f == 6;
-                    double image[3];
-                    memcpy(image, source->position, sizeof image);
-                    if (!direct) image[f/2] = 2*surfaces[f] - image[f/2];
-                    double d = fmax(.1, distance3(image, mic));
-                    double samples = bounded((d/speed - sp->advance_seconds)*room->rate, 1, room->capacity-2);
-                    double alpha = direct ? 0 : (f < 4 ? a : (f == 4 ? b : c));
-                    double incident[3], emitted[3];
-                    for (int j = 0; j < 3; ++j) {
-                        incident[j] = image[j]-mic[j];
-                        emitted[j] = (!direct && j == f/2) ? incident[j] : -incident[j];
+                    const bool direct = !p->enabled || f == 6;
+                    double image_arr[3];
+                    memcpy(image_arr, source->position, sizeof image_arr);
+                    if (!direct) image_arr[f / 2] = 2.0 * surfaces[f] - image_arr[f / 2];
+                    const simd_double3 img_v = load3(image_arr);
+                    const simd_double3 incident = img_v - mic_v;
+                    const double d = fmax(0.1, simd_length(incident));
+                    const double samples = simd_clamp((d / speed - sp->advance_seconds) * room->rate, 1.0, (double)(room->capacity - 2));
+                    const double alpha = direct ? 0.0 : wall_alpha(f, a, b, c);
+                    simd_double3 emitted = -incident;
+                    if (!direct) {
+                        switch (f / 2) {
+                        case 0: emitted.x = incident.x; break;
+                        case 1: emitted.y = incident.y; break;
+                        default: emitted.z = incident.z; break;
+                        }
                     }
-                    double pickup = pattern(sp->mic_axis[ch], incident, directivity);
-                    double radiation = pattern(source->direction, emitted, source->cardioid);
-                    double gain = sp->air_density_kg_m3*sqrt(1-alpha)*pow(10,-air*d/20)*pickup*radiation/(4*M_PI*d);
-                    r->image[ch][z][f] = (ImageTap){(int)samples,samples-floor(samples),gain};
+                    const double pickup = pattern3(mic_ax, incident, directivity);
+                    const double radiation = pattern3(src_dir, emitted, source->cardioid);
+                    const double gain = sp->air_density_kg_m3 * sqrt(1.0 - alpha) * exp10(-0.05 * air * d)
+                                      * pickup * radiation / (4.0 * M_PI * d);
+                    const double s_floor = floor(samples);
+                    r->image[ch][z][f] = (ImageTap){(int)samples, samples - s_floor, gain};
                 }
             }
             // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alpha_mean);
             // normalize late diffuse taps by sqrt((1 - alpha_mean) / surface) to avoid over-driving low-alpha halls.
             const double diff_gain = 0.082 * sp->air_density_kg_m3 * (1.0 - 0.42 * directivity)
                                    * sqrt((1.0 - alpha_mean) / surface);
+            const double base_ph = 0.71 + simd_dot(mic_v - origin_v, (simd_double3){1.7, 2.1, 0.8});
             for (int k = 0; k < lines; ++k) {
-                double phase = (k + 1) * (.71 + (mic[0] - origin[0]) * 1.7 + (mic[1] - origin[1]) * 2.1 + (mic[2] - origin[2]) * .8)
-                             + 0.37 * (double)(k * k);
+                const double kd = (double)k;
+                const double phase = fma(kd + 1.0, base_ph, 0.37 * kd * kd);
                 r->diffuse[ch][k] = sin(phase) * diff_gain;
             }
         }
@@ -286,49 +315,66 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
 static void step(Response *r, int cap, const double *in, double *pressure, int stride, int channels, int frame, double gain) {
     if (!r->enabled) return;
     const int zones = r->count;
-    double delayed[lines] = {0};
-    for (int z = 0; z < zones; ++z) r->history[z*cap+r->cursor] = (float)in[z];
+    _Alignas(32) double delayed[lines] = {0};
+    for (int z = 0; z < zones; ++z) r->history[z * cap + r->cursor] = (float)in[z];
     if (r->reflections) {
-        for (int k = 0; k < lines; ++k) {
-            double x = r->valid >= r->length[k] ? r->history[(zones+k)*cap+r->position[k]] : 0;
-            r->lp[k] = x + r->pole*(r->lp[k]-x);
-            delayed[k] = r->lp[k] * r->loop[k];
+        _Alignas(32) double x_in[lines];
+        if (__builtin_expect(r->valid >= r->max_length, 1)) {
+            for (int k = 0; k < lines; ++k) {
+                x_in[k] = (double)r->history[(zones + k) * cap + r->position[k]];
+            }
+        } else {
+            for (int k = 0; k < lines; ++k) {
+                x_in[k] = r->valid >= r->length[k] ? (double)r->history[(zones + k) * cap + r->position[k]] : 0.0;
+            }
         }
-        double scattered[lines] = {0};
+        const simd_double4 pole_v = (simd_double4)r->pole;
+        const simd_double4 *xv = (const simd_double4 *)x_in;
+        const simd_double4 *lv = (const simd_double4 *)r->loop;
+        simd_double4 *lpv = (simd_double4 *)r->lp;
+        simd_double4 *dlv = (simd_double4 *)delayed;
+        for (int b = 0; b < lines / 4; ++b) {
+            const simd_double4 lp_b = fma(pole_v, lpv[b] - xv[b], xv[b]);
+            lpv[b] = lp_b;
+            dlv[b] = lp_b * lv[b];
+        }
+        _Alignas(32) double scattered[lines] = {0};
         mix_hadamard16(delayed, scattered);
         for (int z = 0; z < zones; ++z) {
             const float *zh = r->history + z * cap;
             const int *idel = r->inject_delay[z];
             const double *igain = r->inject_gain[z];
             for (int k = 0; k < lines; ++k) {
-                int d = idel[k];
+                const int d = idel[k];
                 if (d <= r->valid) {
                     int j = r->cursor - d;
                     if (j < 0) j += cap;
-                    scattered[k] += (double)zh[j] * igain[k];
+                    scattered[k] = fma((double)zh[j], igain[k], scattered[k]);
                 }
             }
         }
         for (int k = 0; k < lines; ++k) {
-            r->history[(zones+k)*cap+r->position[k]] = (float)scattered[k];
+            r->history[(zones + k) * cap + r->position[k]] = (float)scattered[k];
             if (++r->position[k] >= r->length[k]) r->position[k] = 0;
         }
     }
+    const simd_double4 *dlv = (const simd_double4 *)delayed;
+    const simd_double4 dl0 = dlv[0], dl1 = dlv[1], dl2 = dlv[2], dl3 = dlv[3];
     for (int ch = 0; ch < channels && ch < r->microphones; ++ch) {
-        double wet = 0;
-        for (int k = 0; k < lines; ++k) wet += delayed[k]*r->diffuse[ch][k];
+        const simd_double4 *df = (const simd_double4 *)r->diffuse[ch];
+        double wet = simd_reduce_add(fma(dl0, df[0], fma(dl1, df[1], fma(dl2, df[2], dl3 * df[3]))));
         for (int z = 0; z < zones; ++z) {
-            const float *history = r->history + z*cap;
+            const float *history = r->history + z * cap;
             for (int f = 0; f < r->paths; ++f) {
                 const ImageTap t = r->image[ch][z][f];
                 if (t.delay > r->valid) continue;
                 int j = r->cursor - t.delay;
                 if (j < 0) j += cap;
-                double previous = t.delay < r->valid ? history[j ? j-1 : cap-1] : 0;
-                wet += t.gain * (history[j]*(1-t.fraction) + previous*t.fraction);
+                const double previous = t.delay < r->valid ? history[j ? j - 1 : cap - 1] : 0.0;
+                wet = fma(t.gain, simd_mix((double)history[j], previous, t.fraction), wet);
             }
         }
-        pressure[(size_t)ch*stride+frame] += gain * wet;
+        pressure[(size_t)ch * stride + frame] = fma(gain, wet, pressure[(size_t)ch * stride + frame]);
     }
     if (++r->cursor == cap) r->cursor = 0;
     if (r->valid < cap) r->valid++;

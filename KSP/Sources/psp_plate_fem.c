@@ -15,7 +15,7 @@
 #endif
 
 static inline double clampd(double x, double lo, double hi) {
-    return x < lo ? lo : (x > hi ? hi : x);
+    return simd_clamp(x, lo, hi);
 }
 
 static void hermite_1d(double s, double a,
@@ -658,7 +658,7 @@ void step_frames(PSPPlateFEM *plate, const double *pin_forces_block,
 
         if (max_force > 0.0) {
             if (ZONES == 1) {
-                for (int32_t k = 0; k < PINS; k++) zone_force[0] += bf[k];
+                vDSP_sveD(bf, 1, &zone_force[0], (vDSP_Length)PINS);
             } else {
                 for (int32_t z = 0; z < ZONES; ++z)
                     zone_force[z] = cblas_ddot(PINS, plate->hf_pin_weights + z * PSP_PLATE_MAX_PINS, 1, bf, 1);

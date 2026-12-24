@@ -13,7 +13,7 @@
 #endif
 
 static inline double clampd(double x, double lo, double hi) {
-    return x < lo ? lo : (x > hi ? hi : x);
+    return simd_clamp(x, lo, hi);
 }
 
 double psp_stiff_string_inharmonicity_B(const PSPStringParamsSI *p) {
@@ -131,16 +131,17 @@ void psp_stiff_string_update_modes_vforce(PSPModalString *s,
     PSPTransverseLossModel loss_model;
     psp_stiff_string_prepare_transverse_loss(p, &loss_model);
 
+    int n_modes = (int)M;
     for (int32_t i = 0; i < M; i++) {
         double m_d = (double)(i + 1);
-        stiff_arg[i] = 1.0 + B * m_d * m_d;
-        if (refresh_geometry) {
-            double sd = sin(m_d * M_PI * dmp_ratio);
-            s->damper_sin2[i] = sd * sd;
-        }
+        stiff_arg[i] = fma(B, m_d * m_d, 1.0);
+    }
+    if (refresh_geometry) {
+        vDSP_vrampD(&dmp_ratio, &dmp_ratio, s->damper_sin2, 1, (vDSP_Length)M);
+        vvsinpi(s->damper_sin2, s->damper_sin2, &n_modes);
+        vDSP_vsqD(s->damper_sin2, 1, s->damper_sin2, 1, (vDSP_Length)M);
     }
 
-    int n_modes = (int)M;
     vvrsqrt(inv_r_vec, stiff_arg, &n_modes);
 
     const double om0_ideal = 2.0 * M_PI * f0_ideal;
@@ -178,7 +179,7 @@ void psp_stiff_string_update_modes_vforce(PSPModalString *s,
             nyq_w = 0.0;
         } else if (f_m > f_fade_start) {
             double t = (f_m - f_fade_start) / (f_nyquist - f_fade_start);
-            nyq_w = 0.5 * (1.0 + cos(M_PI * t));
+            nyq_w = 0.5 * (1.0 + cospi(t));
         }
 
         double sign = ((i + 1) & 1) ? 1.0 : -1.0;
@@ -221,24 +222,29 @@ void psp_stiff_string_update_strike_weights(PSPModalString *s,
                                             double strike_ratio,
                                             double contact_width_m) {
     if (!s || s->num_modes <= 0) return;
+    int const M = (int)s->num_modes;
     double const L = fmax(0.03, s->cur_si.length_m);
     double const alpha = clampd(strike_ratio, 0.01, 0.49);
     double const w_h = fmax(1.0e-4, contact_width_m);
+    double const r_step = w_h / (2.0 * L);
 
-    for (int32_t i = 0; i < s->num_modes; i++) {
-        double m_d = (double)(i + 1);
-        double sin_x0 = sin(m_d * M_PI * alpha);
-        double theta = (m_d * M_PI * w_h) / (2.0 * L);
+    double sin_x0[PSP_MAX_MODES_PER_STRING];
+    vDSP_vrampD(&alpha, &alpha, sin_x0, 1, (vDSP_Length)M);
+    vvsinpi(sin_x0, sin_x0, &M);
+
+    for (int32_t i = 0; i < M; i++) {
+        double const r = (double)(i + 1) * r_step;
+        double const theta = r * M_PI;
         double win = 0.0;
-        if (fabs(theta - M_PI) < 1.0e-5) {
+        if (fabs(r - 1.0) < 1.0e-5 * (1.0 / M_PI)) {
             win = 0.5;
-        } else if (theta < 2.5 * M_PI) {
-            win = _simd_sinc(theta) / (1.0 - (theta / M_PI) * (theta / M_PI));
+        } else if (r < 2.5) {
+            win = _simd_sinc(theta) / (1.0 - r * r);
         }
-        s->hammer_weight[i] = sin_x0 * win;
+        s->hammer_weight[i] = sin_x0[i] * win;
     }
-    if ((s->num_modes & 1) && s->num_modes < PSP_MAX_MODES_PER_STRING) {
-        s->hammer_weight[s->num_modes] = 0.0;
+    if ((M & 1) && M < PSP_MAX_MODES_PER_STRING) {
+        s->hammer_weight[M] = 0.0;
     }
 }
 
@@ -403,19 +409,21 @@ void psp_stiff_string_sample_wave(const PSPModalString *s,
                                   float *out_displacement_m,
                                   int32_t num_points) {
     if (!out_displacement_m || num_points <= 0) return;
-    memset(out_displacement_m, 0, (size_t)num_points * sizeof(float));
+    vDSP_vclr(out_displacement_m, 1, (vDSP_Length)num_points);
     if (!s || s->num_modes <= 0) return;
 
-    const int32_t M = s->num_modes;
+    const int M = (int)s->num_modes;
     double q[PSP_MAX_MODES_PER_STRING];
+    double basis[PSP_MAX_MODES_PER_STRING];
     vDSP_vmulD(s->u, 1, s->inv_sqrt_K, 1, q, 1, (vDSP_Length)M);
 
+    const double inv_span = (num_points > 1) ? (1.0 / (double)(num_points - 1)) : 0.0;
     for (int32_t p = 0; p < num_points; p++) {
-        double x_norm = (num_points > 1) ? ((double)p / (double)(num_points - 1)) : 0.5;
+        const double x_norm = (num_points > 1) ? ((double)p * inv_span) : 0.5;
+        vDSP_vrampD(&x_norm, &x_norm, basis, 1, (vDSP_Length)M);
+        vvsinpi(basis, basis, &M);
         double y = 0.0;
-        for (int32_t m = 0; m < M; m++) {
-            y += q[m] * sin((double)(m + 1) * M_PI * x_norm);
-        }
+        vDSP_dotprD(q, 1, basis, 1, &y, (vDSP_Length)M);
         out_displacement_m[p] = (float)y;
     }
 }
@@ -424,9 +432,11 @@ int32_t psp_stiff_string_get_modal_displacements(const PSPModalString *s,
                                                  float *out_q_m,
                                                  int32_t max_modes) {
     if (!s || !out_q_m || max_modes <= 0) return 0;
-    int32_t count = (s->num_modes < max_modes) ? s->num_modes : max_modes;
-    for (int32_t m = 0; m < count; m++) {
-        out_q_m[m] = (float)(s->u[m] * s->inv_sqrt_K[m]);
+    int32_t const count = (s->num_modes < max_modes) ? s->num_modes : max_modes;
+    if (count > 0) {
+        double q[PSP_MAX_MODES_PER_STRING];
+        vDSP_vmulD(s->u, 1, s->inv_sqrt_K, 1, q, 1, (vDSP_Length)count);
+        vDSP_vdpsp(q, 1, out_q_m, 1, (vDSP_Length)count);
     }
     return count;
 }

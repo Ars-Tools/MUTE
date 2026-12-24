@@ -153,7 +153,7 @@ typedef struct __attribute__((aligned(32))) {
 } PrecompRadQuad;
 
 static inline double clampd(double x, double lo, double hi) {
-    return x < lo ? lo : (x > hi ? hi : x);
+    return simd_clamp(x, lo, hi);
 }
 
 static inline double smoothstep_d(double edge0, double edge1, double x) {
@@ -162,15 +162,11 @@ static inline double smoothstep_d(double edge0, double edge1, double x) {
 }
 
 static inline int32_t clamp_mics(int32_t n) {
-    if (n < 1) return 1;
-    if (n > PSP_BEM_MAX_MICS) return PSP_BEM_MAX_MICS;
-    return n;
+    return n < 1 ? 1 : (n > PSP_BEM_MAX_MICS ? PSP_BEM_MAX_MICS : n);
 }
 
 static inline int32_t clamp_zones(int32_t z) {
-    if (z < 1) return 1;
-    if (z > PSP_BEM_MAX_ZONES) return PSP_BEM_MAX_ZONES;
-    return z;
+    return z < 1 ? 1 : (z > PSP_BEM_MAX_ZONES ? PSP_BEM_MAX_ZONES : z);
 }
 
 static inline vDSP_Length select_fir_log2n(double fs) {
@@ -316,9 +312,8 @@ static double build_lid_panels(const PSPScreenBEM *bem,
     /* Closed lid (0 deg) rests on felt/music-desk rail (~0.8 deg front clearance) */
     const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
     const double eff_deg = fmax(0.8, angle_deg);
-    const double theta = eff_deg * (M_PI / 180.0);
-    const double cos_t = cos(theta);
-    const double sin_t = sin(theta);
+    double sin_t, cos_t;
+    sincospi(eff_deg / 180.0, &sin_t, &cos_t);
 
     const bool rear_x = (bem->si.hinge_axis == PSP_BEM_HINGE_REAR_X);
     /* +n = outer/shadow side, -n = inner reflective face */
@@ -977,7 +972,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         if (freq >= f_nyq) {
             aa_win = 0.0;
         } else if (freq > f_aa_lo) {
-            aa_win = 0.5 * (1.0 + cos(M_PI * (freq - f_aa_lo) / (f_nyq - f_aa_lo)));
+            aa_win = 0.5 * (1.0 + cospi((freq - f_aa_lo) / (f_nyq - f_aa_lo)));
         }
 
         if (aa_win <= 0.0) {
@@ -1001,7 +996,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         for (int32_t col = 0; col < N_PANELS; col++) {
             double const a_eq = panels[col].a_eq;
             double sa_a, ca_a;
-            __sincos(-k_real * a_eq, &sa_a, &ca_a);
+            sincos(-k_real * a_eq, &sa_a, &ca_a);
             diag_exp_a[col] = diag_exp_neg_kia[col] * (ca_a + I * sa_a);
 
             const simd_double4 *dr_v = (const simd_double4 *)diag_r[col];
@@ -1214,8 +1209,12 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     }
 
     double const inv_nfft = 1.0 / (double)N_FFT;
-    for (int32_t n = 0; n < N_FFT; n++) {
-        unweight_buf[n] = exp(sigma_lap * ((double)n / fs)) * inv_nfft;
+    {
+        double const step_s = sigma_lap / fs;
+        int const n_fft_i = (int)N_FFT;
+        vDSP_vrampD(&(double const){0.0}, &step_s, unweight_buf, 1, (vDSP_Length)N_FFT);
+        vvexp(unweight_buf, unweight_buf, &n_fft_i);
+        vDSP_vsmulD(unweight_buf, 1, &inv_nfft, unweight_buf, 1, (vDSP_Length)N_FFT);
     }
 
     const vDSP_Length half_n = (vDSP_Length)(N_FFT / 2);
@@ -1267,12 +1266,12 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 /* 1. Enforce Fermat causal silence ahead of compact anti-aliasing mainlobe */
                 if (n_guard_end > 0) {
                     int32_t const fade_start = (n_guard_end > 3) ? (n_guard_end - 3) : 0;
-                    for (int32_t n = 0; n < fade_start && n < N_FFT; n++) {
-                        fir_work[n] = 0.0;
+                    if (fade_start > 0) {
+                        vDSP_vclrD(fir_work, 1, (vDSP_Length)(fade_start < N_FFT ? fade_start : N_FFT));
                     }
                     int32_t const fade_len = n_guard_end - fade_start;
                     for (int32_t k = 0; k < fade_len && (fade_start + k) < N_FFT; k++) {
-                        double const w = 0.5 * (1.0 - __cospi((double)k / (double)fade_len));
+                        double const w = 0.5 * (1.0 - cospi((double)k / (double)fade_len));
                         fir_work[fade_start + k] *= w;
                     }
                 } else {
@@ -1283,10 +1282,10 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 int32_t const fade_out_len = fmax(1, tail_end - tail_start);
                 for (int32_t n = tail_start; n < tail_end; n++) {
                     double const u = (double)(n - tail_start) / (double)fade_out_len;
-                    fir_work[n] *= 0.5 * (1.0 + __cospi(u));
+                    fir_work[n] *= 0.5 * (1.0 + cospi(u));
                 }
                 if (tail_end < N_FFT) {
-                    memset(fir_work + tail_end, 0, (size_t)(N_FFT - tail_end) * sizeof(double));
+                    vDSP_vclrD(fir_work + tail_end, 1, (vDSP_Length)(N_FFT - tail_end));
                 }
 
                 double peak_abs = 0.0;
@@ -1301,15 +1300,13 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 /* Populate reversed 256-tap diagnostics preview */
                 double *diag_rev = (kind == 0) ? bem->fir_direct_rev[z][ch] : bem->fir_refl_rev[z][ch];
                 int32_t const n_diag = (N_FFT < PSP_BEM_FIR_LEN) ? N_FFT : PSP_BEM_FIR_LEN;
-                for (int32_t i = 0; i < n_diag; i++) {
-                    diag_rev[PSP_BEM_FIR_LEN - 1 - i] = fir_work[i];
-                }
+                memcpy(diag_rev + (PSP_BEM_FIR_LEN - n_diag), fir_work, (size_t)n_diag * sizeof(double));
+                vDSP_vrvrsD(diag_rev + (PSP_BEM_FIR_LEN - n_diag), 1, (vDSP_Length)n_diag);
 
                 /* Populate reversed 64-tap zero-latency head kernel & support bounds */
                 double *head_rev = (kind == 0) ? bem->head_dir_rev[z][ch] : bem->head_refl_rev[z][ch];
-                for (int32_t i = 0; i < PSP_BEM_PART_LEN; i++) {
-                    head_rev[PSP_BEM_PART_LEN - 1 - i] = fir_work[i];
-                }
+                memcpy(head_rev, fir_work, PSP_BEM_PART_LEN * sizeof(double));
+                vDSP_vrvrsD(head_rev, 1, PSP_BEM_PART_LEN);
                 if (kind == 0) {
                     compute_fir_support(head_rev, PSP_BEM_PART_LEN, &bem->dir_offset[z][ch], &bem->dir_len[z][ch]);
                 } else {
