@@ -10,6 +10,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+/* Upper bound on concurrent BEM frequency-bin workers (off-thread staging only). */
+#define PSP_BEM_MAX_BIN_WORKERS 4L
+#include <dispatch/dispatch.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -53,7 +58,8 @@ static SIMD_CFUNC __attribute__((__unused__)) simd_double2 _simd_sinc(simd_doubl
     return simd_select(fma(x * x, -1.0 / 6.0, 1.0), sx / xs, nz);
 }
 
-static SIMD_CFUNC __attribute__((__unused__)) simd_double4 _simd_sinc(simd_double4 x) {
+/* Cody–Waite reduced Estrin sine shared by `_simd_sinc` and `_simd_sinc2` (|x| <= 2^20). */
+static SIMD_CFUNC simd_double4 psp_simd_sin_cw_d4(simd_double4 x) {
     const double inv_pi = 0x1.45f306dc9c883p-2;
     const double pi_1   = 0x1.921fb50000000p+1;
     const double pi_2   = 0x1.110b460000000p-25;
@@ -73,11 +79,28 @@ static SIMD_CFUNC __attribute__((__unused__)) simd_double4 _simd_sinc(simd_doubl
     simd_double4 const p23 = fma(r4, fma(r4, -1.0 / 121645100408832000.0, e3), e2);
     simd_double4 const sp = fma(r4 * r4, p23, p01);
     simd_double4 const sr = fma(r * r2, sp, r);
-    simd_double4 const sx = simd_select(sr, -sr, ((ki & 1L) != 0L));
+    return simd_select(sr, -sr, ((ki & 1L) != 0L));
+}
 
+static SIMD_CFUNC __attribute__((__unused__)) simd_double4 _simd_sinc(simd_double4 x) {
+    simd_double4 const sx = psp_simd_sin_cw_d4(x);
     simd_long4 const nz = (simd_abs(x) > 1.0e-8);
     simd_double4 const xs = simd_select((simd_double4)1.0, x, nz);
     return simd_select(fma(x * x, -1.0 / 6.0, 1.0), sx / xs, nz);
+}
+
+/* Separable sinc(x) sinc(y) with one division. Masks are per axis, so a zero projected gradient
+ * on one axis (symmetric panels) still gives exactly 1 * sin(y) / y. */
+static SIMD_CFUNC __attribute__((__unused__)) simd_double4 _simd_sinc2(simd_double4 x, simd_double4 y) {
+    simd_double4 const sx = psp_simd_sin_cw_d4(x);
+    simd_double4 const sy = psp_simd_sin_cw_d4(y);
+    simd_long4 const nzx = (simd_abs(x) > 1.0e-8);
+    simd_long4 const nzy = (simd_abs(y) > 1.0e-8);
+    simd_double4 const num_x = simd_select(fma(x * x, -1.0 / 6.0, 1.0), sx, nzx);
+    simd_double4 const den_x = simd_select((simd_double4)1.0, x, nzx);
+    simd_double4 const num_y = simd_select(fma(y * y, -1.0 / 6.0, 1.0), sy, nzy);
+    simd_double4 const den_y = simd_select((simd_double4)1.0, y, nzy);
+    return (num_x * num_y) / (den_x * den_y);
 }
 
 static SIMD_CFUNC __attribute__((__unused__)) simd_double8 _simd_sinc(simd_double8 x) {
@@ -252,13 +275,13 @@ static void build_sinh_2d_gl5(const gl_quadrature_t *gl5,
  * and Kirchhoff oblique wave impedance -i k_c cos(theta_inc) / 2 at k*a >> 1. */
 static inline double _Complex exact_oblique_disk_diag(double _Complex k_c,
                                                       double k_real,
-                                                      double c_inc,
+                                                      double s_inc,
                                                       double a_eq,
                                                       double _Complex exp_neg_ikc_a,
                                                       const double r_pts[PSP_BEM_DIAG_GL_ORDER],
                                                       const simd_double4 w_exp_re_v[PSP_BEM_DIAG_VEC4],
                                                       const simd_double4 w_exp_im_v[PSP_BEM_DIAG_VEC4]) {
-    double const s_inc = sqrt(fmax(0.0, 1.0 - c_inc * c_inc));
+    /* `s_inc` comes straight from the orthonormal tangent projection (no `sqrt(1 - c^2)` cancellation). */
     double const s_w = k_real * s_inc;
     double _Complex const term_bdy =
         -j0(s_w * a_eq) * exp_neg_ikc_a / (2.0 * a_eq) - 0.5 * I * k_c;
@@ -650,7 +673,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     double rn_pz[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
     double g_inc_x[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
     double g_inc_y[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
-    double cos_inc[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
+    double sin_inc[PSP_BEM_MAX_ZONES][PSP_BEM_NUM_PANELS];
     double dR_rim[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
     double max_r_lid[PSP_BEM_MAX_ZONES][PSP_BEM_MAX_MICS];
     memset(R_pz, 0, sizeof(R_pz));
@@ -670,7 +693,10 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
             rn_pz[z][e] = simd_dot(d, pan->n);
             g_inc_x[z][e] = simd_dot(d, pan->tx) / r_c;
             g_inc_y[z][e] = simd_dot(d, pan->ty) / r_c;
-            cos_inc[z][e] = fmax(0.10, fabs(rn_pz[z][e]) / r_c);
+            /* sin(theta_inc) from the tangential direction cosines of the orthonormal (tx, ty, n) frame,
+               capped where the grazing regularization cos >= 0.10 holds. */
+            sin_inc[z][e] = fmin(simd_length((simd_double2){g_inc_x[z][e], g_inc_y[z][e]}),
+                                 0x1.fd6efe4c9b8a5p-1 /* sqrt(1 - 0.10^2) */);
         }
     }
 
@@ -810,8 +836,6 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         simd_double4 rn_v[SUB_VEC4];
         simd_double4 hax_gxr_v[SUB_VEC4];
         simd_double4 hay_gyr_v[SUB_VEC4];
-        simd_double4 k_re_v[SUB_VEC4];
-        simd_double4 k_im_v[SUB_VEC4];
     } NearPanelPairSIMD;
 
     NearPanelPairSIMD *near_pairs = (NearPanelPairSIMD *)aligned_calloc32(
@@ -992,242 +1016,308 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     const double f_nyq = 0.5 * fs;
     const double f_aa_lo = 0.85 * f_nyq;
 
-    simd_double4 diag_w_exp_re_v[PSP_BEM_NUM_PANELS][PSP_BEM_DIAG_VEC4] __attribute__((aligned(32)));
-    simd_double4 diag_w_exp_im_v[PSP_BEM_NUM_PANELS][PSP_BEM_DIAG_VEC4] __attribute__((aligned(32)));
-    double _Complex diag_exp_a[PSP_BEM_NUM_PANELS];
-
-    for (int32_t bin = 0; bin < N_BINS; bin++) {
-        double const freq = ((double)bin * fs) / (double)N_FFT;
-        double aa_win = 1.0;
-        if (freq >= f_nyq) {
-            aa_win = 0.0;
-        } else if (freq > f_aa_lo) {
-            aa_win = 0.5 * (1.0 + cospi((freq - f_aa_lo) / (f_nyq - f_aa_lo)));
-        }
-
-        if (aa_win <= 0.0) {
-            continue;
-        }
-
-        double const omega = 2.0 * M_PI * freq;
-        double const k_real = omega / c0;
-        double _Complex const s_lap = sigma_lap + I * omega;
-        double _Complex const k_c = k_real - I * k_imag_neg;
-        double _Complex const baffle_tf = has_open_back_baffle ? (s_lap / (s_lap + omega_baffle)) : 1.0;
-        double _Complex const phase_advance = aa_win * baffle_tf * cexp(s_lap * t_pre_offset);
-
-        simd_double4 const kr_v  = (simd_double4)k_real;
-        simd_double4 const nkr_v = (simd_double4)(-k_real);
-        simd_double4 const ki_v  = (simd_double4)k_imag_neg;
-        simd_double4 const kc2_re_v = (simd_double4)(k_real * k_real - k_imag_neg * k_imag_neg);
-        simd_double4 const kc2_im_v = (simd_double4)(-2.0 * k_real * k_imag_neg);
-
-        /* 1. Assemble zone-independent 3D off-diagonal base matrix A_base & diagonal phase weights in SIMD */
-        for (int32_t col = 0; col < N_PANELS; col++) {
-            double const a_eq = panels[col].a_eq;
-            double sa_a, ca_a;
-            sincos(-k_real * a_eq, &sa_a, &ca_a);
-            diag_exp_a[col] = diag_exp_neg_kia[col] * (ca_a + I * sa_a);
-
-            const simd_double4 *dr_v = (const simd_double4 *)diag_r[col];
-            for (int b = 0; b < PSP_BEM_DIAG_VEC4; b++) {
-                simd_double4 sv, cv;
-                psp_simd_sincos_d4(nkr_v * dr_v[b], &sv, &cv);
-                diag_w_exp_re_v[col][b] = diag_w_damp_v[col][b] * cv;
-                diag_w_exp_im_v[col][b] = diag_w_damp_v[col][b] * sv;
-            }
-
-            double a_re_s[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
-            double a_im_s[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
-            for (int b = 0; b < PSP_BEM_PANEL_VEC4; b++) {
-                simd_double4 const R_v = base_R_v[col][b];
-                simd_double4 const R2_v = R_v * R_v;
-                simd_double4 const ikr_re = 1.0 + ki_v * R_v;
-                simd_double4 const ikr_im = kr_v * R_v;
-                simd_double4 const c0_v = base_c0_v[col][b];
-                simd_double4 const rn_r2 = base_rn_v[col][b] * R2_v;
-                simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
-                simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
-
-                simd_double4 sv, cv;
-                psp_simd_sincos_d4(nkr_v * R_v, &sv, &cv);
-                simd_double4 const ws = base_w_stat_v[col][b];
-                ((simd_double4 *)a_re_s)[b] = ws * (ten_re * cv - ten_im * sv);
-                ((simd_double4 *)a_im_s)[b] = ws * (ten_re * sv + ten_im * cv);
-            }
-            for (int32_t row = 0; row < N_PANELS; row++) {
-                A_base[col * N_PANELS + row] = (row == col) ? 0.0 : (a_re_s[row] + I * a_im_s[row]);
-            }
-        }
-
-        /* 2. Precompute zone-independent 3x3 sub-tile Green's tensors once per bin (shared across all 8 zones) */
-        for (int32_t idx = 0; idx < total_near; idx++) {
-            NearPanelPairSIMD *np = &near_pairs[idx];
-            for (int b = 0; b < SUB_VEC4; b++) {
-                simd_double4 const r_v = np->r_v[b];
-                simd_double4 const r2_v = r_v * r_v;
-                simd_double4 const ikr_re = 1.0 + ki_v * r_v;
-                simd_double4 const ikr_im = kr_v * r_v;
-                simd_double4 const c0_v = np->c0_v[b];
-                simd_double4 const rn_r2 = np->rn_v[b] * r2_v;
-                simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
-                simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
-
-                simd_double4 sv, cv;
-                psp_simd_sincos_d4(nkr_v * r_v, &sv, &cv);
-                simd_double4 const ws = np->w_static_v[b];
-                np->k_re_v[b] = ws * (ten_re * cv - ten_im * sv);
-                np->k_im_v[b] = ws * (ten_re * sv + ten_im * cv);
-            }
-        }
-
-        for (int32_t z = 0; z < ZONES; z++) {
-            simd_double3 const v_src = v_zones[z];
-
-            /* Factor e^(i k_c (R_pz[z][row] - R_pz[z][col])) = epos_pz[row] * eneg_pz[col] across 8 x simd_double4 */
-            double sin_pz[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
-            double cos_pz[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
-            const simd_double4 *rpz_v = (const simd_double4 *)R_pz[z];
-            for (int b = 0; b < PSP_BEM_PANEL_VEC4; b++) {
-                psp_simd_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)sin_pz + b, (simd_double4 *)cos_pz + b);
-            }
-            double _Complex epos_pz[PSP_BEM_NUM_PANELS];
-            double _Complex eneg_pz[PSP_BEM_NUM_PANELS];
-            for (int32_t e = 0; e < N_PANELS; e++) {
-                epos_pz[e] = exp_pos_ki_pz[z][e] * (cos_pz[e] + I * sin_pz[e]);
-                eneg_pz[e] = exp_neg_ki_pz[z][e] * (cos_pz[e] - I * sin_pz[e]);
-            }
-
-            for (int32_t col = 0; col < N_PANELS; col++) {
-                const BEMPanel3D *pan_c = &panels[col];
-                double const r_col = R_pz[z][col];
-                double const gx_c = g_inc_x[z][col];
-                double const gy_c = g_inc_y[z][col];
-                double _Complex const eneg_col = eneg_pz[col];
-
-                A_zone[col * N_PANELS + col] =
-                    exact_oblique_disk_diag(k_c, k_real, cos_inc[z][col], pan_c->a_eq,
-                                            diag_exp_a[col], diag_r[col],
-                                            diag_w_exp_re_v[col], diag_w_exp_im_v[col])
-                    - pan_c->compliance;
-
-                /* Far off-diagonal rows evaluated contiguously in simd_double4 _simd_sinc blocks */
-                int32_t const fcnt = far_count[col];
-                if (fcnt > 0) {
-                    int32_t const fvec = (fcnt + 3) >> 2;
-                    simd_double4 const hax_gxc_v = (simd_double4)(0.5 * pan_c->ax * gx_c);
-                    simd_double4 const hay_gyc_v = (simd_double4)(0.5 * pan_c->ay * gy_c);
-                    double ws_far[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
-                    for (int32_t b = 0; b < fvec; b++) {
-                        simd_double4 const sx = kr_v * (hax_gxc_v + far_hax_gxr_v[col][b]);
-                        simd_double4 const sy = kr_v * (hay_gyc_v + far_hay_gyr_v[col][b]);
-                        ((simd_double4 *)ws_far)[b] = _simd_sinc(sx) * _simd_sinc(sy);
-                    }
-                    for (int32_t fi = 0; fi < fcnt; fi++) {
-                        int32_t const row = far_rows[col][fi];
-                        A_zone[col * N_PANELS + row] =
-                            A_base[col * N_PANELS + row] * (epos_pz[row] * eneg_col) * ws_far[fi];
-                    }
-                }
-
-                /* Near-neighbor high-aspect-ratio pairs evaluated in 3 x simd_double4 contiguous sub-tiles */
-                int32_t const ncnt = near_count[col];
-                if (ncnt > 0) {
-                    simd_double4 const gxc_v = (simd_double4)gx_c;
-                    simd_double4 const gyc_v = (simd_double4)gy_c;
-                    simd_double4 const hax_sub_gxc_v = (simd_double4)((0.5 * pan_c->ax / (double)SUB_NX) * gx_c);
-                    simd_double4 const hay_sub_gyc_v = (simd_double4)((0.5 * pan_c->ay / (double)SUB_NY) * gy_c);
-
-                    simd_double4 inc_sin_v[SUB_VEC4];
-                    simd_double4 inc_cos_v[SUB_VEC4];
-                    for (int b = 0; b < SUB_VEC4; b++) {
-                        simd_double4 const inc_ph = nkr_v * (col_sub_u_v[col][b] * gxc_v + col_sub_v_v[col][b] * gyc_v);
-                        psp_simd_sincos_d4(inc_ph, &inc_sin_v[b], &inc_cos_v[b]);
-                    }
-
-                    int32_t const nstart = near_start[col];
-                    for (int32_t ni = 0; ni < ncnt; ni++) {
-                        const NearPanelPairSIMD *np = &near_pairs[nstart + ni];
-                        simd_double4 sum_re = 0.0;
-                        simd_double4 sum_im = 0.0;
-                        for (int b = 0; b < SUB_VEC4; b++) {
-                            simd_double4 const sx = kr_v * (hax_sub_gxc_v + np->hax_gxr_v[b]);
-                            simd_double4 const sy = kr_v * (hay_sub_gyc_v + np->hay_gyr_v[b]);
-                            simd_double4 const ws = _simd_sinc(sx) * _simd_sinc(sy);
-                            simd_double4 const kre = np->k_re_v[b];
-                            simd_double4 const kim = np->k_im_v[b];
-                            sum_re = fma(ws, fma(kre, inc_cos_v[b], -kim * inc_sin_v[b]), sum_re);
-                            sum_im = fma(ws, fma(kre, inc_sin_v[b],  kim * inc_cos_v[b]), sum_im);
-                        }
-                        double _Complex const sub_sum = simd_reduce_add(sum_re) + I * simd_reduce_add(sum_im);
-                        int32_t const row = np->row;
-                        A_zone[col * N_PANELS + row] = sub_sum * (epos_pz[row] * eneg_col);
-                    }
-                }
-
-                /* Spherical-basis collocated normal incident derivative -dp_free/dn * e^(+i k_c r_col) */
-                rhs_z[col] = (rho0 / (4.0 * M_PI)) * (rn_pz[z][col] / (r_col * r_col * r_col))
-                           * (1.0 + I * k_c * r_col);
-            }
-
-            __LAPACK_int n_lp = (__LAPACK_int)N_PANELS;
-            __LAPACK_int nrhs = 1;
-            __LAPACK_int info = 0;
-            zgesv_(&n_lp, &nrhs,
-                   (__LAPACK_double_complex *)A_zone, &n_lp, ipiv,
-                   (__LAPACK_double_complex *)rhs_z,  &n_lp, &info);
-
-            for (int32_t ch = 0; ch < M_MICS; ch++) {
-                double _Complex p_scat_dir = 0.0;
-                double _Complex p_scat_refl = 0.0;
-
-                if (info == 0) {
-                    for (int32_t e = 0; e < N_PANELS; e++) {
-                        double _Complex const mu_tilde = rhs_z[e];
-                        const PrecompRadQuad *rq = &rad_quad[(z * M_MICS + ch) * N_PANELS + e];
-
-                        simd_double4 acc_re = 0.0;
-                        simd_double4 acc_im = 0.0;
-                        for (int b = 0; b < PSP_BEM_GL2D_VEC4; b++) {
-                            simd_double4 const sinc_2d = _simd_sinc(kr_v * rq->gx_sub_v[b])
-                                                       * _simd_sinc(kr_v * rq->gy_sub_v[b]);
-                            simd_double4 const sc = sinc_2d * rq->base_damped_v[b];
-                            simd_double4 sin_v, cos_v;
-                            psp_simd_sincos_d4(nkr_v * rq->r_tot_v[b], &sin_v, &cos_v);
-                            simd_double4 const ikrm_re = rq->rm_re_v[b];
-                            simd_double4 const ikrm_im = kr_v * rq->r_mic_v[b];
-                            acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
-                            acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
-                        }
-
-                        double _Complex const panel_int = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
-                        double _Complex const p_pan = mu_tilde * panel_int;
-                        double const w_in = rq->inner_weight;
-                        p_scat_dir  += (1.0 - w_in) * p_pan;
-                        p_scat_refl += w_in * p_pan;
-                    }
-                }
-
-                double const R_dir = R_dir_zm[z][ch];
-                double const detour = dR_rim[z][ch];
-                double s_dir, c_dir;
-                sincos(-k_real * R_dir, &s_dir, &c_dir);
-                double _Complex rim_diff = 1.0;
-                if (detour > 1.0e-5) {
-                    /* Causal minimum-phase Sommerfeld/Keller edge diffraction over the case rim lip */
-                    double s_rim, c_rim;
-                    sincos(-k_real * detour, &s_rim, &c_rim);
-                    rim_diff = (rim_damp_zm[z][ch] * (c_rim + I * s_rim))
-                             / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
-                }
-                double _Complex const p_free = (p_free_amp_zm[z][ch] * (c_dir + I * s_dir)) * rim_diff;
-
-                size_t const idx = (size_t)((z * M_MICS + ch) * N_BINS + bin);
-                H_dir[idx]  = (p_free + p_scat_dir) * phase_advance;
-                H_refl[idx] = p_scat_refl * phase_advance;
-            }
-        }
+    /* Frequency bins are independent: every bin writes only its own `H_dir` / `H_refl` slots, and all
+     * mutable per-bin work (A_base, A_zone, rhs, ipiv, diagonal phase weights and the near-pair Green's
+     * tensors) lives in per-worker scratch. Each bin runs the same operations in the same order as the
+     * serial loop, so the FIRs are bit-identical for any worker count. Workers are capped so staging
+     * never crowds the audio thread's performance cores. */
+    typedef struct {
+        simd_double4 diag_w_exp_re_v[PSP_BEM_NUM_PANELS][PSP_BEM_DIAG_VEC4];
+        simd_double4 diag_w_exp_im_v[PSP_BEM_NUM_PANELS][PSP_BEM_DIAG_VEC4];
+        double _Complex diag_exp_a[PSP_BEM_NUM_PANELS];
+        double _Complex A_base[PSP_BEM_NUM_PANELS * PSP_BEM_NUM_PANELS];
+        double _Complex A_zone[PSP_BEM_NUM_PANELS * PSP_BEM_NUM_PANELS];
+        double _Complex rhs[PSP_BEM_NUM_PANELS];
+        __LAPACK_int ipiv[PSP_BEM_NUM_PANELS];
+        simd_double4 (*near_k_re)[SUB_VEC4];
+        simd_double4 (*near_k_im)[SUB_VEC4];
+    } BEMBinScratch;
+    long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long const usable = ncpu - 2L;
+    size_t const workers = (size_t)(usable < 1L ? 1L : (usable > PSP_BEM_MAX_BIN_WORKERS ? PSP_BEM_MAX_BIN_WORKERS : usable));
+    BEMBinScratch *scratch = (BEMBinScratch *)aligned_calloc32(workers, sizeof(BEMBinScratch));
+    simd_double4 *near_k_buf = (simd_double4 *)aligned_calloc32(
+        workers * (size_t)(total_near > 0 ? total_near : 1) * 2u * SUB_VEC4, sizeof(simd_double4));
+    if (!scratch || !near_k_buf) {
+        free(scratch);
+        free(near_k_buf);
+        free(near_pairs);
+        free(rad_quad);
+        free(H_dir); free(H_refl);
+        free(A_base); free(A_zone); free(rhs_z); free(ipiv);
+        free(fir_work); free(split_buf); free(unweight_buf);
+        return false;
     }
+    for (size_t w = 0; w < workers; w++) {
+        simd_double4 *base = near_k_buf + w * (size_t)(total_near > 0 ? total_near : 1) * 2u * SUB_VEC4;
+        scratch[w].near_k_re = (simd_double4 (*)[SUB_VEC4])base;
+        scratch[w].near_k_im = (simd_double4 (*)[SUB_VEC4])(base + (size_t)(total_near > 0 ? total_near : 1) * SUB_VEC4);
+    }
+    __typeof__(&R_dir_zm[0]) const R_dir_zm_p = R_dir_zm;
+    __typeof__(&R_pz[0]) const R_pz_p = R_pz;
+    __typeof__(&base_R_v[0]) const base_R_v_p = base_R_v;
+    __typeof__(&base_c0_v[0]) const base_c0_v_p = base_c0_v;
+    __typeof__(&base_rn_v[0]) const base_rn_v_p = base_rn_v;
+    __typeof__(&base_w_stat_v[0]) const base_w_stat_v_p = base_w_stat_v;
+    __typeof__(&dR_rim[0]) const dR_rim_p = dR_rim;
+    __typeof__(&diag_exp_neg_kia[0]) const diag_exp_neg_kia_p = diag_exp_neg_kia;
+    __typeof__(&diag_r[0]) const diag_r_p = diag_r;
+    __typeof__(&diag_w_damp_v[0]) const diag_w_damp_v_p = diag_w_damp_v;
+    __typeof__(&exp_neg_ki_pz[0]) const exp_neg_ki_pz_p = exp_neg_ki_pz;
+    __typeof__(&exp_pos_ki_pz[0]) const exp_pos_ki_pz_p = exp_pos_ki_pz;
+    __typeof__(&far_count[0]) const far_count_p = far_count;
+    __typeof__(&far_hax_gxr_v[0]) const far_hax_gxr_v_p = far_hax_gxr_v;
+    __typeof__(&far_hay_gyr_v[0]) const far_hay_gyr_v_p = far_hay_gyr_v;
+    __typeof__(&far_rows[0]) const far_rows_p = far_rows;
+    __typeof__(&g_inc_x[0]) const g_inc_x_p = g_inc_x;
+    __typeof__(&g_inc_y[0]) const g_inc_y_p = g_inc_y;
+    __typeof__(&near_count[0]) const near_count_p = near_count;
+    __typeof__(&near_start[0]) const near_start_p = near_start;
+    __typeof__(&p_free_amp_zm[0]) const p_free_amp_zm_p = p_free_amp_zm;
+    __typeof__(&panels[0]) const panels_p = panels;
+    __typeof__(&rim_damp_zm[0]) const rim_damp_zm_p = rim_damp_zm;
+    __typeof__(&rn_pz[0]) const rn_pz_p = rn_pz;
+    __typeof__(&sin_inc[0]) const sin_inc_p = sin_inc;
+    __typeof__(&v_zones[0]) const v_zones_p = v_zones;
+    __typeof__(&col_sub_u_v[0]) const col_sub_u_v_p = col_sub_u_v;
+    __typeof__(&col_sub_v_v[0]) const col_sub_v_v_p = col_sub_v_v;
+    dispatch_queue_t const bin_queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_apply(workers, bin_queue, ^(size_t worker) {
+        BEMBinScratch *const wk = &scratch[worker];
+        for (int32_t bin = (int32_t)worker; bin < N_BINS; bin += (int32_t)workers) {
+                double const freq = ((double)bin * fs) / (double)N_FFT;
+                double aa_win = 1.0;
+                if (freq >= f_nyq) {
+                    aa_win = 0.0;
+                } else if (freq > f_aa_lo) {
+                    aa_win = 0.5 * (1.0 + cospi((freq - f_aa_lo) / (f_nyq - f_aa_lo)));
+                }
+
+                if (aa_win <= 0.0) {
+                    continue;
+                }
+
+                double const omega = 2.0 * M_PI * freq;
+                double const k_real = omega / c0;
+                double _Complex const s_lap = sigma_lap + I * omega;
+                double _Complex const k_c = k_real - I * k_imag_neg;
+                double _Complex const baffle_tf = has_open_back_baffle ? (s_lap / (s_lap + omega_baffle)) : 1.0;
+                double _Complex const phase_advance = aa_win * baffle_tf * cexp(s_lap * t_pre_offset);
+
+                simd_double4 const kr_v  = (simd_double4)k_real;
+                simd_double4 const nkr_v = (simd_double4)(-k_real);
+                simd_double4 const ki_v  = (simd_double4)k_imag_neg;
+                simd_double4 const kc2_re_v = (simd_double4)(k_real * k_real - k_imag_neg * k_imag_neg);
+                simd_double4 const kc2_im_v = (simd_double4)(-2.0 * k_real * k_imag_neg);
+
+                /* 1. Assemble zone-independent 3D off-diagonal base matrix wk->A_base & diagonal phase weights in SIMD */
+                for (int32_t col = 0; col < N_PANELS; col++) {
+                    double const a_eq = panels_p[col].a_eq;
+                    double sa_a, ca_a;
+                    sincos(-k_real * a_eq, &sa_a, &ca_a);
+                    wk->diag_exp_a[col] = diag_exp_neg_kia_p[col] * (ca_a + I * sa_a);
+
+                    const simd_double4 *dr_v = (const simd_double4 *)diag_r_p[col];
+                    for (int b = 0; b < PSP_BEM_DIAG_VEC4; b++) {
+                        simd_double4 sv, cv;
+                        psp_simd_sincos_d4(nkr_v * dr_v[b], &sv, &cv);
+                        wk->diag_w_exp_re_v[col][b] = diag_w_damp_v_p[col][b] * cv;
+                        wk->diag_w_exp_im_v[col][b] = diag_w_damp_v_p[col][b] * sv;
+                    }
+
+                    double a_re_s[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
+                    double a_im_s[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
+                    for (int b = 0; b < PSP_BEM_PANEL_VEC4; b++) {
+                        simd_double4 const R_v = base_R_v_p[col][b];
+                        simd_double4 const R2_v = R_v * R_v;
+                        simd_double4 const ikr_re = 1.0 + ki_v * R_v;
+                        simd_double4 const ikr_im = kr_v * R_v;
+                        simd_double4 const c0_v = base_c0_v_p[col][b];
+                        simd_double4 const rn_r2 = base_rn_v_p[col][b] * R2_v;
+                        simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
+                        simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
+
+                        simd_double4 sv, cv;
+                        psp_simd_sincos_d4(nkr_v * R_v, &sv, &cv);
+                        simd_double4 const ws = base_w_stat_v_p[col][b];
+                        ((simd_double4 *)a_re_s)[b] = ws * (ten_re * cv - ten_im * sv);
+                        ((simd_double4 *)a_im_s)[b] = ws * (ten_re * sv + ten_im * cv);
+                    }
+                    for (int32_t row = 0; row < N_PANELS; row++) {
+                        wk->A_base[col * N_PANELS + row] = (row == col) ? 0.0 : (a_re_s[row] + I * a_im_s[row]);
+                    }
+                }
+
+                /* 2. Precompute zone-independent 3x3 sub-tile Green's tensors once per bin (shared across all 8 zones) */
+                for (int32_t idx = 0; idx < total_near; idx++) {
+                    const NearPanelPairSIMD *np = &near_pairs[idx];
+                    for (int b = 0; b < SUB_VEC4; b++) {
+                        simd_double4 const r_v = np->r_v[b];
+                        simd_double4 const r2_v = r_v * r_v;
+                        simd_double4 const ikr_re = 1.0 + ki_v * r_v;
+                        simd_double4 const ikr_im = kr_v * r_v;
+                        simd_double4 const c0_v = np->c0_v[b];
+                        simd_double4 const rn_r2 = np->rn_v[b] * r2_v;
+                        simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
+                        simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
+
+                        simd_double4 sv, cv;
+                        psp_simd_sincos_d4(nkr_v * r_v, &sv, &cv);
+                        simd_double4 const ws = np->w_static_v[b];
+                        wk->near_k_re[idx][b] = ws * (ten_re * cv - ten_im * sv);
+                        wk->near_k_im[idx][b] = ws * (ten_re * sv + ten_im * cv);
+                    }
+                }
+
+                for (int32_t z = 0; z < ZONES; z++) {
+                    simd_double3 const v_src = v_zones_p[z];
+
+                    /* Factor e^(i k_c (R_pz_p[z][row] - R_pz_p[z][col])) = epos_pz[row] * eneg_pz[col] across 8 x simd_double4 */
+                    double sin_pz[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
+                    double cos_pz[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
+                    const simd_double4 *rpz_v = (const simd_double4 *)R_pz_p[z];
+                    for (int b = 0; b < PSP_BEM_PANEL_VEC4; b++) {
+                        psp_simd_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)sin_pz + b, (simd_double4 *)cos_pz + b);
+                    }
+                    double _Complex epos_pz[PSP_BEM_NUM_PANELS];
+                    double _Complex eneg_pz[PSP_BEM_NUM_PANELS];
+                    for (int32_t e = 0; e < N_PANELS; e++) {
+                        epos_pz[e] = exp_pos_ki_pz_p[z][e] * (cos_pz[e] + I * sin_pz[e]);
+                        eneg_pz[e] = exp_neg_ki_pz_p[z][e] * (cos_pz[e] - I * sin_pz[e]);
+                    }
+
+                    for (int32_t col = 0; col < N_PANELS; col++) {
+                        const BEMPanel3D *pan_c = &panels_p[col];
+                        double const r_col = R_pz_p[z][col];
+                        double const gx_c = g_inc_x_p[z][col];
+                        double const gy_c = g_inc_y_p[z][col];
+                        double _Complex const eneg_col = eneg_pz[col];
+
+                        wk->A_zone[col * N_PANELS + col] =
+                            exact_oblique_disk_diag(k_c, k_real, sin_inc_p[z][col], pan_c->a_eq,
+                                                    wk->diag_exp_a[col], diag_r_p[col],
+                                                    wk->diag_w_exp_re_v[col], wk->diag_w_exp_im_v[col])
+                            - pan_c->compliance;
+
+                        /* Far off-diagonal rows evaluated contiguously in simd_double4 _simd_sinc blocks */
+                        int32_t const fcnt = far_count_p[col];
+                        if (fcnt > 0) {
+                            int32_t const fvec = (fcnt + 3) >> 2;
+                            simd_double4 const hax_gxc_v = (simd_double4)(0.5 * pan_c->ax * gx_c);
+                            simd_double4 const hay_gyc_v = (simd_double4)(0.5 * pan_c->ay * gy_c);
+                            double ws_far[PSP_BEM_PANEL_PAD] __attribute__((aligned(32)));
+                            for (int32_t b = 0; b < fvec; b++) {
+                                simd_double4 const sx = kr_v * (hax_gxc_v + far_hax_gxr_v_p[col][b]);
+                                simd_double4 const sy = kr_v * (hay_gyc_v + far_hay_gyr_v_p[col][b]);
+                                ((simd_double4 *)ws_far)[b] = _simd_sinc2(sx, sy);
+                            }
+                            for (int32_t fi = 0; fi < fcnt; fi++) {
+                                int32_t const row = far_rows_p[col][fi];
+                                wk->A_zone[col * N_PANELS + row] =
+                                    wk->A_base[col * N_PANELS + row] * (epos_pz[row] * eneg_col) * ws_far[fi];
+                            }
+                        }
+
+                        /* Near-neighbor high-aspect-ratio pairs evaluated in 3 x simd_double4 contiguous sub-tiles */
+                        int32_t const ncnt = near_count_p[col];
+                        if (ncnt > 0) {
+                            simd_double4 const gxc_v = (simd_double4)gx_c;
+                            simd_double4 const gyc_v = (simd_double4)gy_c;
+                            simd_double4 const hax_sub_gxc_v = (simd_double4)((0.5 * pan_c->ax / (double)SUB_NX) * gx_c);
+                            simd_double4 const hay_sub_gyc_v = (simd_double4)((0.5 * pan_c->ay / (double)SUB_NY) * gy_c);
+
+                            simd_double4 inc_sin_v[SUB_VEC4];
+                            simd_double4 inc_cos_v[SUB_VEC4];
+                            for (int b = 0; b < SUB_VEC4; b++) {
+                                simd_double4 const inc_ph = nkr_v * (col_sub_u_v_p[col][b] * gxc_v + col_sub_v_v_p[col][b] * gyc_v);
+                                psp_simd_sincos_d4(inc_ph, &inc_sin_v[b], &inc_cos_v[b]);
+                            }
+
+                            int32_t const nstart = near_start_p[col];
+                            for (int32_t ni = 0; ni < ncnt; ni++) {
+                                const NearPanelPairSIMD *np = &near_pairs[nstart + ni];
+                                simd_double4 sum_re = 0.0;
+                                simd_double4 sum_im = 0.0;
+                                for (int b = 0; b < SUB_VEC4; b++) {
+                                    simd_double4 const sx = kr_v * (hax_sub_gxc_v + np->hax_gxr_v[b]);
+                                    simd_double4 const sy = kr_v * (hay_sub_gyc_v + np->hay_gyr_v[b]);
+                                    simd_double4 const ws = _simd_sinc2(sx, sy);
+                                    simd_double4 const kre = wk->near_k_re[nstart + ni][b];
+                                    simd_double4 const kim = wk->near_k_im[nstart + ni][b];
+                                    sum_re = fma(ws, fma(kre, inc_cos_v[b], -kim * inc_sin_v[b]), sum_re);
+                                    sum_im = fma(ws, fma(kre, inc_sin_v[b],  kim * inc_cos_v[b]), sum_im);
+                                }
+                                double _Complex const sub_sum = simd_reduce_add(sum_re) + I * simd_reduce_add(sum_im);
+                                int32_t const row = np->row;
+                                wk->A_zone[col * N_PANELS + row] = sub_sum * (epos_pz[row] * eneg_col);
+                            }
+                        }
+
+                        /* Spherical-basis collocated normal incident derivative -dp_free/dn * e^(+i k_c r_col) */
+                        wk->rhs[col] = (rho0 / (4.0 * M_PI)) * (rn_pz_p[z][col] / (r_col * r_col * r_col))
+                                   * (1.0 + I * k_c * r_col);
+                    }
+
+                    __LAPACK_int n_lp = (__LAPACK_int)N_PANELS;
+                    __LAPACK_int nrhs = 1;
+                    __LAPACK_int info = 0;
+                    zgesv_(&n_lp, &nrhs,
+                           (__LAPACK_double_complex *)wk->A_zone, &n_lp, wk->ipiv,
+                           (__LAPACK_double_complex *)wk->rhs,  &n_lp, &info);
+
+                    for (int32_t ch = 0; ch < M_MICS; ch++) {
+                        double _Complex p_scat_dir = 0.0;
+                        double _Complex p_scat_refl = 0.0;
+
+                        if (info == 0) {
+                            for (int32_t e = 0; e < N_PANELS; e++) {
+                                double _Complex const mu_tilde = wk->rhs[e];
+                                const PrecompRadQuad *rq = &rad_quad[(z * M_MICS + ch) * N_PANELS + e];
+
+                                simd_double4 acc_re = 0.0;
+                                simd_double4 acc_im = 0.0;
+                                for (int b = 0; b < PSP_BEM_GL2D_VEC4; b++) {
+                                    simd_double4 const sinc_2d = _simd_sinc2(kr_v * rq->gx_sub_v[b], kr_v * rq->gy_sub_v[b]);
+                                    simd_double4 const sc = sinc_2d * rq->base_damped_v[b];
+                                    simd_double4 sin_v, cos_v;
+                                    psp_simd_sincos_d4(nkr_v * rq->r_tot_v[b], &sin_v, &cos_v);
+                                    simd_double4 const ikrm_re = rq->rm_re_v[b];
+                                    simd_double4 const ikrm_im = kr_v * rq->r_mic_v[b];
+                                    acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
+                                    acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
+                                }
+
+                                double _Complex const panel_int = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
+                                double _Complex const p_pan = mu_tilde * panel_int;
+                                double const w_in = rq->inner_weight;
+                                p_scat_dir  += (1.0 - w_in) * p_pan;
+                                p_scat_refl += w_in * p_pan;
+                            }
+                        }
+
+                        double const R_dir = R_dir_zm_p[z][ch];
+                        double const detour = dR_rim_p[z][ch];
+                        double s_dir, c_dir;
+                        sincos(-k_real * R_dir, &s_dir, &c_dir);
+                        double _Complex rim_diff = 1.0;
+                        if (detour > 1.0e-5) {
+                            /* Causal minimum-phase Sommerfeld/Keller edge diffraction over the case rim lip */
+                            double s_rim, c_rim;
+                            sincos(-k_real * detour, &s_rim, &c_rim);
+                            rim_diff = (rim_damp_zm_p[z][ch] * (c_rim + I * s_rim))
+                                     / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
+                        }
+                        double _Complex const p_free = (p_free_amp_zm_p[z][ch] * (c_dir + I * s_dir)) * rim_diff;
+
+                        size_t const idx = (size_t)((z * M_MICS + ch) * N_BINS + bin);
+                        H_dir[idx]  = (p_free + p_scat_dir) * phase_advance;
+                        H_refl[idx] = p_scat_refl * phase_advance;
+                    }
+                }
+            }
+    });
+    free(scratch);
+    free(near_k_buf);
 
     free(near_pairs);
 

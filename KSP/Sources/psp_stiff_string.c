@@ -240,7 +240,7 @@ void psp_stiff_string_update_strike_weights(PSPModalString *s,
         double win = 0.0;
         if (fabs(r - 1.0) < 1.0e-5 * (1.0 / M_PI)) {
             win = 0.5;
-        } else if (r < 2.5) {
+        } else if (r < 16.0) {  /* same Hann-window truncation as the residual sum */
             double const sinc_th = (theta > 1.0e-8) ? (sn[M + i] / theta) : 1.0;
             win = sinc_th / fma(-r, r, 1.0);
         }

@@ -7,7 +7,9 @@
 #include <stdatomic.h>
 
 enum { lines = 16, slots = 4 };
-typedef struct { int delay; double fraction, gain; } ImageTap;
+/* Image-source tap: 4-point cubic Lagrange fractional delay around `delay` (nodes at delay - 1 .. delay + 2)
+ * with the path gain folded into the weights. */
+typedef struct { int delay; double w[4]; } ImageTap;
 typedef struct {
     bool enabled;
     int count, paths, microphones;
@@ -50,7 +52,8 @@ PSPRoom *psp_room_create(double rate, int32_t count) {
     memset(room, 0, sizeof *room);
     room->rate = rate;
     room->count = count;
-    room->capacity = (int)ceil(rate * 0.30) + 2;
+    // +4: the cubic image taps read up to delay + 2 while keeping the 0.30 s delay range.
+    room->capacity = (int)ceil(rate * 0.30) + 4;
     room->fade = (int)ceil(rate * 0.12);
     atomic_init(&room->pending, -1);
     for (int i = 0; i < slots; ++i) {
@@ -219,7 +222,7 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
             1.03, 1.11, 1.19, 1.28, 1.37, 1.46, 1.56, 1.67
         };
         r->pole = exp(-2.0 * M_PI * simd_clamp(11000.0 - 7000.0 * a - 90000.0 * air, 1500.0, 12000.0) / room->rate);
-        const int max_delay = room->capacity - 2;
+        const int max_delay = room->capacity - 4;
         const double clamped_mean = simd_clamp(mean, 0.015, 0.072);
         const double loop_rate = -3.0 / t60 - 0.05 * air * speed;
         int max_len = 0;
@@ -277,7 +280,7 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
                     const simd_double3 img_v = load3(image_arr);
                     const simd_double3 incident = img_v - mic_v;
                     const double d = fmax(0.1, simd_length(incident));
-                    const double samples = simd_clamp((d / speed - sp->advance_seconds) * room->rate, 1.0, (double)(room->capacity - 2));
+                    const double samples = simd_clamp((d / speed - sp->advance_seconds) * room->rate, 1.0, (double)(room->capacity - 4));
                     const double alpha = direct ? 0.0 : wall_alpha(f, a, b, c);
                     simd_double3 emitted = -incident;
                     if (!direct) {
@@ -292,7 +295,14 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
                     const double gain = sp->air_density_kg_m3 * sqrt(1.0 - alpha) * exp10(-0.05 * air * d)
                                       * pickup * radiation / (4.0 * M_PI * d);
                     const double s_floor = floor(samples);
-                    r->image[ch][z][f] = (ImageTap){(int)samples, samples - s_floor, gain};
+                    const double u = samples - s_floor;
+                    // Lagrange basis at nodes -1, 0, 1, 2 for a delay of s_floor + u: flat to -1.07 dB
+                    // at fs/4 (linear interpolation: -3.01 dB), unity and exact at u = 0.
+                    r->image[ch][z][f] = (ImageTap){(int)s_floor, {
+                        gain * (-u * (u - 1.0) * (u - 2.0) / 6.0),
+                        gain * ((u + 1.0) * (u - 1.0) * (u - 2.0) / 2.0),
+                        gain * (-(u + 1.0) * u * (u - 2.0) / 2.0),
+                        gain * ((u + 1.0) * u * (u - 1.0) / 6.0)}};
                 }
             }
             // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alpha_mean);
@@ -367,11 +377,25 @@ static void step(Response *r, int cap, const double *in, double *pressure, int s
             const float *history = r->history + z * cap;
             for (int f = 0; f < r->paths; ++f) {
                 const ImageTap t = r->image[ch][z][f];
-                if (t.delay > r->valid) continue;
-                int j = r->cursor - t.delay;
+                const int d0 = t.delay - 1;  // newest node; >= 0 because delay >= 1
+                if (d0 > r->valid) continue;
+                int j = r->cursor - d0;
                 if (j < 0) j += cap;
-                const double previous = t.delay < r->valid ? history[j ? j - 1 : cap - 1] : 0.0;
-                wet = fma(t.gain, simd_mix((double)history[j], previous, t.fraction), wet);
+                if (__builtin_expect(t.delay + 2 <= r->valid, 1)) {
+                    const int j1 = j ? j - 1 : cap - 1;
+                    const int j2 = j1 ? j1 - 1 : cap - 1;
+                    const int j3 = j2 ? j2 - 1 : cap - 1;
+                    wet = fma(t.w[0], (double)history[j], wet);
+                    wet = fma(t.w[1], (double)history[j1], wet);
+                    wet = fma(t.w[2], (double)history[j2], wet);
+                    wet = fma(t.w[3], (double)history[j3], wet);
+                } else {
+                    // Initial fill: nodes older than the written history read as silence.
+                    for (int i = 0; i < 4 && d0 + i <= r->valid; ++i) {
+                        wet = fma(t.w[i], (double)history[j], wet);
+                        j = j ? j - 1 : cap - 1;
+                    }
+                }
             }
         }
         pressure[(size_t)ch * stride + frame] = fma(gain, wet, pressure[(size_t)ch * stride + frame]);

@@ -36,6 +36,21 @@ import PSP
         #expect(zip(combined, reflected).enumerated().allSatisfy { abs($0.element.0 - $0.element.1 - dry[$0.offset]) < 1e-8 })
     }
 
+    @Test func fractionalImageDelayStaysFlatToQuarterRate() throws {
+        // 150.5-sample free-field path (320 m/s): cubic Lagrange keeps fs/4 within 1.1 dB of DC,
+        // where linear interpolation would lose 3.01 dB.
+        let s = AcousticEmitter(position: SIMD3(1 - 150.5 * 320 / 48_000, 0, 1))
+        let h = try impulse([s], direct: .freeField)
+        func magnitude(_ omega: Double) -> Double {
+            var re = 0.0, im = 0.0
+            for n in 140..<162 { re += h[n] * cos(omega * Double(n)); im -= h[n] * sin(omega * Double(n)) }
+            return (re * re + im * im).squareRoot()
+        }
+        let dB = 20 * log10(magnitude(.pi / 2) / magnitude(0))
+        #expect(dB > -1.1 && dB < 0.05)
+        #expect(abs(h[150] - h[151]) < 1e-9 * abs(h[150]))
+    }
+
     @Test func arbitraryEmittersAndOrientation() throws {
         let origin = SIMD3<Double>(5, -4, 1)
         let source = AcousticEmitter(position: origin + SIMD3(0,0,1))
