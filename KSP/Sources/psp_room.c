@@ -6,15 +6,16 @@
 #include <string.h>
 #include <stdatomic.h>
 
-enum { lines = 16, slots = 4 };
+enum { lines = 16, slots = 4, max_image_taps = 14 };
 /* Image-source tap: 4-point cubic Lagrange fractional delay around `delay` (nodes at delay - 1 .. delay + 2)
  * with the path gain folded into the weights. */
 typedef struct { int delay; double w[4]; } ImageTap;
 typedef struct {
     bool enabled;
-    int count, paths, microphones;
+    int count, microphones;
     bool reflections;
-    ImageTap image[PSP_ROOM_MAX_RECEIVERS][PSP_ROOM_MAX_EMITTERS][7];
+    uint8_t tap_count[PSP_ROOM_MAX_RECEIVERS][PSP_ROOM_MAX_EMITTERS];
+    ImageTap image[PSP_ROOM_MAX_RECEIVERS][PSP_ROOM_MAX_EMITTERS][max_image_taps];
     _Alignas(32) double diffuse[PSP_ROOM_MAX_RECEIVERS][lines];
     _Alignas(32) double loop[lines];
     _Alignas(32) double lp[lines];
@@ -100,6 +101,181 @@ static bool finite3(const double a[3]) {
     return isfinite(a[0]) && isfinite(a[1]) && isfinite(a[2]);
 }
 
+static inline double smoothstep_d(double edge0, double edge1, double x) {
+    const double t = simd_clamp((x - edge0) / fmax(1.0e-9, edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+typedef struct {
+    bool enabled;
+    bool rear_x;
+    bool has_custom_planform;
+    double wx, ly, edge;
+    double z_rim, rim_depth;
+    double open_gate, refl_open, tau_panel;
+    double span_lo[PSP_ROOM_SCREEN_NY];
+    double span_hi[PSP_ROOM_SCREEN_NY];
+    simd_double3 p0, tx, ty, n; // +n = outer shadow face, -n = inner reflective face
+} Screen3D;
+
+static bool validate_screen(const PSPRoomScreen *s) {
+    if (!s->enabled) return true;
+    if (!isfinite(s->width_x_m) || !isfinite(s->length_y_m) ||
+        !isfinite(s->hinge_x_m) || !isfinite(s->hinge_y_m) ||
+        !isfinite(s->hinge_z_m) || !isfinite(s->origin_y_m) ||
+        !isfinite(s->open_angle_deg) || !isfinite(s->reflectivity) ||
+        !isfinite(s->case_rim_depth_m)) {
+        return false;
+    }
+    if (s->has_custom_planform) {
+        for (int i = 0; i < PSP_ROOM_SCREEN_NY; ++i) {
+            if (!isfinite(s->row_span_lo[i]) || !isfinite(s->row_span_hi[i])) return false;
+        }
+    }
+    return true;
+}
+
+static Screen3D build_screen3d(const PSPRoomScreen *s) {
+    Screen3D out = {0};
+    if (!s->enabled) return out;
+    out.enabled = true;
+    out.rear_x = (s->hinge_axis == 1);
+    out.has_custom_planform = (s->has_custom_planform != 0);
+    out.wx = fmax(0.05, s->width_x_m);
+    out.ly = fmax(0.05, s->length_y_m);
+    out.edge = fmin(0.04, 0.20 * fmin(out.wx, out.ly));
+    out.z_rim = s->hinge_z_m;
+    out.rim_depth = fmax(0.0, s->case_rim_depth_m);
+
+    const double angle_deg = simd_clamp(s->open_angle_deg, 0.0, 88.0);
+    const double eff_deg = fmax(0.8, angle_deg);
+    double sin_t = 0.0, cos_t = 1.0;
+    sincospi(eff_deg / 180.0, &sin_t, &cos_t);
+
+    const double refl = simd_clamp(s->reflectivity, 0.0, 1.2);
+    out.open_gate = smoothstep_d(2.0, 9.0, angle_deg);
+    out.refl_open = refl * out.open_gate;
+    // Pressure transmission past the blocking wooden lid (1.0 when reflectivity == 0).
+    out.tau_panel = 1.0 - 0.82 * simd_clamp(s->reflectivity, 0.0, 1.0);
+
+    if (out.rear_x) {
+        out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
+        out.tx = (simd_double3){1.0, 0.0, 0.0};
+        out.ty = (simd_double3){0.0, -cos_t, sin_t};
+        out.n  = (simd_double3){0.0, sin_t, cos_t};
+    } else {
+        out.p0 = (simd_double3){s->hinge_x_m, s->origin_y_m, s->hinge_z_m};
+        out.tx = (simd_double3){cos_t, 0.0, sin_t};
+        out.ty = (simd_double3){0.0, 1.0, 0.0};
+        out.n  = (simd_double3){-sin_t, 0.0, cos_t};
+    }
+    for (int i = 0; i < PSP_ROOM_SCREEN_NY; ++i) {
+        const double lo = out.has_custom_planform ? simd_clamp(s->row_span_lo[i], 0.0, 0.92) : 0.0;
+        const double hi = out.has_custom_planform ? simd_clamp(s->row_span_hi[i], lo + 0.08, 1.0) : 1.0;
+        out.span_lo[i] = lo * out.wx;
+        out.span_hi[i] = hi * out.wx;
+    }
+    return out;
+}
+
+static inline double screen_footprint(const Screen3D *s, double u, double v) {
+    const double e = s->edge;
+    const double wv = smoothstep_d(-e, e, v) * smoothstep_d(-e, e, s->ly - v);
+    if (wv <= 0.0) return 0.0;
+    double x_lo = 0.0, x_hi = s->wx;
+    if (s->has_custom_planform) {
+        const double pos = simd_clamp((v / s->ly) * (double)PSP_ROOM_SCREEN_NY - 0.5,
+                                      0.0, (double)(PSP_ROOM_SCREEN_NY - 1));
+        const int i0 = (int)floor(pos);
+        const int i1 = (i0 + 1 < PSP_ROOM_SCREEN_NY) ? (i0 + 1) : i0;
+        const double f = pos - (double)i0;
+        x_lo = simd_mix(s->span_lo[i0], s->span_lo[i1], f);
+        x_hi = simd_mix(s->span_hi[i0], s->span_hi[i1], f);
+    }
+    const double wu = smoothstep_d(-e, e, u - x_lo) * smoothstep_d(-e, e, x_hi - u);
+    return wu * wv;
+}
+
+static inline double screen_lid_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
+    if (!s->enabled) return 1.0;
+    const simd_double3 ab = b - a;
+    const double denom = simd_dot(ab, s->n);
+    if (fabs(denom) <= 1.0e-9) return 1.0;
+    const double t = simd_dot(s->p0 - a, s->n) / denom;
+    if (!(t > 1.0e-4 && t < 1.0 - 1.0e-4)) return 1.0;
+    const simd_double3 rel = a + t * ab - s->p0;
+    const double w = screen_footprint(s, simd_dot(rel, s->tx), simd_dot(rel, s->ty));
+    return 1.0 - w * (1.0 - s->tau_panel);
+}
+
+static inline double screen_belly_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
+    if (!s->enabled || s->rear_x || s->rim_depth <= 0.005) return 1.0;
+    const double z_belly = s->z_rim - s->rim_depth;
+    const double dz = b.z - a.z;
+    if (fabs(dz) <= 1.0e-9) return 1.0;
+    const double t = (z_belly - a.z) / dz;
+    // Endpoints on the soundboard itself sit at t ~ 0 or t ~ 1; only rays piercing across the body are shaded.
+    if (!(t > 0.02 && t < 0.98)) return 1.0;
+    const simd_double3 p_hit = a + t * (b - a);
+    const double w = screen_footprint(s, p_hit.x - s->p0.x, p_hit.y - s->p0.y);
+    return 1.0 - 0.78 * w;
+}
+static inline double screen_rim_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
+    if (!s->enabled || s->rear_x || s->rim_depth <= 0.005) return 1.0;
+    if (!(a.z <= s->z_rim - 0.005 && a.z >= s->z_rim - s->rim_depth - 0.05)) return 1.0;
+    const simd_double3 ab = b - a;
+    const double len = fmax(1.0e-6, simd_length(ab));
+    const double dz_dir = ab.z / len;
+    if (dz_dir <= -0.12) return 1.0; // Open underside below horizontal soundboard
+    if (ab.z > 1.0e-4) {
+        const double t_top = (s->z_rim - a.z) / ab.z;
+        if (t_top > 0.0 && t_top <= 1.0) {
+            const simd_double3 p_top = a + t_top * ab;
+            const double w_ap = screen_footprint(s, p_top.x - s->p0.x, p_top.y - s->p0.y);
+            return 0.48 + 0.52 * w_ap;
+        }
+        return 0.48;
+    }
+    return 0.48 + 0.52 * smoothstep_d(0.0, 0.12, -dz_dir);
+}
+
+static inline double ray_wall_hit(simd_double3 pos, simd_double3 dir, const double surfaces[6],
+                                  double fallback_d, int *out_face) {
+    double t_best = 1.0e9;
+    int hit = 0;
+    const double p_arr[3] = {pos.x, pos.y, pos.z};
+    const double u_arr[3] = {dir.x, dir.y, dir.z};
+    for (int j = 0; j < 3; ++j) {
+        if (fabs(u_arr[j]) > 1.0e-9) {
+            const int face = (u_arr[j] > 0.0) ? (2 * j + 1) : (2 * j);
+            const double tj = (surfaces[face] - p_arr[j]) / u_arr[j];
+            if (tj > 0.05 && tj < t_best) {
+                t_best = tj;
+                hit = face;
+            }
+        }
+    }
+    *out_face = hit;
+    return (t_best < 1.0e8) ? t_best : fallback_d;
+}
+
+static inline void append_image_tap(Response *r, int ch, int z, int max_delay, double samples, double gain) {
+    if (!(fabs(gain) > 1.0e-9)) return;
+    const int idx = r->tap_count[ch][z];
+    if (idx >= max_image_taps) return;
+    const double clamped = simd_clamp(samples, 1.0, (double)max_delay);
+    const double s_floor = floor(clamped);
+    const double u = clamped - s_floor;
+    // Lagrange basis at nodes -1, 0, 1, 2 for a delay of s_floor + u: flat to -1.07 dB
+    // at fs/4 (linear interpolation: -3.01 dB), unity and exact at u = 0.
+    r->image[ch][z][idx] = (ImageTap){(int)s_floor, {
+        gain * (-u * (u - 1.0) * (u - 2.0) / 6.0),
+        gain * ((u + 1.0) * (u - 1.0) * (u - 2.0) / 2.0),
+        gain * (-(u + 1.0) * u * (u - 2.0) / 2.0),
+        gain * ((u + 1.0) * u * (u - 1.0) / 6.0)}};
+    r->tap_count[ch][z] = (uint8_t)(idx + 1);
+}
+
 static bool is_prime_delay(int n) {
     if (n < 2) return false;
     if ((n & 1) == 0) return n == 2;
@@ -182,13 +358,13 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
     if (!room || !sp || !p || sp->num_mics < 1 || sp->num_mics > PSP_ROOM_MAX_RECEIVERS ||
         !finite3(sp->floor_center) || !isfinite(sp->advance_seconds) ||
         !(sp->air_density_kg_m3 > 0 && sp->air_density_kg_m3 < 10) ||
-        !isfinite(sp->speed_of_sound_m_s)) return false;
+        !isfinite(sp->speed_of_sound_m_s) || !validate_screen(&sp->screen)) return false;
     for (int i = 0; i < sp->num_mics; ++i)
         if (!finite3(sp->mic_xyz_m[i]) || !finite3(sp->mic_axis[i])) return false;
     for (int i = 0; i < room->count; ++i)
         if (!finite3(sp->emitters[i].position) || !finite3(sp->emitters[i].direction)) return false;
     if (!p->enabled && !sp->include_direct && !room->settings.enabled && !room->spatial.include_direct) return true;
-    // Ignore unrelated instrument changes (e.g. a lid tilt) to preserve the tail.
+    // Skip redundant solves when neither room parameters nor spatial/screen geometry changed.
     if (!memcmp(p,&room->settings,sizeof *p) && !memcmp(sp,&room->spatial,sizeof *sp)) return true;
     int slot = 0;
     while (slot < slots && atomic_exchange(&room->busy[slot], true)) ++slot;
@@ -197,12 +373,13 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
     room->spatial = *sp;
     Response *r = &room->state[slot];
     clear_tail(r);
+    memset(r->tap_count, 0, sizeof r->tap_count);
     r->enabled = p->enabled || sp->include_direct;
     r->reflections = p->enabled;
     r->count = room->count;
     r->microphones = sp->num_mics;
-    r->paths = (p->enabled ? 6 : 0) + (sp->include_direct ? 1 : 0);
     if (r->enabled) {
+        const Screen3D scr = build_screen3d(&sp->screen);
         double w = simd_clamp(p->width, 5.0, 36.0);
         double l = simd_clamp(p->length, 5.0, 48.0);
         double h = simd_clamp(p->height, 2.6, 24.0);
@@ -238,30 +415,54 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
         const double surfaces[6] = {origin[0]-w/2, origin[0]+w/2, origin[1]-l/2,
                                     origin[1]+l/2, origin[2], origin[2]+h};
         const double ray_norm = 1.0 / sqrt((double)lines);
+        const double fallback_d = mean * speed;
         for (int z = 0; z < room->count; ++z) {
             const PSPAcousticEmitter *source = &sp->emitters[z];
+            const simd_double3 src_v = load3(source->position);
             const simd_double3 src_dir = load3(source->direction);
+            const double h_src = scr.enabled ? simd_dot(src_v - scr.p0, scr.n) : 0.0;
             for (int k = 0; k < lines; ++k) {
-                const double *u = kRayDirs[k];
-                double d_wall = mean * speed;
+                const simd_double3 u_v = load3(kRayDirs[k]);
                 int hit_face = 0;
-                double t_best = 1.0e9;
-                for (int j = 0; j < 3; ++j) {
-                    if (fabs(u[j]) > 1.0e-9) {
-                        int face = (u[j] > 0.0) ? (2 * j + 1) : (2 * j);
-                        double tj = (surfaces[face] - source->position[j]) / u[j];
-                        if (tj > 0.05 && tj < t_best) {
-                            t_best = tj;
-                            hit_face = face;
+                double d_wall = ray_wall_hit(src_v, u_v, surfaces, fallback_d, &hit_face);
+                double screen_gain = 1.0;
+
+                if (scr.enabled) {
+                    const double dn = simd_dot(u_v, scr.n);
+                    double w_lid = 0.0;
+                    double t_lid = 0.0;
+                    if (fabs(dn) > 1.0e-9) {
+                        t_lid = simd_dot(scr.p0 - src_v, scr.n) / dn;
+                        if (t_lid > 0.005 && t_lid < d_wall) {
+                            const simd_double3 rel = src_v + t_lid * u_v - scr.p0;
+                            w_lid = screen_footprint(&scr, simd_dot(rel, scr.tx), simd_dot(rel, scr.ty));
                         }
                     }
+                    if (w_lid > 1.0e-3 && h_src < -0.005 && dn > 0.0 && scr.refl_open > 1.0e-4) {
+                        const simd_double3 p_lid = src_v + t_lid * u_v;
+                        const double rim_g = screen_rim_transmission(&scr, src_v, p_lid);
+                        const double g_refl = w_lid * scr.refl_open * rim_g;
+                        const double g_thru = ((1.0 - w_lid) + w_lid * (1.0 - scr.open_gate) * scr.tau_panel) * rim_g;
+                        screen_gain = simd_length((simd_double2){g_refl, g_thru});
+                        if (g_refl >= g_thru) {
+                            const simd_double3 u_refl = u_v - (2.0 * dn) * scr.n;
+                            int face_refl = hit_face;
+                            const double d_after = ray_wall_hit(p_lid, u_refl, surfaces, fallback_d, &face_refl);
+                            d_wall = t_lid + d_after;
+                            hit_face = face_refl;
+                        }
+                    } else {
+                        const simd_double3 p_wall = src_v + d_wall * u_v;
+                        screen_gain = screen_lid_transmission(&scr, src_v, p_wall)
+                                    * screen_rim_transmission(&scr, src_v, p_wall);
+                    }
                 }
-                if (t_best < 1.0e8) d_wall = t_best;
+
                 const double alpha_w = wall_alpha(hit_face, a, b, c);
                 const int d_samp = (int)llround(simd_clamp((d_wall / speed - sp->advance_seconds) * room->rate, 1.0, (double)max_delay));
-                const double rad = pattern3(src_dir, load3(u), source->cardioid);
+                const double rad = pattern3(src_dir, u_v, source->cardioid);
                 r->inject_delay[z][k] = d_samp;
-                r->inject_gain[z][k] = ray_norm * sqrt(1.0 - alpha_w) * exp10(-0.05 * air * d_wall) * rad;
+                r->inject_gain[z][k] = screen_gain * ray_norm * sqrt(1.0 - alpha_w) * exp10(-0.05 * air * d_wall) * rad;
             }
         }
         const simd_double3 origin_v = load3(origin);
@@ -271,38 +472,130 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
             const double directivity = simd_clamp(p->cardioid[ch], 0.0, 1.0);
             for (int z = 0; z < room->count; ++z) {
                 const PSPAcousticEmitter *source = &sp->emitters[z];
+                const simd_double3 src_v = load3(source->position);
                 const simd_double3 src_dir = load3(source->direction);
-                for (int f = 0; f < r->paths; ++f) {
-                    const bool direct = !p->enabled || f == 6;
-                    double image_arr[3];
-                    memcpy(image_arr, source->position, sizeof image_arr);
-                    if (!direct) image_arr[f / 2] = 2.0 * surfaces[f] - image_arr[f / 2];
-                    const simd_double3 img_v = load3(image_arr);
-                    const simd_double3 incident = img_v - mic_v;
-                    const double d = fmax(0.1, simd_length(incident));
-                    const double samples = simd_clamp((d / speed - sp->advance_seconds) * room->rate, 1.0, (double)(room->capacity - 4));
-                    const double alpha = direct ? 0.0 : wall_alpha(f, a, b, c);
-                    simd_double3 emitted = -incident;
-                    if (!direct) {
-                        switch (f / 2) {
+                const double h_src = scr.enabled ? simd_dot(src_v - scr.p0, scr.n) : 0.0;
+
+                if (p->enabled) {
+                    for (int f = 0; f < 6; ++f) {
+                        const int ax = f / 2;
+                        double image_arr[3] = {src_v.x, src_v.y, src_v.z};
+                        image_arr[ax] = 2.0 * surfaces[f] - image_arr[ax];
+                        const simd_double3 img_v = load3(image_arr);
+                        const simd_double3 incident = img_v - mic_v;
+                        const double d = fmax(0.1, simd_length(incident));
+                        const double alpha = wall_alpha(f, a, b, c);
+                        simd_double3 emitted = -incident;
+                        switch (ax) {
                         case 0: emitted.x = incident.x; break;
                         case 1: emitted.y = incident.y; break;
                         default: emitted.z = incident.z; break;
                         }
+                        double screen_g = 1.0;
+                        if (scr.enabled) {
+                            const double denom_w = sp->mic_xyz_m[ch][ax] - image_arr[ax];
+                            const double t_w = fabs(denom_w) > 1.0e-9
+                                ? simd_clamp((surfaces[f] - image_arr[ax]) / denom_w, 0.0, 1.0)
+                                : 0.5;
+                            const simd_double3 p_wall = img_v + t_w * (mic_v - img_v);
+                            screen_g = screen_lid_transmission(&scr, src_v, p_wall)
+                                     * screen_rim_transmission(&scr, src_v, p_wall)
+                                     * screen_lid_transmission(&scr, p_wall, mic_v)
+                                     * screen_belly_transmission(&scr, p_wall, mic_v);
+                        }
+                        const double pickup = pattern3(mic_ax, incident, directivity);
+                        const double radiation = pattern3(src_dir, emitted, source->cardioid);
+                        const double gain = screen_g * sp->air_density_kg_m3 * sqrt(1.0 - alpha)
+                                          * exp10(-0.05 * air * d) * pickup * radiation / (4.0 * M_PI * d);
+                        const double samples = (d / speed - sp->advance_seconds) * room->rate;
+                        append_image_tap(r, ch, z, max_delay, samples, gain);
+
+                        // Specular lid-to-wall early reflection (source -> inner lid -> wall f -> mic).
+                        if (scr.enabled && scr.refl_open > 1.0e-4 && h_src < -0.005) {
+                            const simd_double3 src_lid = src_v - (2.0 * h_src) * scr.n;
+                            const simd_double3 dir_lid = src_dir - (2.0 * simd_dot(src_dir, scr.n)) * scr.n;
+                            double lw_arr[3] = {src_lid.x, src_lid.y, src_lid.z};
+                            lw_arr[ax] = 2.0 * surfaces[f] - lw_arr[ax];
+                            const double denom_lw = sp->mic_xyz_m[ch][ax] - lw_arr[ax];
+                            if (fabs(denom_lw) > 1.0e-9) {
+                                const double t_lw = (surfaces[f] - lw_arr[ax]) / denom_lw;
+                                if (t_lw > 1.0e-4 && t_lw < 1.0 - 1.0e-4) {
+                                    const simd_double3 img_lw = load3(lw_arr);
+                                    const simd_double3 p_wall = img_lw + t_lw * (mic_v - img_lw);
+                                    const bool in_box =
+                                        (ax == 0 || (p_wall.x >= surfaces[0] && p_wall.x <= surfaces[1])) &&
+                                        (ax == 1 || (p_wall.y >= surfaces[2] && p_wall.y <= surfaces[3])) &&
+                                        (ax == 2 || (p_wall.z >= surfaces[4] && p_wall.z <= surfaces[5]));
+                                    const double h_wall = simd_dot(p_wall - scr.p0, scr.n);
+                                    if (in_box && h_wall < -0.005) {
+                                        const double t_l = (-h_src) / (-h_src - h_wall);
+                                        const simd_double3 p_lid = src_lid + t_l * (p_wall - src_lid);
+                                        const simd_double3 rel_l = p_lid - scr.p0;
+                                        const double w_lid = screen_footprint(&scr,
+                                                                              simd_dot(rel_l, scr.tx),
+                                                                              simd_dot(rel_l, scr.ty));
+                                        if (w_lid > 1.0e-3) {
+                                            const double rim_g = screen_rim_transmission(&scr, src_v, p_lid);
+                                            const double mic_leg_g = screen_lid_transmission(&scr, p_wall, mic_v)
+                                                                   * screen_belly_transmission(&scr, p_wall, mic_v);
+                                            const simd_double3 inc_lw = img_lw - mic_v;
+                                            const double d_lw = fmax(0.1, simd_length(inc_lw));
+                                            simd_double3 emit_lw = -inc_lw;
+                                            switch (ax) {
+                                            case 0: emit_lw.x = inc_lw.x; break;
+                                            case 1: emit_lw.y = inc_lw.y; break;
+                                            default: emit_lw.z = inc_lw.z; break;
+                                            }
+                                            const double pick_lw = pattern3(mic_ax, inc_lw, directivity);
+                                            const double rad_lw = pattern3(dir_lid, emit_lw, source->cardioid);
+                                            const double gain_lw = (w_lid * scr.refl_open * rim_g * mic_leg_g)
+                                                                 * sp->air_density_kg_m3 * sqrt(1.0 - alpha)
+                                                                 * exp10(-0.05 * air * d_lw) * pick_lw * rad_lw
+                                                                 / (4.0 * M_PI * d_lw);
+                                            const double samp_lw = (d_lw / speed - sp->advance_seconds) * room->rate;
+                                            append_image_tap(r, ch, z, max_delay, samp_lw, gain_lw);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+
+                if (sp->include_direct) {
+                    const simd_double3 incident = src_v - mic_v;
+                    const double d = fmax(0.1, simd_length(incident));
+                    const double screen_g = screen_lid_transmission(&scr, src_v, mic_v)
+                                          * screen_rim_transmission(&scr, src_v, mic_v);
                     const double pickup = pattern3(mic_ax, incident, directivity);
-                    const double radiation = pattern3(src_dir, emitted, source->cardioid);
-                    const double gain = sp->air_density_kg_m3 * sqrt(1.0 - alpha) * exp10(-0.05 * air * d)
+                    const double radiation = pattern3(src_dir, -incident, source->cardioid);
+                    const double gain = screen_g * sp->air_density_kg_m3 * exp10(-0.05 * air * d)
                                       * pickup * radiation / (4.0 * M_PI * d);
-                    const double s_floor = floor(samples);
-                    const double u = samples - s_floor;
-                    // Lagrange basis at nodes -1, 0, 1, 2 for a delay of s_floor + u: flat to -1.07 dB
-                    // at fs/4 (linear interpolation: -3.01 dB), unity and exact at u = 0.
-                    r->image[ch][z][f] = (ImageTap){(int)s_floor, {
-                        gain * (-u * (u - 1.0) * (u - 2.0) / 6.0),
-                        gain * ((u + 1.0) * (u - 1.0) * (u - 2.0) / 2.0),
-                        gain * (-(u + 1.0) * u * (u - 2.0) / 2.0),
-                        gain * ((u + 1.0) * u * (u - 1.0) / 6.0)}};
+                    append_image_tap(r, ch, z, max_delay, (d / speed - sp->advance_seconds) * room->rate, gain);
+
+                    if (scr.enabled && scr.refl_open > 1.0e-4 && h_src < -0.005) {
+                        const double h_mic = simd_dot(mic_v - scr.p0, scr.n);
+                        if (h_mic < -0.005) {
+                            const simd_double3 src_lid = src_v - (2.0 * h_src) * scr.n;
+                            const simd_double3 dir_lid = src_dir - (2.0 * simd_dot(src_dir, scr.n)) * scr.n;
+                            const double t_l = (-h_src) / (-h_src - h_mic);
+                            const simd_double3 p_lid = src_lid + t_l * (mic_v - src_lid);
+                            const simd_double3 rel_l = p_lid - scr.p0;
+                            const double w_lid = screen_footprint(&scr,
+                                                                  simd_dot(rel_l, scr.tx),
+                                                                  simd_dot(rel_l, scr.ty));
+                            if (w_lid > 1.0e-3) {
+                                const double rim_g = screen_rim_transmission(&scr, src_v, p_lid);
+                                const simd_double3 inc_l = src_lid - mic_v;
+                                const double d_l = fmax(0.1, simd_length(inc_l));
+                                const double pick_l = pattern3(mic_ax, inc_l, directivity);
+                                const double rad_l = pattern3(dir_lid, -inc_l, source->cardioid);
+                                const double gain_l = (w_lid * scr.refl_open * rim_g) * sp->air_density_kg_m3
+                                                    * exp10(-0.05 * air * d_l) * pick_l * rad_l / (4.0 * M_PI * d_l);
+                                append_image_tap(r, ch, z, max_delay, (d_l / speed - sp->advance_seconds) * room->rate, gain_l);
+                            }
+                        }
+                    }
                 }
             }
             // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alpha_mean);
@@ -375,7 +668,8 @@ static void step(Response *r, int cap, const double *in, double *pressure, int s
         double wet = simd_reduce_add(fma(dl0, df[0], fma(dl1, df[1], fma(dl2, df[2], dl3 * df[3]))));
         for (int z = 0; z < zones; ++z) {
             const float *history = r->history + z * cap;
-            for (int f = 0; f < r->paths; ++f) {
+            const int nt = r->tap_count[ch][z];
+            for (int f = 0; f < nt; ++f) {
                 const ImageTap t = r->image[ch][z][f];
                 const int d0 = t.delay - 1;  // newest node; >= 0 because delay >= 1
                 if (d0 > r->valid) continue;

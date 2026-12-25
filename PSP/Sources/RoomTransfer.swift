@@ -16,6 +16,49 @@ public struct AcousticEmitter: Equatable, Sendable {
     }
 }
 
+/// Optional 3D hinged screen / lid coupling near-field occlusion and specular reflection into geometrical room paths.
+public struct RoomScreen: Equatable, Sendable {
+    public enum HingeAxis: Int32, Equatable, Sendable {
+        case spineY = 0
+        case rearX = 1
+    }
+
+    public var hingeAxis: HingeAxis
+    public var widthX: Double
+    public var lengthY: Double
+    public var hingeX: Double
+    public var hingeY: Double
+    public var hingeZ: Double
+    public var originY: Double
+    public var openAngleDegrees: Double
+    public var reflectivity: Double
+    public var caseRimDepth: Double
+
+    public init(
+        hingeAxis: HingeAxis = .spineY,
+        widthX: Double,
+        lengthY: Double,
+        hingeX: Double = 0,
+        hingeY: Double = 0,
+        hingeZ: Double = 0.98,
+        originY: Double = 0,
+        openAngleDegrees: Double,
+        reflectivity: Double = 0.88,
+        caseRimDepth: Double = 0.18
+    ) {
+        self.hingeAxis = hingeAxis
+        self.widthX = widthX
+        self.lengthY = lengthY
+        self.hingeX = hingeX
+        self.hingeY = hingeY
+        self.hingeZ = hingeZ
+        self.originY = originY
+        self.openAngleDegrees = openAngleDegrees
+        self.reflectivity = reflectivity
+        self.caseRimDepth = caseRimDepth
+    }
+}
+
 public struct RoomDesign: Codable, Equatable, Sendable {
     public var enabled = false
     public var width = 7.0, length = 9.0, height = 3.6
@@ -105,6 +148,7 @@ public final class RoomTransfer: @unchecked Sendable {
     @discardableResult
     public func prepare(room: RoomDesign, floorCenter: SIMD3<Double> = .zero,
                         emitters: [AcousticEmitter], microphones: [AcousticEmitter],
+                        screen: RoomScreen? = nil,
                         direct: DirectPath = .freeField,
                         soundSpeed: Double = 343, airDensity: Double = 1.204) -> Bool {
         guard emitters.count == emitterCount, (1...Self.maxReceivers).contains(microphones.count) else { return false }
@@ -118,6 +162,19 @@ public final class RoomTransfer: @unchecked Sendable {
         case .external(let advance): g.advance_seconds = advance
         }
         g.num_mics = Int32(microphones.count)
+        if let screen {
+            g.screen.enabled = 1
+            g.screen.hinge_axis = screen.hingeAxis.rawValue
+            g.screen.width_x_m = screen.widthX
+            g.screen.length_y_m = screen.lengthY
+            g.screen.hinge_x_m = screen.hingeX
+            g.screen.hinge_y_m = screen.hingeY
+            g.screen.hinge_z_m = screen.hingeZ
+            g.screen.origin_y_m = screen.originY
+            g.screen.open_angle_deg = screen.openAngleDegrees
+            g.screen.reflectivity = screen.reflectivity
+            g.screen.case_rim_depth_m = screen.caseRimDepth
+        }
         withUnsafeMutableBytes(of: &g.emitters) { bytes in
             let buf = bytes.bindMemory(to: PSPAcousticEmitter.self)
             for (i, source) in emitters.enumerated() {

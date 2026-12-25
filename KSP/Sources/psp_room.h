@@ -8,6 +8,7 @@ extern "C" {
 
 #define PSP_ROOM_MAX_RECEIVERS 16
 #define PSP_ROOM_MAX_EMITTERS 32
+#define PSP_ROOM_SCREEN_NY 5
 
 typedef struct PSPRoom PSPRoom;
 typedef struct {
@@ -23,6 +24,26 @@ typedef struct {
     double cardioid;
 } PSPAcousticEmitter;
 
+/// Optional 3D hinged reflector/occluder screen (e.g. grand or upright lid + case rim)
+/// coupling instrument-nearfield geometry into geometrical room reflections and FDN ray injection.
+typedef struct {
+    double width_x_m;
+    double length_y_m;
+    double hinge_x_m;
+    double hinge_y_m;
+    double hinge_z_m;
+    double origin_y_m;
+    double open_angle_deg;      // 0 = closed .. 88 = wide open
+    double reflectivity;        // 0 = transparent .. 1+ = rigid lacquered wood
+    double case_rim_depth_m;    // >0 = horizontal case rim depth [m] below hinge_z_m
+    double row_span_lo[PSP_ROOM_SCREEN_NY];
+    double row_span_hi[PSP_ROOM_SCREEN_NY];
+    int32_t hinge_axis;         // 0 = spine Y (horizontal), 1 = rear top X (upright)
+    uint8_t enabled;            // 0 = no screen, non-zero = active
+    uint8_t has_custom_planform;
+    uint8_t _reserved[2];
+} PSPRoomScreen;
+
 typedef struct {
     double floor_center[3];            // m, Z up
     double speed_of_sound_m_s, air_density_kg_m3;
@@ -30,6 +51,7 @@ typedef struct {
     double mic_xyz_m[PSP_ROOM_MAX_RECEIVERS][3];
     double mic_axis[PSP_ROOM_MAX_RECEIVERS][3];
     PSPAcousticEmitter emitters[PSP_ROOM_MAX_EMITTERS];
+    PSPRoomScreen screen;
     int32_t num_mics;
     bool include_direct;               // false when direct sound is already present
 } PSPRoomGeometry;

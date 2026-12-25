@@ -642,20 +642,15 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     size_t const spec_elems = (size_t)(ZONES * M_MICS * N_BINS);
     double _Complex *H_dir  = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
     double _Complex *H_refl = (double _Complex *)calloc(spec_elems, sizeof(double _Complex));
-    double _Complex *A_base = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
-    double _Complex *A_zone = (double _Complex *)malloc((size_t)(N_PANELS * N_PANELS) * sizeof(double _Complex));
-    double _Complex *rhs_z  = (double _Complex *)malloc((size_t)N_PANELS * sizeof(double _Complex));
-    __LAPACK_int *ipiv      = (__LAPACK_int *)malloc((size_t)N_PANELS * sizeof(__LAPACK_int));
     double *fir_work        = (double *)malloc((size_t)N_FFT * sizeof(double));
     double *split_buf       = (double *)malloc((size_t)N_FFT * sizeof(double));
     double *unweight_buf    = (double *)malloc((size_t)N_FFT * sizeof(double));
 
-    if (!rad_quad || !H_dir || !H_refl || !A_base || !A_zone || !rhs_z || !ipiv || !fir_work || !split_buf || !unweight_buf) {
+    if (!rad_quad || !H_dir || !H_refl || !fir_work || !split_buf || !unweight_buf) {
         gl_quadrature_destroy(gl5);
         gl_quadrature_destroy(gl12);
         free(rad_quad);
         free(H_dir); free(H_refl);
-        free(A_base); free(A_zone); free(rhs_z); free(ipiv);
         free(fir_work); free(split_buf); free(unweight_buf);
         return false;
     }
@@ -843,7 +838,6 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     if (!near_pairs) {
         free(rad_quad);
         free(H_dir); free(H_refl);
-        free(A_base); free(A_zone); free(rhs_z); free(ipiv);
         free(fir_work); free(split_buf); free(unweight_buf);
         return false;
     }
@@ -1044,7 +1038,6 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         free(near_pairs);
         free(rad_quad);
         free(H_dir); free(H_refl);
-        free(A_base); free(A_zone); free(rhs_z); free(ipiv);
         free(fir_work); free(split_buf); free(unweight_buf);
         return false;
     }
@@ -1469,10 +1462,6 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     free(rad_quad);
     free(H_dir);
     free(H_refl);
-    free(A_base);
-    free(A_zone);
-    free(rhs_z);
-    free(ipiv);
     free(fir_work);
     free(split_buf);
     return true;

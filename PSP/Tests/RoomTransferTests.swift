@@ -115,4 +115,64 @@ import PSP
         let driftCents = abs(1200.0 * log2(bestF / f0))
         #expect(driftCents < 2.5, "Cathedral FDN pulled dipole C3 pitch by \(driftCents) cents")
     }
+
+    @Test func hingedLidOccludesClosedReflectionsAndProjectsOpenReflectionsIntoRoom() throws {
+        let emitter = AcousticEmitter(position: SIMD3(0.65, 0.85, 0.80))
+        let audienceMic = AcousticEmitter(position: SIMD3(2.10, 0.85, 1.18))
+        let spineMic = AcousticEmitter(position: SIMD3(-0.60, 0.85, 1.18))
+        let hall = RoomDesign.presets[3].design // Recital Hall (13 x 20 x 8 m)
+        let origin = SIMD3<Double>(0.75, 0.90, 0.0)
+
+        func renderHall(angleDegrees: Double, mic: AcousticEmitter) throws -> [Double] {
+            let processor = try #require(RoomTransfer(sampleRate: 48_000, emitterCount: 1))
+            let lid = RoomScreen(
+                hingeAxis: .spineY,
+                widthX: 1.50,
+                lengthY: 2.00,
+                hingeX: 0.0,
+                hingeZ: 0.98,
+                originY: -0.02,
+                openAngleDegrees: angleDegrees,
+                reflectivity: 0.90,
+                caseRimDepth: 0.18
+            )
+            try #require(processor.prepare(
+                room: hall,
+                floorCenter: origin,
+                emitters: [emitter],
+                microphones: [mic],
+                screen: lid,
+                direct: .external(advanceSeconds: 0.0),
+                soundSpeed: 343.0,
+                airDensity: 1.204
+            ))
+            var input = [Double](repeating: 0, count: 8192)
+            input[0] = 1.0
+            var output = [Double](repeating: 0, count: 8192)
+            input.withUnsafeBufferPointer { src in
+                output.withUnsafeMutableBufferPointer { dst in
+                    processor.render(acceleration: src, pressure: dst, frames: 8192, channels: 1, stride: 8192)
+                }
+            }
+            return output
+        }
+
+        let closed = try renderHall(angleDegrees: 0.0, mic: audienceMic)
+        let openAudience = try renderHall(angleDegrees: 42.0, mic: audienceMic)
+        let openSpine = try renderHall(angleDegrees: 42.0, mic: spineMic)
+
+        // Nearest boundary is the floor (z = 0): no direct or lid-direct leak before it (~340 samples).
+        #expect(closed.prefix(240).allSatisfy { $0 == 0.0 })
+        #expect(openAudience.prefix(240).allSatisfy { $0 == 0.0 })
+
+        // Beyond the immediate stage-floor bounce (sample >= 450), opening the lid to 42 deg un-occludes
+        // ceiling/wall paths, adds specular lid-to-wall reflections, and projects toward +X over -X.
+        let hallClosed = closed.dropFirst(450).reduce(0.0) { $0 + $1 * $1 }
+        let hallOpenAudience = openAudience.dropFirst(450).reduce(0.0) { $0 + $1 * $1 }
+        let hallOpenSpine = openSpine.dropFirst(450).reduce(0.0) { $0 + $1 * $1 }
+
+        #expect(hallClosed > 0.0)
+        #expect(hallOpenAudience > 4.0 * hallClosed)
+        #expect(hallOpenAudience > 1.35 * hallOpenSpine)
+    }
 }
