@@ -1041,6 +1041,12 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
         ? bem->si.baffle_radius_m
         : sqrt(fmax(2.5e-3, total_lid_area) / M_PI);
     const double omega_baffle = c0 / (0.40 * a_sb);
+    const bool has_louver_enclosure = (bem->si.hinge_axis == PSP_BEM_HINGE_LOUVER_X) &&
+                                      (bem->si.case_rim_depth_m > 0.005);
+    const double louver_closed_w = has_louver_enclosure
+        ? (cospi(clampd(angle_deg * 1.75, 0.8, 84.0) / 180.0) * clampd(bem->si.reflectivity, 0.0, 1.0))
+        : 0.0;
+    const double omega_swell = 2.0 * M_PI * 520.0;
 
     const double f_nyq = 0.5 * fs;
     const double f_aa_lo = 0.85 * f_nyq;
@@ -1130,7 +1136,10 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
                 double _Complex const s_lap = sigma_lap + I * omega;
                 double _Complex const k_c = k_real - I * k_imag_neg;
                 double _Complex const baffle_tf = has_open_back_baffle ? (s_lap / (s_lap + omega_baffle)) : 1.0;
-                double _Complex const phase_advance = aa_win * baffle_tf * cexp(s_lap * t_pre_offset);
+                double _Complex const swell_tf = (louver_closed_w > 1.0e-5)
+                    ? ((1.0 - louver_closed_w) + louver_closed_w * (0.52 * omega_swell / (s_lap + omega_swell)))
+                    : 1.0;
+                double _Complex const phase_advance = aa_win * baffle_tf * swell_tf * cexp(s_lap * t_pre_offset);
 
                 simd_double4 const kr_v  = (simd_double4)k_real;
                 simd_double4 const nkr_v = (simd_double4)(-k_real);
