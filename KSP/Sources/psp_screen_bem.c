@@ -334,11 +334,13 @@ static double build_lid_panels(const PSPScreenBEM *bem,
 
     /* Closed lid (0 deg) rests on felt/music-desk rail (~0.8 deg front clearance) */
     const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
-    const double eff_deg = fmax(0.8, angle_deg);
+    const int32_t axis = bem->si.hinge_axis;
+    const double eff_deg = (axis == PSP_BEM_HINGE_LOUVER_X)
+        ? clampd(angle_deg * 1.75, 0.8, 84.0)
+        : fmax(0.8, angle_deg);
     double sin_t, cos_t;
     sincospi(eff_deg / 180.0, &sin_t, &cos_t);
 
-    const int32_t axis = bem->si.hinge_axis;
     /* +n = outer/shadow side, -n = inner reflective face */
     simd_double3 lid_tx, lid_ty, lid_n;
     if (axis == PSP_BEM_HINGE_REAR_X) {
@@ -349,13 +351,20 @@ static double build_lid_panels(const PSPScreenBEM *bem,
         lid_tx = (simd_double3){ cos_t, -sin_t, 0.0};
         lid_ty = (simd_double3){ 0.0,    0.0,   1.0};
         lid_n  = (simd_double3){-sin_t, -cos_t, 0.0};
+    } else if (axis == PSP_BEM_HINGE_LOUVER_X) {
+        lid_tx = (simd_double3){1.0,  0.0,    0.0};
+        lid_ty = (simd_double3){0.0, -sin_t,  cos_t};
+        lid_n  = (simd_double3){0.0, -cos_t, -sin_t};
     } else {
         lid_tx = (simd_double3){ cos_t, 0.0, sin_t};
         lid_ty = (simd_double3){ 0.0,   1.0, 0.0};
         lid_n  = (simd_double3){-sin_t, 0.0, cos_t};
     }
 
-    const double lid_ay = ly / (double)NY;
+    const double row_step = ly / (double)NY;
+    const double lid_ay = (axis == PSP_BEM_HINGE_LOUVER_X)
+        ? (row_step - smoothstep_d(1.5, 8.0, angle_deg) * (row_step - fmin(row_step, 0.096)))
+        : row_step;
     /* Hardwood lacquered lid (~20 mm maple/mahogany, areal mass ~18 kg/m^2) low-bass mass-law compliance */
     const double lid_compliance = rho0 / 18.0;
 
@@ -370,7 +379,7 @@ static double build_lid_panels(const PSPScreenBEM *bem,
          * square panels (ax == ay) and scales as sqrt(2 * ax * ay / (ax^2 + ay^2)) for elongated strips. */
         const double aspect_scale = sqrt((2.0 * lid_ax * lid_ay) / (lid_ax * lid_ax + lid_ay * lid_ay));
         const double lid_a_eq = sqrt(lid_area / M_PI) * aspect_scale;
-        const double v_local = ((double)iy + 0.5) * lid_ay;
+        const double v_local = ((double)iy + 0.5) * row_step;
 
         for (int32_t ix = 0; ix < NX; ix++) {
             double const u_s = u_lo + ((double)ix + 0.5) * lid_ax;
@@ -385,6 +394,12 @@ static double build_lid_panels(const PSPScreenBEM *bem,
                 pos = (simd_double3){
                     bem->si.hinge_x_m + u_s * cos_t,
                     bem->si.hinge_y_m - u_s * sin_t,
+                    bem->si.hinge_z_m + v_local
+                };
+            } else if (axis == PSP_BEM_HINGE_LOUVER_X) {
+                pos = (simd_double3){
+                    bem->si.hinge_x_m + u_s,
+                    bem->si.hinge_y_m,
                     bem->si.hinge_z_m + v_local
                 };
             } else {
@@ -418,7 +433,8 @@ static double build_lid_panels(const PSPScreenBEM *bem,
 static double compute_rim_lip_detour(const PSPScreenBEM *bem,
                                      simd_double3 vz,
                                      simd_double3 vm) {
-    if (bem->si.hinge_axis == PSP_BEM_HINGE_FRONT_Z) return 0.0;
+    if (bem->si.hinge_axis == PSP_BEM_HINGE_FRONT_Z ||
+        bem->si.hinge_axis == PSP_BEM_HINGE_LOUVER_X) return 0.0;
     if (bem->si.case_rim_depth_m <= 0.005) return 0.0;
     double const z_rim = bem->si.hinge_z_m;
     if (vz.z >= z_rim - 0.01) return 0.0;

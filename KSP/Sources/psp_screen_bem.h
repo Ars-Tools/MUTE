@@ -27,9 +27,10 @@ extern "C" {
 #define PSP_BEM_NUM_PANELS (PSP_BEM_SCREEN_NX * PSP_BEM_SCREEN_NY)
 
 typedef enum {
-    PSP_BEM_HINGE_SPINE_Y = 0, ///< Horizontal grand lid hinged along spine Y at (hinge_x_m, y, hinge_z_m), opening across +X/+Z
-    PSP_BEM_HINGE_REAR_X  = 1, ///< Rear X-hinged lid at (x, hinge_y_m, hinge_z_m), opening toward -Y/+Z (upright top or square table)
-    PSP_BEM_HINGE_FRONT_Z = 2  ///< Vertical wing door hinged along Z at (hinge_x_m, hinge_y_m, z), opening forward toward +X/-Y
+    PSP_BEM_HINGE_SPINE_Y  = 0, ///< Horizontal grand lid hinged along spine Y at (hinge_x_m, y, hinge_z_m), opening across +X/+Z
+    PSP_BEM_HINGE_REAR_X   = 1, ///< Rear X-hinged lid at (x, hinge_y_m, hinge_z_m), opening toward -Y/+Z (upright top or square table)
+    PSP_BEM_HINGE_FRONT_Z  = 2, ///< Vertical wing door hinged along Z at (hinge_x_m, hinge_y_m, z), opening forward toward +X/-Y
+    PSP_BEM_HINGE_LOUVER_X = 3  ///< Venetian-swell horizontal louver slats in (x, hinge_y_m, hinge_z_m + v), each tilting in-place around X
 } PSPBEMHingeAxis;
 
 /// Instrument-agnostic SI acoustic & geometric parameters for 3D open-space BEM diffraction/reflection

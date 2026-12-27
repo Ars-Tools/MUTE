@@ -117,6 +117,7 @@ typedef struct {
     double span_lo[PSP_ROOM_SCREEN_NY];
     double span_hi[PSP_ROOM_SCREEN_NY];
     simd_double3 p0, tx, ty, n; // +n = outer shadow face, -n = inner reflective face
+    simd_double3 slat_n;        // Individual slat normal for axis == 3 (Venetian-swell louvers)
 } Screen3D;
 
 static bool validate_screen(const PSPRoomScreen *s) {
@@ -148,10 +149,12 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
     out.x0_box = s->hinge_x_m;
     out.y0_box = (s->hinge_axis == 1) ? (s->hinge_y_m - out.ly) : s->origin_y_m;
     out.z_rim = s->hinge_z_m;
-    out.rim_depth = (s->hinge_axis == 2) ? 0.0 : fmax(0.0, s->case_rim_depth_m);
+    out.rim_depth = (s->hinge_axis == 2 || s->hinge_axis == 3) ? 0.0 : fmax(0.0, s->case_rim_depth_m);
 
     const double angle_deg = simd_clamp(s->open_angle_deg, 0.0, 88.0);
-    const double eff_deg = fmax(0.8, angle_deg);
+    const double eff_deg = (s->hinge_axis == 3)
+        ? simd_clamp(angle_deg * 1.75, 0.8, 84.0)
+        : fmax(0.8, angle_deg);
     double sin_t = 0.0, cos_t = 1.0;
     sincospi(eff_deg / 180.0, &sin_t, &cos_t);
 
@@ -166,16 +169,26 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
         out.tx = (simd_double3){1.0, 0.0, 0.0};
         out.ty = (simd_double3){0.0, -cos_t, sin_t};
         out.n  = (simd_double3){0.0, sin_t, cos_t};
+        out.slat_n = out.n;
     } else if (out.axis == 2) {
         out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
         out.tx = (simd_double3){ cos_t, -sin_t, 0.0};
         out.ty = (simd_double3){ 0.0,    0.0,   1.0};
         out.n  = (simd_double3){-sin_t, -cos_t, 0.0};
+        out.slat_n = out.n;
+    } else if (out.axis == 3) {
+        // Stationary vertical Giraffe frame at y = hinge_y_m filled with horizontal Venetian-swell slats.
+        out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
+        out.tx = (simd_double3){1.0,  0.0, 0.0};
+        out.ty = (simd_double3){0.0,  0.0, 1.0};
+        out.n  = (simd_double3){0.0, -1.0, 0.0};
+        out.slat_n = (simd_double3){0.0, -cos_t, -sin_t};
     } else {
         out.p0 = (simd_double3){s->hinge_x_m, s->origin_y_m, s->hinge_z_m};
         out.tx = (simd_double3){cos_t, 0.0, sin_t};
         out.ty = (simd_double3){0.0, 1.0, 0.0};
         out.n  = (simd_double3){-sin_t, 0.0, cos_t};
+        out.slat_n = out.n;
     }
     for (int i = 0; i < PSP_ROOM_SCREEN_NY; ++i) {
         const double lo = out.has_custom_planform ? simd_clamp(s->row_span_lo[i], 0.0, 0.92) : 0.0;
@@ -204,6 +217,13 @@ static inline double screen_footprint(const Screen3D *s, double u, double v) {
     return wu * wv;
 }
 
+static inline double louver_closure(const Screen3D *s, simd_double3 ray_vec) {
+    if (s->axis != 3) return 1.0;
+    const double ay = fabs(ray_vec.y);
+    if (ay <= 1.0e-9) return 1.0;
+    return simd_clamp(fabs(simd_dot(ray_vec, s->slat_n)) / fmax(0.12 * simd_length(ray_vec), ay), 0.0, 1.0);
+}
+
 static inline double screen_lid_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
     if (!s->enabled) return 1.0;
     const simd_double3 ab = b - a;
@@ -212,7 +232,7 @@ static inline double screen_lid_transmission(const Screen3D *s, simd_double3 a, 
     const double t = simd_dot(s->p0 - a, s->n) / denom;
     if (!(t > 1.0e-4 && t < 1.0 - 1.0e-4)) return 1.0;
     const simd_double3 rel = a + t * ab - s->p0;
-    const double w = screen_footprint(s, simd_dot(rel, s->tx), simd_dot(rel, s->ty));
+    const double w = screen_footprint(s, simd_dot(rel, s->tx), simd_dot(rel, s->ty)) * louver_closure(s, ab);
     return 1.0 - w * (1.0 - s->tau_panel);
 }
 
@@ -446,14 +466,17 @@ bool psp_room_prepare(PSPRoom *room, const PSPRoomParams *p, const PSPRoomGeomet
                             w_lid = screen_footprint(&scr, simd_dot(rel, scr.tx), simd_dot(rel, scr.ty));
                         }
                     }
-                    if (w_lid > 1.0e-3 && h_src < -0.005 && dn > 0.0 && scr.refl_open > 1.0e-4) {
+                    const double w_eff = w_lid * louver_closure(&scr, u_v);
+                    const simd_double3 n_ref = (scr.axis == 3) ? scr.slat_n : scr.n;
+                    const double dn_ref = simd_dot(u_v, n_ref);
+                    if (w_eff > 1.0e-3 && h_src < -0.005 && dn > 0.0 && dn_ref > 0.0 && scr.refl_open > 1.0e-4) {
                         const simd_double3 p_lid = src_v + t_lid * u_v;
                         const double rim_g = screen_rim_transmission(&scr, src_v, p_lid);
-                        const double g_refl = w_lid * scr.refl_open * rim_g;
-                        const double g_thru = ((1.0 - w_lid) + w_lid * (1.0 - scr.open_gate) * scr.tau_panel) * rim_g;
+                        const double g_refl = w_eff * scr.refl_open * rim_g;
+                        const double g_thru = ((1.0 - w_eff) + w_eff * (1.0 - scr.open_gate) * scr.tau_panel) * rim_g;
                         screen_gain = simd_length((simd_double2){g_refl, g_thru});
                         if (g_refl >= g_thru) {
-                            const simd_double3 u_refl = u_v - (2.0 * dn) * scr.n;
+                            const simd_double3 u_refl = u_v - (2.0 * dn_ref) * n_ref;
                             int face_refl = hit_face;
                             const double d_after = ray_wall_hit(p_lid, u_refl, surfaces, fallback_d, &face_refl);
                             d_wall = t_lid + d_after;

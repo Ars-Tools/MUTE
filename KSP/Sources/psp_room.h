@@ -38,7 +38,7 @@ typedef struct {
     double case_rim_depth_m;    // >0 = horizontal case rim depth [m] below hinge_z_m
     double row_span_lo[PSP_ROOM_SCREEN_NY];
     double row_span_hi[PSP_ROOM_SCREEN_NY];
-    int32_t hinge_axis;         // 0 = spine Y (horizontal), 1 = rear X (upright / square), 2 = front Z (upright grand)
+    int32_t hinge_axis;         // 0 = spine Y (horizontal), 1 = rear X (upright / square), 2 = front Z, 3 = louver X
     uint8_t enabled;            // 0 = no screen, non-zero = active
     uint8_t has_custom_planform;
     uint8_t _reserved[2];
