@@ -142,19 +142,26 @@ extension Solver.LU {
                B: UnsafePointer<Complex128>, ld ldB: Optional<Int> = .none,
                X: UnsafeMutablePointer<Complex128>, ld ldX: Optional<Int> = .none) throws {
         if B != X {
-            vDSP_mmovD(B.pointer(to: \.rawValue.r).unsafelyUnwrapped, .init(mutating: X.pointer(to: \.rawValue.r).unsafelyUnwrapped),
-                       2 * .init(count), .init(nrhs),
-                       2 * .init(ldB ?? count), 2 * .init(ldX ?? count))
+            B.withMemoryRebound(to: Float64.self, capacity: 2 * (ldB ?? count) * nrhs) { bPtr in
+                X.withMemoryRebound(to: Float64.self, capacity: 2 * (ldX ?? count) * nrhs) { xPtr in
+                    vDSP_mmovD(bPtr, xPtr,
+                               2 * .init(count), .init(nrhs),
+                               2 * .init(ldB ?? count), 2 * .init(ldX ?? count))
+                }
+            }
         } else {
             assert(ldB ?? count == ldX ?? count)
         }
-        switch getrs(count, nrhs,
-                     memory.start.assumingMemoryBound(to: Complex128.RawValue.self), stride, .N,
-                     ipivot,
-                     .init(mutating: X.pointer(to: \.rawValue).unsafelyUnwrapped), ldX ?? count) {
+        let info = X.withMemoryRebound(to: Complex128.RawValue.self, capacity: (ldX ?? count) * nrhs) { xPtr in
+            getrs(count, nrhs,
+                  memory.start.assumingMemoryBound(to: Complex128.RawValue.self), stride, .N,
+                  ipivot,
+                  xPtr, ldX ?? count)
+        }
+        switch info {
         case.zero:
             break
-        case let info:
+        default:
             throw (0 < info ? .singularMatrix(at: info) : .invalidArgument(at: -info)) as Error
         }
     }

@@ -27,12 +27,6 @@ extension BEM {
         @usableFromInline let elements: Elements
         @usableFromInline let solver: Solver
     }
-    public struct Indirect2D<Elements: RandomAccessCollection & Sendable>: Sendable where Elements.Element == any Geometry2D.Edge, Elements.Index: Strideable, Elements.Index == Int {
-        @usableFromInline let quadrature​​Orders: Dictionary<Int, Array<SIMD2<Float64>>>
-        @usableFromInline let elements: Elements
-        @usableFromInline let number: Float64
-        @usableFromInline let solver: Solver.Choice
-    }
 }
 extension BEM {
     @inlinable

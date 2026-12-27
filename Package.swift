@@ -201,6 +201,7 @@ let package = Package(
 			dependencies: [
                 "DSP", 
                 "ESP",
+                "KSP",
                 .product(name: "MUSE.Algorithms", package: "MUSE"),
                 .product(name: "MUCE.Signal", package: "MUCE"),
             ],
@@ -282,8 +283,11 @@ let package = Package(
             dependencies: [
                 "DSP",
                 "ESP",
+                "FSP",
                 "KSP",
+                .product(name: "MUSE.Primitives", package: "MUSE"),
                 .product(name: "MUSE.Essentials", package: "MUSE"),
+                .product(name: "MUSE.Special", package: "MUSE"),
                 .product(name: "MUCE.Auxiliary", package: "MUCE"),
             ],
             path: "PSP/Sources",
@@ -295,7 +299,11 @@ let package = Package(
         ),
         .testTarget(
             name: "PSPTests",
-            dependencies: ["PSP"],
+            dependencies: [
+                "PSP",
+                .product(name: "MUSE.Primitives", package: "MUSE"),
+                .product(name: "MUSE.Special", package: "MUSE"),
+            ],
             path: "PSP/Tests",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),

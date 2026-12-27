@@ -126,6 +126,19 @@ bool psp_screen_bem_init(PSPScreenBEM *bem,
                          const double (*zone_centers_xyz_m)[3],
                          double fs_out);
 
+/// Load externally synthesized causal FIR pairs `(h_dir, h_refl)` of shape `[num_zones][num_mics][fir_len]`
+/// (row-major: `((z * num_mics + m) * fir_len + n)`) into the zero-latency 64-tap head + 128-pt overlap-save
+/// FDL partitioned convolver. `fir_len` must be a power of two in `[64, PSP_BEM_MAX_FIR_LEN]`.
+bool psp_screen_bem_load_firs(PSPScreenBEM *bem,
+                              int32_t num_zones,
+                              int32_t num_mics,
+                              int32_t fir_len,
+                              double fs_out,
+                              double reflectivity,
+                              double brightness,
+                              const double *h_dir,
+                              const double *h_refl);
+
 /// Clone a solved `PSPScreenBEM` into a second double-buffer slot with independent FFT & partition storage
 bool psp_screen_bem_clone_slot(const PSPScreenBEM *src, PSPScreenBEM *dst);
 

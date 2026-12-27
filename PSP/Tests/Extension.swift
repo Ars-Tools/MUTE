@@ -15,7 +15,7 @@ struct ExtensionTestCases {
         let result = Array<Float64>(unsafeUninitializedCapacity: query.count) { memory, length in
             DispatchQueue.parallel(for: memory.count) {
                 memory[$0] = j0(query[$0])
-                Thread.sleep(forTimeInterval: 1)
+                Thread.sleep(forTimeInterval: 0.01)
             }
             length = memory.count
         }

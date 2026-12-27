@@ -1555,6 +1555,132 @@ bool psp_screen_bem_init(PSPScreenBEM *bem,
     return true;
 }
 
+bool psp_screen_bem_load_firs(PSPScreenBEM *bem,
+                              int32_t num_zones,
+                              int32_t num_mics,
+                              int32_t fir_len,
+                              double fs_out,
+                              double reflectivity,
+                              double brightness,
+                              const double *h_dir,
+                              const double *h_refl) {
+    if (!bem || !h_dir || !h_refl) return false;
+    if (fir_len < PSP_BEM_PART_LEN || fir_len > PSP_BEM_MAX_FIR_LEN || (fir_len & (fir_len - 1)) != 0) {
+        return false;
+    }
+
+    const int32_t ZONES = clamp_zones(num_zones);
+    const int32_t MICS  = clamp_mics(num_mics);
+    const double fs     = (fs_out > 8000.0) ? fs_out : 48000.0;
+    const int32_t N_FFT = fir_len;
+    const int32_t NUM_PARTS = N_FFT / PSP_BEM_PART_LEN;
+    const int32_t P_TAIL = NUM_PARTS - 1;
+    vDSP_Length log2n = 0;
+    while ((1 << log2n) < N_FFT) log2n++;
+
+    bem->num_zones = ZONES;
+    bem->si.num_mics = MICS;
+    bem->fs_out = fs;
+    bem->si.reflectivity = clampd(reflectivity, 0.0, 1.2);
+    bem->si.surface_brightness = clampd(brightness, 0.0, 1.0);
+    bem->refl_cur = bem->si.reflectivity;
+    bem->refl_step = 0.0;
+    double const fc = 1800.0 + 14000.0 * bem->si.surface_brightness;
+    bem->refl_lp_coeff = 1.0 - exp(-2.0 * M_PI * fc / fs);
+
+    bem->fir_len = N_FFT;
+    bem->num_parts = NUM_PARTS;
+
+    if (!bem->fft_setup || bem->fft_log2n != log2n) {
+        if (bem->fft_setup) vDSP_destroy_fftsetupD(bem->fft_setup);
+        bem->fft_setup = vDSP_create_fftsetupD(log2n, kFFTRadix2);
+        bem->fft_log2n = log2n;
+    }
+    if (!bem->part_fft_setup) {
+        bem->part_fft_setup = vDSP_create_fftsetupD(7, kFFTRadix2);
+    }
+    if (!bem->fft_setup || !bem->part_fft_setup) return false;
+
+    size_t const active_elems = (P_TAIL > 0) ? ((size_t)MICS * (size_t)P_TAIL * (size_t)ZONES * 2u) : 1u;
+    size_t const spec_elems   = active_elems * (size_t)(2 * PSP_BEM_PART_LEN);
+
+    if (bem->tail_spec_elems < spec_elems) {
+        free(bem->tail_spec);
+        bem->tail_spec = (double *)calloc(spec_elems, sizeof(double));
+        bem->tail_spec_elems = bem->tail_spec ? spec_elems : 0;
+    } else if (bem->tail_spec) {
+        memset(bem->tail_spec, 0, spec_elems * sizeof(double));
+    }
+    if (bem->tail_active_elems < active_elems) {
+        free(bem->tail_active);
+        bem->tail_active = (uint8_t *)calloc(active_elems, sizeof(uint8_t));
+        bem->tail_active_elems = bem->tail_active ? active_elems : 0;
+    } else if (bem->tail_active) {
+        memset(bem->tail_active, 0, active_elems * sizeof(uint8_t));
+    }
+    if (!bem->tail_spec || !bem->tail_active) return false;
+
+    memset(bem->fir_direct_rev, 0, sizeof(bem->fir_direct_rev));
+    memset(bem->fir_refl_rev, 0, sizeof(bem->fir_refl_rev));
+    memset(bem->head_dir_rev, 0, sizeof(bem->head_dir_rev));
+    memset(bem->head_refl_rev, 0, sizeof(bem->head_refl_rev));
+    memset(bem->dir_offset, 0, sizeof(bem->dir_offset));
+    memset(bem->dir_len, 0, sizeof(bem->dir_len));
+    memset(bem->refl_offset, 0, sizeof(bem->refl_offset));
+    memset(bem->refl_len, 0, sizeof(bem->refl_len));
+
+    double g_pad[2 * PSP_BEM_PART_LEN] __attribute__((aligned(16)));
+    double const part_prescale = 0.25 / (double)(2 * PSP_BEM_PART_LEN);
+
+    for (int32_t z = 0; z < ZONES; z++) {
+        for (int32_t ch = 0; ch < MICS; ch++) {
+            for (int kind = 0; kind < 2; kind++) {
+                const double *src = ((kind == 0) ? h_dir : h_refl)
+                    + ((size_t)z * (size_t)MICS + (size_t)ch) * (size_t)N_FFT;
+
+                double *diag_rev = (kind == 0) ? bem->fir_direct_rev[z][ch] : bem->fir_refl_rev[z][ch];
+                int32_t const n_diag = (N_FFT < PSP_BEM_FIR_LEN) ? N_FFT : PSP_BEM_FIR_LEN;
+                memcpy(diag_rev + (PSP_BEM_FIR_LEN - n_diag), src, (size_t)n_diag * sizeof(double));
+                vDSP_vrvrsD(diag_rev + (PSP_BEM_FIR_LEN - n_diag), 1, (vDSP_Length)n_diag);
+
+                double *head_rev = (kind == 0) ? bem->head_dir_rev[z][ch] : bem->head_refl_rev[z][ch];
+                memcpy(head_rev, src, PSP_BEM_PART_LEN * sizeof(double));
+                vDSP_vrvrsD(head_rev, 1, PSP_BEM_PART_LEN);
+                if (kind == 0) {
+                    compute_fir_support(head_rev, PSP_BEM_PART_LEN, &bem->dir_offset[z][ch], &bem->dir_len[z][ch]);
+                } else {
+                    compute_fir_support(head_rev, PSP_BEM_PART_LEN, &bem->refl_offset[z][ch], &bem->refl_len[z][ch]);
+                }
+
+                for (int32_t pt = 0; pt < P_TAIL; pt++) {
+                    const double *slice = src + (size_t)(pt + 1) * PSP_BEM_PART_LEN;
+                    double part_max = 0.0;
+                    vDSP_maxmgvD(slice, 1, &part_max, PSP_BEM_PART_LEN);
+
+                    size_t const slot_idx =
+                        (((size_t)ch * (size_t)P_TAIL + (size_t)pt) * (size_t)ZONES + (size_t)z) * 2u + (size_t)kind;
+                    double *h_re = bem->tail_spec + slot_idx * (size_t)(2 * PSP_BEM_PART_LEN);
+                    double *h_im = h_re + PSP_BEM_PART_LEN;
+
+                    if (part_max == 0.0) {
+                        bem->tail_active[slot_idx] = 0;
+                        memset(h_re, 0, (size_t)(2 * PSP_BEM_PART_LEN) * sizeof(double));
+                    } else {
+                        bem->tail_active[slot_idx] = 1;
+                        memcpy(g_pad, slice, PSP_BEM_PART_LEN * sizeof(double));
+                        memset(g_pad + PSP_BEM_PART_LEN, 0, PSP_BEM_PART_LEN * sizeof(double));
+                        DSPDoubleSplitComplex h_sp = {h_re, h_im};
+                        vDSP_ctozD((const DSPDoubleComplex *)g_pad, 2, &h_sp, 1, PSP_BEM_PART_LEN);
+                        vDSP_fft_zripD(bem->part_fft_setup, &h_sp, 1, 7, kFFTDirection_Forward);
+                        vDSP_vsmulD(h_re, 1, &part_prescale, h_re, 1, 2 * PSP_BEM_PART_LEN);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool psp_screen_bem_clone_slot(const PSPScreenBEM *src, PSPScreenBEM *dst) {
     if (!src || !dst) return false;
     *dst = *src;

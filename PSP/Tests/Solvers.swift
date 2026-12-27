@@ -158,10 +158,10 @@ struct SolverTestCases {
             .init(0, 0, 0, 1)
         )
         let Ai = matrix_double4x4(
-            .init(1, 0, 0, 0),
-            .init(0, 2, 0, 0),
-            .init(0, 0, 3, 0),
-            .init(0, 0, 0, 4)
+            .init( 0, -1,  0,  0),
+            .init( 1,  0,  0,  0),
+            .init( 0,  0,  0, -2),
+            .init( 0,  0,  2,  0)
         )
         let br = .random(in: -1 ... 1) as SIMD4<Float64>
         let bi = .random(in: -1 ... 1) as SIMD4<Float64>
@@ -176,7 +176,7 @@ struct SolverTestCases {
         }))
         let result = try solver.solve(nrhs: 1, B: (0..<4).map { .init(real: br[$0], imag: bi[$0]) })
         let expect = (0..<4).map { Complex128(real: xr[$0], imag: xi[$0]) }
-        #expect(zip(expect, result).lazy.map(-).map(\.magnitudeSquared).allSatisfy { $0 < .ulpOfOne })
+        #expect(zip(expect, result).lazy.map(-).map(\.magnitudeSquared).allSatisfy { $0 < 1e-26 })
     }
     @Test
     func ldltMultiply() throws {
@@ -187,10 +187,10 @@ struct SolverTestCases {
             .init(0, 0, 0, 1)
         )
         let Ai = matrix_double4x4(
-            .init(1, 0, 0, 0),
-            .init(0, 2, 0, 0),
-            .init(0, 0, 3, 0),
-            .init(0, 0, 0, 4)
+            .init( 0, -1,  0,  0),
+            .init( 1,  0,  0,  0),
+            .init( 0,  0,  0, -2),
+            .init( 0,  0,  2,  0)
         )
         let xr = .random(in: -1 ... 1) as SIMD4<Float64>
         let xi = .random(in: -1 ... 1) as SIMD4<Float64>
@@ -203,6 +203,6 @@ struct SolverTestCases {
         }))
         let result = solver.multiply(X: (0..<4).map { .init(real: xr[$0], imag: xi[$0]) })
         let expect = (0..<4).map { Complex128(real: yr[$0], imag: yi[$0]) }
-        #expect(zip(expect, result).lazy.map(-).map(\.magnitudeSquared).allSatisfy { $0 < .ulpOfOne })
+        #expect(zip(expect, result).lazy.map(-).map(\.magnitudeSquared).allSatisfy { $0 < 1e-26 })
     }
 }

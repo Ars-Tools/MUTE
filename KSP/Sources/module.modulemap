@@ -27,16 +27,23 @@ module KSP {
     header "mix.h"
     header "var.h"
     header "ctf.h"
+    header "ksp_mimo_convolver.h"
+    header "ksp_modal_bank.h"
 	export *
 }
 module Acoustica {
     header "gl_quadrature.h"
     header "bem.h"
+    header "psp_direct_bem.h"
+    header "psp_fem_helmholtz.h"
+    header "psp_sparse_eigs.h"
     header "psp_stiff_string.h"
     textual header "psp_stiff_string_contact.h"
     header "psp_plate_fem.h"
+    header "psp_plate_general.h"
     header "psp_screen_bem.h"
     header "psp_room.h"
+    header "psp_ga_fdn.h"
     export *
 }
 //module ComplexSolvers {
