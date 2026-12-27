@@ -28,7 +28,8 @@ extern "C" {
 
 typedef enum {
     PSP_BEM_HINGE_SPINE_Y = 0, ///< Horizontal grand lid hinged along spine Y at (hinge_x_m, y, hinge_z_m), opening across +X/+Z
-    PSP_BEM_HINGE_REAR_X  = 1  ///< Vertical upright top lid hinged along rear X at (x, hinge_y_m, hinge_z_m), opening toward -Y/+Z
+    PSP_BEM_HINGE_REAR_X  = 1, ///< Rear X-hinged lid at (x, hinge_y_m, hinge_z_m), opening toward -Y/+Z (upright top or square table)
+    PSP_BEM_HINGE_FRONT_Z = 2  ///< Vertical wing door hinged along Z at (hinge_x_m, hinge_y_m, z), opening forward toward +X/-Y
 } PSPBEMHingeAxis;
 
 /// Instrument-agnostic SI acoustic & geometric parameters for 3D open-space BEM diffraction/reflection
@@ -52,7 +53,7 @@ typedef struct {
     double case_rim_depth_m;
 
     /* Optional 3D hinge axis, world origin offsets, soundboard baffle radius, and curved/tapered lateral spans */
-    int32_t hinge_axis;                     ///< `PSPBEMHingeAxis` (0 = spine Y [default], 1 = rear top X)
+    int32_t hinge_axis;                     ///< `PSPBEMHingeAxis` (0 = spine Y [default], 1 = rear X, 2 = front vertical Z)
     double hinge_x_m;                       ///< Spine hinge X coordinate [m] (default 0.0)
     double hinge_y_m;                       ///< Rear top hinge Y coordinate [m] when `hinge_axis == 1`
     double screen_origin_y_m;               ///< Front Y coordinate [m] of screen when `hinge_axis == 0` (default 0.0)

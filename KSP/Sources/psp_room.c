@@ -108,9 +108,10 @@ static inline double smoothstep_d(double edge0, double edge1, double x) {
 
 typedef struct {
     bool enabled;
-    bool rear_x;
+    int32_t axis;
     bool has_custom_planform;
     double wx, ly, edge;
+    double x0_box, y0_box;
     double z_rim, rim_depth;
     double open_gate, refl_open, tau_panel;
     double span_lo[PSP_ROOM_SCREEN_NY];
@@ -139,13 +140,15 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
     Screen3D out = {0};
     if (!s->enabled) return out;
     out.enabled = true;
-    out.rear_x = (s->hinge_axis == 1);
+    out.axis = s->hinge_axis;
     out.has_custom_planform = (s->has_custom_planform != 0);
     out.wx = fmax(0.05, s->width_x_m);
     out.ly = fmax(0.05, s->length_y_m);
     out.edge = fmin(0.04, 0.20 * fmin(out.wx, out.ly));
+    out.x0_box = s->hinge_x_m;
+    out.y0_box = (s->hinge_axis == 1) ? (s->hinge_y_m - out.ly) : s->origin_y_m;
     out.z_rim = s->hinge_z_m;
-    out.rim_depth = fmax(0.0, s->case_rim_depth_m);
+    out.rim_depth = (s->hinge_axis == 2) ? 0.0 : fmax(0.0, s->case_rim_depth_m);
 
     const double angle_deg = simd_clamp(s->open_angle_deg, 0.0, 88.0);
     const double eff_deg = fmax(0.8, angle_deg);
@@ -158,11 +161,16 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
     // Pressure transmission past the blocking wooden lid (1.0 when reflectivity == 0).
     out.tau_panel = 1.0 - 0.82 * simd_clamp(s->reflectivity, 0.0, 1.0);
 
-    if (out.rear_x) {
+    if (out.axis == 1) {
         out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
         out.tx = (simd_double3){1.0, 0.0, 0.0};
         out.ty = (simd_double3){0.0, -cos_t, sin_t};
         out.n  = (simd_double3){0.0, sin_t, cos_t};
+    } else if (out.axis == 2) {
+        out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
+        out.tx = (simd_double3){ cos_t, -sin_t, 0.0};
+        out.ty = (simd_double3){ 0.0,    0.0,   1.0};
+        out.n  = (simd_double3){-sin_t, -cos_t, 0.0};
     } else {
         out.p0 = (simd_double3){s->hinge_x_m, s->origin_y_m, s->hinge_z_m};
         out.tx = (simd_double3){cos_t, 0.0, sin_t};
@@ -209,7 +217,7 @@ static inline double screen_lid_transmission(const Screen3D *s, simd_double3 a, 
 }
 
 static inline double screen_belly_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
-    if (!s->enabled || s->rear_x || s->rim_depth <= 0.005) return 1.0;
+    if (!s->enabled || s->rim_depth <= 0.005) return 1.0;
     const double z_belly = s->z_rim - s->rim_depth;
     const double dz = b.z - a.z;
     if (fabs(dz) <= 1.0e-9) return 1.0;
@@ -217,11 +225,11 @@ static inline double screen_belly_transmission(const Screen3D *s, simd_double3 a
     // Endpoints on the soundboard itself sit at t ~ 0 or t ~ 1; only rays piercing across the body are shaded.
     if (!(t > 0.02 && t < 0.98)) return 1.0;
     const simd_double3 p_hit = a + t * (b - a);
-    const double w = screen_footprint(s, p_hit.x - s->p0.x, p_hit.y - s->p0.y);
+    const double w = screen_footprint(s, p_hit.x - s->x0_box, p_hit.y - s->y0_box);
     return 1.0 - 0.78 * w;
 }
 static inline double screen_rim_transmission(const Screen3D *s, simd_double3 a, simd_double3 b) {
-    if (!s->enabled || s->rear_x || s->rim_depth <= 0.005) return 1.0;
+    if (!s->enabled || s->rim_depth <= 0.005) return 1.0;
     if (!(a.z <= s->z_rim - 0.005 && a.z >= s->z_rim - s->rim_depth - 0.05)) return 1.0;
     const simd_double3 ab = b - a;
     const double len = fmax(1.0e-6, simd_length(ab));
@@ -231,7 +239,7 @@ static inline double screen_rim_transmission(const Screen3D *s, simd_double3 a, 
         const double t_top = (s->z_rim - a.z) / ab.z;
         if (t_top > 0.0 && t_top <= 1.0) {
             const simd_double3 p_top = a + t_top * ab;
-            const double w_ap = screen_footprint(s, p_top.x - s->p0.x, p_top.y - s->p0.y);
+            const double w_ap = screen_footprint(s, p_top.x - s->x0_box, p_top.y - s->y0_box);
             return 0.48 + 0.52 * w_ap;
         }
         return 0.48;

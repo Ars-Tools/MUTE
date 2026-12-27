@@ -338,11 +338,22 @@ static double build_lid_panels(const PSPScreenBEM *bem,
     double sin_t, cos_t;
     sincospi(eff_deg / 180.0, &sin_t, &cos_t);
 
-    const bool rear_x = (bem->si.hinge_axis == PSP_BEM_HINGE_REAR_X);
+    const int32_t axis = bem->si.hinge_axis;
     /* +n = outer/shadow side, -n = inner reflective face */
-    const simd_double3 lid_tx = rear_x ? (simd_double3){1.0, 0.0, 0.0}      : (simd_double3){cos_t,  0.0, sin_t};
-    const simd_double3 lid_ty = rear_x ? (simd_double3){0.0, -cos_t, sin_t} : (simd_double3){0.0,    1.0, 0.0};
-    const simd_double3 lid_n  = rear_x ? (simd_double3){0.0,  sin_t, cos_t} : (simd_double3){-sin_t, 0.0, cos_t};
+    simd_double3 lid_tx, lid_ty, lid_n;
+    if (axis == PSP_BEM_HINGE_REAR_X) {
+        lid_tx = (simd_double3){1.0, 0.0, 0.0};
+        lid_ty = (simd_double3){0.0, -cos_t, sin_t};
+        lid_n  = (simd_double3){0.0,  sin_t, cos_t};
+    } else if (axis == PSP_BEM_HINGE_FRONT_Z) {
+        lid_tx = (simd_double3){ cos_t, -sin_t, 0.0};
+        lid_ty = (simd_double3){ 0.0,    0.0,   1.0};
+        lid_n  = (simd_double3){-sin_t, -cos_t, 0.0};
+    } else {
+        lid_tx = (simd_double3){ cos_t, 0.0, sin_t};
+        lid_ty = (simd_double3){ 0.0,   1.0, 0.0};
+        lid_n  = (simd_double3){-sin_t, 0.0, cos_t};
+    }
 
     const double lid_ay = ly / (double)NY;
     /* Hardwood lacquered lid (~20 mm maple/mahogany, areal mass ~18 kg/m^2) low-bass mass-law compliance */
@@ -364,11 +375,17 @@ static double build_lid_panels(const PSPScreenBEM *bem,
         for (int32_t ix = 0; ix < NX; ix++) {
             double const u_s = u_lo + ((double)ix + 0.5) * lid_ax;
             simd_double3 pos;
-            if (rear_x) {
+            if (axis == PSP_BEM_HINGE_REAR_X) {
                 pos = (simd_double3){
                     bem->si.hinge_x_m + u_s,
                     bem->si.hinge_y_m - v_local * cos_t,
                     bem->si.hinge_z_m + v_local * sin_t
+                };
+            } else if (axis == PSP_BEM_HINGE_FRONT_Z) {
+                pos = (simd_double3){
+                    bem->si.hinge_x_m + u_s * cos_t,
+                    bem->si.hinge_y_m - u_s * sin_t,
+                    bem->si.hinge_z_m + v_local
                 };
             } else {
                 pos = (simd_double3){
@@ -401,14 +418,16 @@ static double build_lid_panels(const PSPScreenBEM *bem,
 static double compute_rim_lip_detour(const PSPScreenBEM *bem,
                                      simd_double3 vz,
                                      simd_double3 vm) {
-    if (bem->si.hinge_axis != PSP_BEM_HINGE_SPINE_Y) return 0.0;
+    if (bem->si.hinge_axis == PSP_BEM_HINGE_FRONT_Z) return 0.0;
     if (bem->si.case_rim_depth_m <= 0.005) return 0.0;
     double const z_rim = bem->si.hinge_z_m;
     if (vz.z >= z_rim - 0.01) return 0.0;
 
     double const wx = fmax(0.05, bem->si.screen_width_x_m);
     double const ly = fmax(0.05, bem->si.screen_length_y_m);
-    double const y0 = bem->si.screen_origin_y_m;
+    double const y0 = (bem->si.hinge_axis == PSP_BEM_HINGE_REAR_X)
+        ? (bem->si.hinge_y_m - ly)
+        : bem->si.screen_origin_y_m;
     double const y1 = y0 + ly;
 
     if (vm.z > vz.z + 1.0e-4) {

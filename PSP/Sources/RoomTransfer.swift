@@ -21,6 +21,7 @@ public struct RoomScreen: Equatable, Sendable {
     public enum HingeAxis: Int32, Equatable, Sendable {
         case spineY = 0
         case rearX = 1
+        case frontZ = 2
     }
 
     public var hingeAxis: HingeAxis
