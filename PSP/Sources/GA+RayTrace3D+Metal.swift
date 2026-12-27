@@ -2,8 +2,11 @@
 //  GA+RayTrace3D+Metal.swift
 //  MUTE — Metal 4 Hardware-Accelerated 3D Acoustic Ray Tracing Engine
 //         Uses `MTL4Compiler`, `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`,
-//         `MTL4ArgumentTable`, `MTLResidencySet`, and `MTL4PrimitiveAccelerationStructureDescriptor`.
+//         `MTL4ArgumentTable`, `MTLResidencySet`, `MTL4PrimitiveAccelerationStructureDescriptor`,
+//         and NEON `AltVec` (`Float32.Copy`/`Float64.Copy`).
 //
+import Accelerate
+import AltVec
 import Foundation
 import Metal
 import simd
@@ -28,12 +31,12 @@ private final class Metal4RayTracePipelineCache: @unchecked Sendable {
             let compileOpts = MTLCompileOptions()
             compileOpts.languageVersion = .version3_0
 
-            let libDesc = MTL4LibraryDescriptor()
-            libDesc.source = gaRayTraceMetalSource
-            libDesc.options = compileOpts
-            libDesc.name = "MUTE.PSP.GA.RayTrace3D"
-
-            let lib = try comp.makeLibrary(descriptor: libDesc)
+            let lib = try runtime.loadShaderLibrary(
+                resourceName: "GARayTrace3D",
+                requiredFunction: "ga_raytrace_3d_kernel",
+                options: compileOpts,
+                using: comp
+            )
 
             let fnDesc = MTL4LibraryFunctionDescriptor()
             fnDesc.library = lib
@@ -54,7 +57,7 @@ private final class Metal4RayTracePipelineCache: @unchecked Sendable {
     }
 }
 
-/// Strictly 16-byte-aligned GPU structs using only SIMD4/UInt4 fields (100% identical layout in Swift & MSL).
+/// Strictly 16-byte-aligned GPU structs using only SIMD4/UInt4 fields (100% identical layout in Swift & `GARayTrace3D.metal`).
 private struct MaterialGPU {
     var reflLo: SIMD4<Float>
     var reflHi: SIMD4<Float>
@@ -108,22 +111,21 @@ extension GA {
 
         /// Read back the accumulated 8-octave-band echograms after the caller's `MTL4CommandBuffer` completes.
         public func readEchograms() -> Array<GA.Echogram> {
-            let totalFloats = receiverCount * binCount * 8
-            let rawPtr = histogramBuffer.contents().bindMemory(to: Float.self, capacity: totalFloats)
+            assert(MemoryLayout<SIMD8<Float64>>.stride == 8 * MemoryLayout<Float64>.stride)
+            let floatsPerRec = binCount * 8
+            let rawPtr = histogramBuffer.contents().assumingMemoryBound(to: Float32.self)
             var echograms: Array<GA.Echogram> = []
             echograms.reserveCapacity(receiverCount)
             for rIdx in 0..<receiverCount {
-                var bins = Array<SIMD8<Float64>>(repeating: .zero, count: binCount)
-                let recBase = rIdx * binCount * 8
-                for bIdx in 0..<binCount {
-                    let off = recBase + bIdx * 8
-                    bins[bIdx] = SIMD8<Float64>(
-                        Float64(rawPtr[off + 0]), Float64(rawPtr[off + 1]),
-                        Float64(rawPtr[off + 2]), Float64(rawPtr[off + 3]),
-                        Float64(rawPtr[off + 4]), Float64(rawPtr[off + 5]),
-                        Float64(rawPtr[off + 6]), Float64(rawPtr[off + 7])
-                    )
-                }
+                let recBase = rIdx * floatsPerRec
+                let bins: Array<SIMD8<Float64>> = (floatsPerRec > 0)
+                    ? Array<SIMD8<Float64>>(unsafeUninitializedCapacity: binCount) { buf, initialized in
+                        buf.baseAddress!.withMemoryRebound(to: Float64.self, capacity: floatsPerRec) { binsF64Ptr in
+                            Float64.Copy(x: rawPtr.advanced(by: recBase), inc: 1, y: binsF64Ptr, inc: 1, length: floatsPerRec)
+                        }
+                        initialized = binCount
+                    }
+                    : []
                 echograms.append(GA.Echogram(binDuration: binDuration, binCount: binCount, bins: bins))
             }
             return echograms
@@ -151,7 +153,11 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
           on queue: (any MTL4CommandQueue)? = nil,
           serializer: Metal4QueueSerializer? = nil,
           with compiler: (any MTL4Compiler)? = nil) {
+        assert(MemoryLayout<SIMD3<Float64>>.stride == 4 * MemoryLayout<Float64>.stride)
+        assert(MemoryLayout<SIMD3<Float32>>.stride == 4 * MemoryLayout<Float32>.stride)
+        let vCount = mesh.vertices.count
         guard !mesh.indices.isEmpty,
+              vCount > 0,
               let rt = Metal4Runtime.resolve(on: queue, serializer: serializer, device: compiler?.device),
               let pipe = Metal4RayTracePipelineCache.shared.pipeline(on: rt, with: compiler) else {
             return nil
@@ -167,8 +173,7 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
         let maxW = max(simdW, pipe.maxTotalThreadsPerThreadgroup)
         self.activeThreadgroupWidth = min(maxW, max(simdW, (256 / simdW) * simdW))
 
-        // 1) Pack vertices (SIMD3<Float>, stride 16) and triangle indices (UInt32) for Metal 4 BVH
-        let vertsF32 = mesh.vertices.map { SIMD3<Float>(Float($0.x), Float($0.y), Float($0.z)) }
+        // 1) Convert vertices (`SIMD3<Float64>` -> `SIMD3<Float32>`, 4-lane stride) directly into shared `MTLBuffer` via NEON
         var flatIndices: Array<UInt32> = []
         flatIndices.reserveCapacity(mesh.indices.count * 3)
         for f in mesh.indices {
@@ -177,13 +182,18 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
             flatIndices.append(f.z)
         }
 
-        guard let vBuf = dev.makeBuffer(bytes: vertsF32,
-                                        length: vertsF32.count * MemoryLayout<SIMD3<Float>>.stride,
+        guard let vBuf = dev.makeBuffer(length: vCount * MemoryLayout<SIMD3<Float32>>.stride,
                                         options: .storageModeShared),
               let iBuf = dev.makeBuffer(bytes: flatIndices,
                                         length: flatIndices.count * MemoryLayout<UInt32>.stride,
                                         options: .storageModeShared) else {
             return nil
+        }
+        let vDstF32 = vBuf.contents().assumingMemoryBound(to: Float32.self)
+        mesh.vertices.withUnsafeBufferPointer { vSrc in
+            vSrc.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 4 * vCount) { vSrcF64 in
+                Float32.Copy(x: vSrcF64, inc: 1, y: vDstF32, inc: 1, length: 4 * vCount)
+            }
         }
         self.vertexBuffer = vBuf
         self.indexBuffer = iBuf
@@ -191,7 +201,7 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
         // 2) Build hardware triangle BVH on the injected MTL4CommandQueue via MTL4ComputeCommandEncoder
         let geomDesc = MTL4AccelerationStructureTriangleGeometryDescriptor()
         geomDesc.vertexBuffer = MTL4BufferRange(bufferAddress: vBuf.gpuAddress, length: UInt64(vBuf.length))
-        geomDesc.vertexStride = MemoryLayout<SIMD3<Float>>.stride
+        geomDesc.vertexStride = MemoryLayout<SIMD3<Float32>>.stride
         geomDesc.vertexFormat = .float3
         geomDesc.indexBuffer = MTL4BufferRange(bufferAddress: iBuf.gpuAddress, length: UInt64(iBuf.length))
         geomDesc.indexType = .uint32
@@ -283,15 +293,13 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
                 receivers: Array<SIMD3<Float64>>,
                 medium: GA.Medium,
                 options: GA.RayTraceOptions) -> GA.EncodedRayTrace? {
-        guard !receivers.isEmpty, options.rayCount > 0 else { return nil }
+        let recCount = receivers.count
+        guard recCount > 0, options.rayCount > 0 else { return nil }
         let dev = runtime.device
 
         let binCount = max(1, Int(ceil(options.maxDuration / max(options.binDuration, 1e-6))))
-        let histFloats = receivers.count * binCount * 8
+        let histFloats = recCount * binCount * 8
 
-        let recGPU = receivers.map { p in
-            ReceiverGPU(posAndRadius: SIMD4<Float>(Float(p.x), Float(p.y), Float(p.z), Float(options.receiverRadius)))
-        }
         let air = medium.airAbsorption.energyNpPerMeter
         var params = RayTraceParamsGPU(
             sourceAndSpeed: SIMD4<Float>(Float(source.x), Float(source.y), Float(source.z), Float(medium.speedOfSound)),
@@ -303,13 +311,12 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
                                           0),
             counts: SIMD4<UInt32>(UInt32(options.rayCount),
                                   UInt32(options.maxBounces),
-                                  UInt32(receivers.count),
+                                  UInt32(recCount),
                                   UInt32(binCount)),
             seedPad: SIMD4<UInt32>(UInt32(truncatingIfNeeded: options.seed), 0, 0, 0)
         )
 
-        guard let recBuf = dev.makeBuffer(bytes: recGPU,
-                                          length: recGPU.count * MemoryLayout<ReceiverGPU>.stride,
+        guard let recBuf = dev.makeBuffer(length: recCount * MemoryLayout<ReceiverGPU>.stride,
                                           options: .storageModeShared),
               let paramsBuf = dev.makeBuffer(bytes: &params,
                                              length: MemoryLayout<RayTraceParamsGPU>.stride,
@@ -318,6 +325,16 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
                                            options: .storageModeShared) else {
             return nil
         }
+
+        let recDstF32 = recBuf.contents().assumingMemoryBound(to: Float32.self)
+        receivers.withUnsafeBufferPointer { rSrc in
+            rSrc.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 4 * recCount) { rF64 in
+                Float32.Copy(x: rF64, inc: 1, y: recDstF32, inc: 1, length: 4 * recCount)
+            }
+        }
+        var radF32 = Float32(options.receiverRadius)
+        vDSP_vfill(&radF32, recDstF32.advanced(by: 3), 4, vDSP_Length(recCount))
+
         memset(histBuf.contents(), 0, histFloats * MemoryLayout<Float>.stride)
 
         let argDesc = MTL4ArgumentTableDescriptor()
@@ -347,7 +364,7 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
         enc.dispatchThreads(threadsPerGrid: grid, threadsPerThreadgroup: tg)
         enc.endEncoding()
 
-        return GA.EncodedRayTrace(receiverCount: receivers.count,
+        return GA.EncodedRayTrace(receiverCount: recCount,
                                   binCount: binCount,
                                   binDuration: options.binDuration,
                                   histogramBuffer: histBuf,
@@ -362,7 +379,7 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
                receivers: Array<SIMD3<Float64>>,
                medium: GA.Medium,
                options: GA.RayTraceOptions) -> Array<GA.Echogram>? {
-        guard !receivers.isEmpty, options.rayCount > 0 else { return [] }
+        guard !receivers.isEmpty, options.rayCount > 0 else { return nil }
         var encoded: GA.EncodedRayTrace? = nil
         let ok = runtime.submitAndWait(encode: { cmdBuf in
             encoded = self.encode(with: cmdBuf,
@@ -376,173 +393,3 @@ final class MetalRayTraceEngine3D: @unchecked Sendable {
         return result.readEchograms()
     }
 }
-
-// MARK: - Embedded Metal 4 / MSL 3.0 Hardware Ray Tracing Source
-
-private let gaRayTraceMetalSource: String = """
-#include <metal_stdlib>
-#include <metal_raytracing>
-using namespace metal;
-using namespace metal::raytracing;
-
-struct MaterialGPU {
-    float4 reflLo;
-    float4 reflHi;
-    float4 scatteringPad;
-};
-
-struct ReceiverGPU {
-    float4 posAndRadius;
-};
-
-struct RayTraceParamsGPU {
-    float4 sourceAndSpeed;
-    float4 airNpLo;
-    float4 airNpHi;
-    float4 timingAndCutoff;
-    uint4  counts;
-    uint4  seedPad;
-};
-
-static inline uint pcg_next(thread uint &state) {
-    state = state * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-static inline float pcg_uniform(thread uint &state) {
-    return float(pcg_next(state)) * (1.0f / 4294967296.0f);
-}
-
-static inline float3 sample_lambertian(float3 n, thread uint &rng) {
-    float u1 = pcg_uniform(rng);
-    float u2 = pcg_uniform(rng);
-    float r = sqrt(u1);
-    float phi = 6.28318530718f * u2;
-    float x = r * cos(phi);
-    float y = r * sin(phi);
-    float z = sqrt(max(0.0f, 1.0f - u1));
-
-    float3 ref = (fabs(n.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-    float3 t = normalize(cross(ref, n));
-    float3 b = cross(n, t);
-    return normalize(t * x + b * y + n * z);
-}
-
-kernel void ga_raytrace_3d_kernel(
-    primitive_acceleration_structure accel       [[buffer(0)]],
-    device const float4             *triNormals  [[buffer(1)]],
-    device const uint               *triMatIds   [[buffer(2)]],
-    device const MaterialGPU        *materials   [[buffer(3)]],
-    device const ReceiverGPU        *receivers   [[buffer(4)]],
-    constant RayTraceParamsGPU      &params      [[buffer(5)]],
-    device atomic<float>            *histograms  [[buffer(6)]],
-    uint                             tid         [[thread_position_in_grid]])
-{
-    uint rayCount      = params.counts.x;
-    uint maxBounces    = params.counts.y;
-    uint receiverCount = params.counts.z;
-    uint binCount      = params.counts.w;
-    if (tid >= rayCount) return;
-
-    float3 sourcePos      = params.sourceAndSpeed.xyz;
-    float  speedOfSound   = params.sourceAndSpeed.w;
-    float  invBinDuration = params.timingAndCutoff.x;
-    float  maxDistance    = params.timingAndCutoff.y;
-    float  energyThresh   = params.timingAndCutoff.z;
-    uint   seed           = params.seedPad.x;
-
-    float nRaysF = float(rayCount);
-    uint rng = (tid + 1u) * 1973u ^ (seed * 9277u + 26699u);
-    float z = 1.0f - 2.0f * (float(tid) + 0.5f) / nRaysF;
-    float rXY = sqrt(max(0.0f, 1.0f - z * z));
-    float goldenAngle = 2.39996322972865332f;
-    float phi = goldenAngle * float(tid) + float(seed & 1023u) * 0.006135923f;
-
-    float3 origin = sourcePos;
-    float3 dir = normalize(float3(rXY * cos(phi), rXY * sin(phi), z));
-
-    float initEnergy = 1.0f / nRaysF;
-    float4 energyLo = float4(initEnergy);
-    float4 energyHi = float4(initEnergy);
-    float totalDist = 0.0f;
-
-    intersector<triangle_data> inter;
-    inter.assume_geometry_type(geometry_type::triangle);
-    inter.force_opacity(forced_opacity::opaque);
-
-    for (uint bounce = 0u; bounce <= maxBounces; ++bounce) {
-        float remDist = maxDistance - totalDist;
-        if (remDist <= 1e-4f) break;
-
-        ray r;
-        r.origin = origin;
-        r.direction = dir;
-        r.min_distance = 1e-4f;
-        r.max_distance = remDist;
-
-        auto res = inter.intersect(r, accel);
-        bool hitWall = (res.type == intersection_type::triangle);
-        float segLen = hitWall ? res.distance : remDist;
-
-        for (uint recIdx = 0u; recIdx < receiverCount; ++recIdx) {
-            float4 rec = receivers[recIdx].posAndRadius;
-            float3 oc = rec.xyz - origin;
-            float proj = dot(oc, dir);
-            if (proj > 1e-4f && proj < segLen) {
-                float d2 = dot(oc, oc) - proj * proj;
-                float r2 = rec.w * rec.w;
-                if (d2 < r2) {
-                    float distAtRec = totalDist + proj;
-                    float timeSec = distAtRec / speedOfSound;
-                    uint bin = uint(timeSec * invBinDuration);
-                    if (bin < binCount) {
-                        float invArea = 1.0f / (3.14159265359f * r2);
-                        float4 attLo = exp(-params.airNpLo * proj);
-                        float4 attHi = exp(-params.airNpHi * proj);
-                        float4 depLo = energyLo * attLo * invArea;
-                        float4 depHi = energyHi * attHi * invArea;
-
-                        uint base = (recIdx * binCount + bin) * 8u;
-                        atomic_fetch_add_explicit(&histograms[base + 0u], depLo.x, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 1u], depLo.y, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 2u], depLo.z, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 3u], depLo.w, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 4u], depHi.x, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 5u], depHi.y, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 6u], depHi.z, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&histograms[base + 7u], depHi.w, memory_order_relaxed);
-                    }
-                }
-            }
-        }
-
-        if (!hitWall) break;
-
-        totalDist += segLen;
-        energyLo *= exp(-params.airNpLo * segLen);
-        energyHi *= exp(-params.airNpHi * segLen);
-
-        uint triId = res.primitive_id;
-        MaterialGPU mat = materials[triMatIds[triId]];
-        energyLo *= mat.reflLo;
-        energyHi *= mat.reflHi;
-
-        float maxE = max(max(max(energyLo.x, energyLo.y), max(energyLo.z, energyLo.w)),
-                         max(max(energyHi.x, energyHi.y), max(energyHi.z, energyHi.w)));
-        if (maxE < energyThresh * initEnergy) break;
-
-        float3 n = triNormals[triId].xyz;
-        if (dot(n, dir) > 0.0f) n = -n;
-        float3 hitPos = origin + dir * segLen;
-
-        float uScatter = pcg_uniform(rng);
-        float3 nextDir = (uScatter < mat.scatteringPad.x)
-            ? sample_lambertian(n, rng)
-            : normalize(dir - 2.0f * dot(dir, n) * n);
-
-        origin = hitPos + n * 1e-4f;
-        dir = nextDir;
-    }
-}
-"""

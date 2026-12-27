@@ -1,9 +1,11 @@
 //
 //  BEM+Direct3D+MetalBatch.swift
 //  MUTE — Caller-Scheduled Metal 4 Matvec Handle & 3D-Grid Multi-Wavenumber Batched GPU Dispatch
-//         for `MetalBEM3DEngine`.
+//         for `MetalBEM3DEngine` using NEON `AltVec` (`Float32.Copy`/`Float64.Copy` + `vDSP_vaddD`).
 //
+import Accelerate
 import Acoustica
+import AltVec
 import Foundation
 import Metal
 import Numerics
@@ -41,20 +43,21 @@ extension BEM {
 
         /// Read back the resulting complex vector after the caller's `MTL4CommandBuffer` finishes executing.
         public func readResult() -> Array<Complex128> {
-            let ySrc = yBuffer.contents().assumingMemoryBound(to: SIMD2<Float32>.self)
-            var out = Array<Complex128>(repeating: .zero, count: count)
-            if let near = cpuNearContribution {
-                for i in 0..<count {
-                    let g = ySrc[i]
-                    out[i] = near[i] + Complex128(real: Float64(g.x), imag: Float64(g.y))
+            guard count > 0 else { return [] }
+            let ySrcF32 = yBuffer.contents().assumingMemoryBound(to: Float32.self)
+            return Array<Complex128>(unsafeUninitializedCapacity: count) { outBuf, initialized in
+                outBuf.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 2 * count) { outF64 in
+                    Float64.Copy(x: ySrcF32, inc: 1, y: outF64, inc: 1, length: 2 * count)
+                    if let near = cpuNearContribution, near.count >= count {
+                        near.withUnsafeBufferPointer { nearBuf in
+                            nearBuf.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 2 * count) { nearF64 in
+                                vDSP_vaddD(outF64, 1, nearF64, 1, outF64, 1, vDSP_Length(2 * count))
+                            }
+                        }
+                    }
                 }
-            } else {
-                for i in 0..<count {
-                    let g = ySrc[i]
-                    out[i] = Complex128(real: Float64(g.x), imag: Float64(g.y))
-                }
+                initialized = count
             }
-            return out
         }
     }
 }
@@ -87,27 +90,28 @@ extension MetalBEM3DEngine {
                       includeDiag: Bool,
                       x: Array<Complex128>,
                       cpuNearContribution: Array<Complex128>?) -> BEM.EncodedMatvec3D? {
-        guard x.count == count else { return nil }
+        guard x.count == count, count > 0 else { return nil }
         let device = runtime.device
         let byteLen = count * MemoryLayout<SIMD2<Float32>>.stride
-
-        var xF32 = Array<SIMD2<Float32>>(repeating: .zero, count: count)
-        for i in 0..<count {
-            let z = x[i]
-            xF32[i] = SIMD2<Float32>(Float32(z.real), Float32(z.imag))
-        }
 
         let (pipeline, varParams) = makeDispatchInfo(includeDiag: includeDiag, columns: 1)
         var paramsCopy = varParams
 
         let argDesc = MTL4ArgumentTableDescriptor()
         argDesc.maxBufferBindCount = 5
-        guard let xb = device.makeBuffer(bytes: xF32, length: byteLen, options: .storageModeShared),
+        guard let xb = device.makeBuffer(length: byteLen, options: .storageModeShared),
               let yb = device.makeBuffer(length: byteLen, options: .storageModeShared),
               let pb = device.makeBuffer(bytes: &paramsCopy, length: MemoryLayout<BEMParamsGPU>.stride, options: .storageModeShared),
               let table = try? device.makeArgumentTable(descriptor: argDesc),
               let passRes = try? runtime.makeResidencySet(allocations: [xb, yb, pb], label: "MUTE.PSP.BEM.3D.Pass") else {
             return nil
+        }
+
+        let xDstF32 = xb.contents().assumingMemoryBound(to: Float32.self)
+        x.withUnsafeBufferPointer { xBuf in
+            xBuf.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 2 * count) { xF64 in
+                Float32.Copy(x: xF64, inc: 1, y: xDstF32, inc: 1, length: 2 * count)
+            }
         }
 
         table.setAddress(elemBuffer.gpuAddress, index: 0)
@@ -143,7 +147,10 @@ extension MetalBEM3DEngine {
                       specs: Array<BatchSpec>,
                       columns: Int) -> Bool {
         let batchCount = specs.count
-        guard batchCount > 0, columns > 0, diagonals.count >= batchCount * count else { return false }
+        let diagComplexCount = batchCount * count
+        guard batchCount > 0, columns > 0, diagonals.count >= diagComplexCount, let diagBase = diagonals.baseAddress else {
+            return false
+        }
         lock.lock()
         defer { lock.unlock() }
 
@@ -156,10 +163,9 @@ extension MetalBEM3DEngine {
             for i in 0..<count { elemPtr[i].v1_rsq.w = rSq[i] }
         }
 
-        let dDst = dBuf.contents().assumingMemoryBound(to: SIMD2<Float32>.self)
-        for idx in 0..<(batchCount * count) {
-            let z = diagonals[idx]
-            dDst[idx] = SIMD2<Float32>(Float32(z.real), Float32(z.imag))
+        let dDstF32 = dBuf.contents().assumingMemoryBound(to: Float32.self)
+        diagBase.withMemoryRebound(to: Float64.self, capacity: 2 * diagComplexCount) { diagF64 in
+            Float32.Copy(x: diagF64, inc: 1, y: dDstF32, inc: 1, length: 2 * diagComplexCount)
         }
 
         let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
@@ -203,12 +209,12 @@ extension MetalBEM3DEngine {
 
         let stridePerBatch = columns * count
         let total = batchCount * stridePerBatch
-        guard let (xBuf, yBuf, scratchRes) = ensureScratchBuffers(elements: total),
+        guard let (xBuf, yBuf, scratchRes, scratchF64) = ensureScratchBuffers(elements: total),
               let (dBuf, hBuf, iBuf, batchRes) = ensureBatchBuffers(batchCount: batchCount) else {
             return false
         }
 
-        let xDst = xBuf.contents().assumingMemoryBound(to: SIMD2<Float32>.self)
+        let xDstF32 = xBuf.contents().assumingMemoryBound(to: Float32.self)
         let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
         var anyActive = false
         for b in 0..<batchCount {
@@ -216,9 +222,8 @@ extension MetalBEM3DEngine {
                 anyActive = true
                 iDst[b].activeCols = UInt32(columns)
                 let base = b * stridePerBatch
-                for idx in 0..<stridePerBatch {
-                    let z = x[base + idx]
-                    xDst[base + idx] = SIMD2<Float32>(Float32(z.real), Float32(z.imag))
+                x.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { srcF64 in
+                    Float32.Copy(x: srcF64, inc: 1, y: xDstF32.advanced(by: 2 * base), inc: 1, length: 2 * stridePerBatch)
                 }
             } else {
                 iDst[b].activeCols = 0
@@ -277,19 +282,18 @@ extension MetalBEM3DEngine {
             return false
         }
 
-        let ySrc = yBuf.contents().assumingMemoryBound(to: SIMD2<Float32>.self)
+        let ySrcF32 = yBuf.contents().assumingMemoryBound(to: Float32.self)
         let shouldAdd = accumulate || (concurrentCPUWork != nil)
         for b in 0..<batchCount where activeMask[b] {
             let base = b * stridePerBatch
-            if shouldAdd {
-                for idx in 0..<stridePerBatch {
-                    let g = ySrc[base + idx]
-                    y[base + idx] = y[base + idx] + Complex128(real: Float64(g.x), imag: Float64(g.y))
-                }
-            } else {
-                for idx in 0..<stridePerBatch {
-                    let g = ySrc[base + idx]
-                    y[base + idx] = Complex128(real: Float64(g.x), imag: Float64(g.y))
+            let srcF32 = ySrcF32.advanced(by: 2 * base)
+            y.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { dstF64 in
+                if shouldAdd {
+                    let scratchBase = scratchF64.advanced(by: 2 * base)
+                    Float64.Copy(x: srcF32, inc: 1, y: scratchBase, inc: 1, length: 2 * stridePerBatch)
+                    vDSP_vaddD(dstF64, 1, scratchBase, 1, dstF64, 1, vDSP_Length(2 * stridePerBatch))
+                } else {
+                    Float64.Copy(x: srcF32, inc: 1, y: dstF64, inc: 1, length: 2 * stridePerBatch)
                 }
             }
         }
