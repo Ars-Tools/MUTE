@@ -13,7 +13,7 @@ import Metal
 import Numerics
 import simd
 
-// MARK: - Device-Cached Metal 4 Pipeline Registry (Precompiled `default.metallib` + `.metal` Bundle Fallback)
+// MARK: - Device-Cached Metal 4 Pipeline Registry (Precompiled `Bundle.module` `default.metallib`)
 
 internal final class Metal4BEM3DPipelineCache: @unchecked Sendable {
     struct Pipelines {
@@ -41,15 +41,7 @@ internal final class Metal4BEM3DPipelineCache: @unchecked Sendable {
         lock.unlock()
 
         let built: Pipelines = try runtime.withTransientCompiler(using: compiler, label: "MUTE.PSP.BEM.3D.Compiler") { comp in
-            let compileOpts = MTLCompileOptions()
-            compileOpts.mathMode = .safe
-
-            let library = try runtime.loadShaderLibrary(
-                resourceName: "BEMDirect3D",
-                requiredFunction: "direct_bem_3d_matvec_3pt",
-                options: compileOpts,
-                using: comp
-            )
+            let library = try runtime.loadShaderLibrary()
 
             func makePipeline(name: String, label: String) throws -> any MTLComputePipelineState {
                 let fnDesc = MTL4LibraryFunctionDescriptor()

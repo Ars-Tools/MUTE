@@ -6,7 +6,6 @@
 import Accelerate
 import Darwin
 import Foundation
-import FSP
 import simd
 
 // MARK: - 1. Soundhole / Vent Aperture Descriptor (`FEM.SoundholeAperture`)

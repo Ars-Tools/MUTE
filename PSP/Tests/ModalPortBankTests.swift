@@ -3,7 +3,7 @@
 //  MUTE — Unit Tests for ModalPortBank & ModalJunction
 //
 import Foundation
-import FSP
+import PSP
 import Testing
 
 @Suite("ModalPortBank & ModalJunction Tests")

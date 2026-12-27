@@ -8,7 +8,6 @@
 //
 import Accelerate
 import Foundation
-import FSP
 import Numerics
 import PSP
 import simd
@@ -185,7 +184,7 @@ struct FEMGeneralizationTests {
         let undercutRatio21 = undercutBar.eigenfrequenciesHz[1] / undercutBar.eigenfrequenciesHz[0]
         #expect(undercutRatio21 > 3.4, "Parabolic marimba undercut must raise f2/f1 ratio above 3.4 (got \(undercutRatio21))")
 
-        // 1C) Export Kalimba tine to `FSP.ModalPortBank` + attach `ModalJunction.UnilateralContact` buzz-ring
+        // 1C) Export Kalimba tine to `ModalPortBank` + attach `ModalJunction.UnilateralContact` buzz-ring
         let fs = 48_000.0
         let bankClean = try #require(tine.makeModalPortBank(sampleRate: fs, includeAreaOutput: true))
         let bankBuzz  = try #require(tine.makeModalPortBank(sampleRate: fs, includeAreaOutput: true))
@@ -373,7 +372,7 @@ struct FEMGeneralizationTests {
         #expect(abs(coneR21 - 2.0) < 0.04, "Stopped conical reed bore must overblow at octave ~2.0 (got \(coneR21))")
         #expect(abs(coneR31 - 3.0) < 0.07, "Stopped conical reed bore f3/f1 must be ~3.0 (got \(coneR31))")
 
-        // 2D) Export to `FSP.ModalPortBank` in both `.impedance` (U -> p) and `.admittance` (p -> U + ∂U/∂t)
+        // 2D) Export to `ModalPortBank` in both `.impedance` (U -> p) and `.admittance` (p -> U + ∂U/∂t)
         let boreBankImp = try #require(reedCone.makeModalPortBank(sampleRate: 48_000.0, representation: .impedance))
         let boreBankAdm = try #require(stoppedFlanged.makeModalPortBank(
             sampleRate: 48_000.0,

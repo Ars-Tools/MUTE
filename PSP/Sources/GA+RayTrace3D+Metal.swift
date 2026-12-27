@@ -28,15 +28,7 @@ private final class Metal4RayTracePipelineCache: @unchecked Sendable {
         lock.unlock()
 
         guard let pipe = try? runtime.withTransientCompiler(using: compiler, label: "MUTE.PSP.GA.RT.Compiler", { comp in
-            let compileOpts = MTLCompileOptions()
-            compileOpts.languageVersion = .version3_0
-
-            let lib = try runtime.loadShaderLibrary(
-                resourceName: "GARayTrace3D",
-                requiredFunction: "ga_raytrace_3d_kernel",
-                options: compileOpts,
-                using: comp
-            )
+            let lib = try runtime.loadShaderLibrary()
 
             let fnDesc = MTL4LibraryFunctionDescriptor()
             fnDesc.library = lib

@@ -292,10 +292,6 @@ let package = Package(
             ],
             path: "PSP/Sources",
             exclude: ["CIP2D.metal", "Raytrace.metal"],
-            resources: [
-                .process("BEMDirect3D.metal"),
-                .process("GARayTrace3D.metal"),
-            ],
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
                 .define("ACCELERATE_LAPACK_ILP64")

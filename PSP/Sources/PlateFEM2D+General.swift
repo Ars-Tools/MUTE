@@ -9,7 +9,6 @@
 import Acoustica
 import Darwin
 import Foundation
-import FSP
 import simd
 
 extension FEM {
@@ -498,11 +497,11 @@ extension FEM {
     }
 }
 
-// MARK: - `FSP.ModalPortBank` Bridge for `FEM.GeneralPlate2D`
+// MARK: - `ModalPortBank` Bridge for `FEM.GeneralPlate2D`
 
 extension FEM.GeneralPlate2D {
     /// Export this solved plate's modes, pin couplings, and zone radiation area integrals directly into an RT-safe
-    /// `FSP.ModalPortBank` (supporting both 1-port transverse `[pinCount]` and 2-port interleaved `[transverse, slope]`
+    /// `ModalPortBank` (supporting both 1-port transverse `[pinCount]` and 2-port interleaved `[transverse, slope]`
     /// `[2 * pinCount]` port layouts, plus optional static residual compliance from a companion `PlateContinuum`).
     public func makeModalPortBank(
         sampleRate: Float64 = 48_000.0,

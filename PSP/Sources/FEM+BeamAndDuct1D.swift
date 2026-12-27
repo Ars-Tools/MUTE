@@ -2,12 +2,11 @@
 //  FEM+BeamAndDuct1D.swift
 //  MUTE — Instrument-Agnostic 1D Structural Beam FEM (`FEM.Beam1D`) &
 //         1D Variable-Area Webster Horn / Acoustic Bore FEM (`FEM.AcousticDuct1D`)
-//         Exporting Directly to RT-Safe Multi-Port `FSP.ModalPortBank`.
+//         Exporting Directly to RT-Safe Multi-Port `ModalPortBank`.
 //
 import Accelerate
 import Darwin
 import Foundation
-import FSP
 
 // MARK: - Internal Shared FEM Assembly & Aligned Allocation Helpers
 

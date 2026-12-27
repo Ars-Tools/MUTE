@@ -6,7 +6,6 @@
 import Accelerate
 import Darwin
 import Foundation
-import FSP
 import simd
 
 // MARK: - 1. 2D Prestressed Anisotropic Membrane + Orthotropic DKT Bending (`FEM.Membrane2D`)

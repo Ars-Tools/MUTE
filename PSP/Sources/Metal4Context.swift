@@ -64,7 +64,7 @@ internal struct Metal4Runtime: @unchecked Sendable {
     }
 
     private static let sharedQueues = Mutex<[UInt64: SharedQueue]>([:])
-    private static let cachedModuleLibraries = Mutex<[UInt64: (any MTLLibrary)?]>([:])
+    private static let cachedModuleLibraries = Mutex<[UInt64: any MTLLibrary]>([:])
 
     private static func sharedQueue(for device: any MTLDevice) -> SharedQueue? {
         let id = device.registryID
@@ -113,44 +113,18 @@ internal struct Metal4Runtime: @unchecked Sendable {
         return try body(compiler)
     }
 
-    /// Look up the precompiled `default.metallib` for `Bundle.module` on `device` (cached per `device.registryID`
-    /// so Xcode builds load precompiled AIR once per device with zero runtime MSL parsing).
-    func precompiledModuleLibrary() -> (any MTLLibrary)? {
+    /// Load the precompiled `default.metallib` from `Bundle.module` on `device` (cached per `device.registryID`).
+    func loadShaderLibrary() throws -> any MTLLibrary {
         let id = device.registryID
-        if let cachedEntry = Self.cachedModuleLibraries.withLock({ $0[id] }) {
-            return cachedEntry
+        if let cached = Self.cachedModuleLibraries.withLock({ $0[id] }) {
+            return cached
         }
-        let loaded = try? device.makeDefaultLibrary(bundle: .module)
+        let loaded = try device.makeDefaultLibrary(bundle: .module)
         return Self.cachedModuleLibraries.withLock { table in
             if let raced = table[id] { return raced }
             table[id] = loaded
             return loaded
         }
-    }
-
-    /// Resolve a shader `MTLLibrary` containing `requiredFunction`:
-    /// 1. First tries precompiled `device.makeDefaultLibrary(bundle: .module)` (cached per `device.registryID`).
-    /// 2. Falls back (for CLI `swift test` resource bundles) to loading `<resourceName>.metal` from `Bundle.module`
-    ///    and compiling via the transient `MTL4Compiler`.
-    func loadShaderLibrary(resourceName: String,
-                           requiredFunction: String,
-                           options: MTLCompileOptions?,
-                           using compiler: any MTL4Compiler) throws -> any MTLLibrary {
-        if let precompiled = precompiledModuleLibrary(),
-           precompiled.functionNames.contains(requiredFunction) {
-            return precompiled
-        }
-        guard let url = Bundle.module.url(forResource: resourceName, withExtension: "metal") else {
-            throw NSError(domain: "MUTE.PSP.Metal4",
-                          code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Missing Metal resource \(resourceName).metal in Bundle.module"])
-        }
-        let mslSource = try String(contentsOf: url, encoding: .utf8)
-        let libDesc = MTL4LibraryDescriptor()
-        libDesc.source = mslSource
-        libDesc.options = options
-        libDesc.name = "MUTE.PSP.\(resourceName)"
-        return try compiler.makeLibrary(descriptor: libDesc)
     }
 
     /// Create and commit an `MTLResidencySet` holding the provided Metal allocations.
