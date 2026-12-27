@@ -24,6 +24,10 @@ static inline int32_t gp_clampi(int32_t x, int32_t lo, int32_t hi) {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
 }
 
+static inline double gp_sinc1(double x) {
+    return (fabs(x) > 1.0e-8) ? (sin(x) / x) : fma(x * x, -1.0 / 6.0, 1.0);
+}
+
 static inline void gp_hermite_1d(double s, double a, double H[4], double dH[4], double d2H[4]) {
     const double s2 = s * s, s3 = s2 * s;
     const double inv_a = 1.0 / a, inv_a2 = inv_a * inv_a;
@@ -587,7 +591,8 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     if (out_status) *out_status = PSP_EIGS_INVALID_ARGUMENT;
     if (!cfg || !pins || num_pins < 1 ||
         !(cfg->base.width_x_m > 0.0 && cfg->base.length_y_m > 0.0 &&
-          cfg->base.density_kg_m3 > 0.0 && cfg->base.Ex_Pa > 0.0 && cfg->base.Ey_Pa > 0.0 && cfg->base.Gxy_Pa > 0.0)) {
+          cfg->base.density_kg_m3 > 0.0 && cfg->base.Ex_Pa > 0.0 && cfg->base.Ey_Pa > 0.0 && cfg->base.Gxy_Pa > 0.0 &&
+          isfinite(cfg->base.crown_arch_stiffness) && isfinite(cfg->base.rim_rot_stiffness))) {
         return NULL;
     }
 
@@ -729,8 +734,8 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     double Qrot[3][3];
     gp_rotated_Q(&cfg->base, cfg->grain_angle_rad, Qrot);
     const double rho_plate = cfg->base.density_kg_m3;
-    const double k_arch = fmax(0.0, cfg->base.crown_arch_stiffness);
-    const double k_rim  = fmax(0.0, cfg->base.rim_rot_stiffness);
+    const double k_arch = cfg->base.crown_arch_stiffness;
+    const double k_rim  = cfg->base.rim_rot_stiffness;
 
     /* If no explicit 1D stiffeners were provided, apply smeared rib factor to Q22 & mass ratio as in PSPPlateParamsSI. */
     const double smeared_rib_stiff = (num_stiffeners == 0) ? fmax(0.0, cfg->base.rib_stiffness_factor) : 0.0;
@@ -916,7 +921,7 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     }
 
     /* Perimeter rotational clamping stiffness k_rim along all boundary normal-slope DOFs */
-    if (k_rim > 0.0 && alloc_ok) {
+    if (k_rim != 0.0 && alloc_ok) {
         const double ds_bdy = 0.5 * (ax + ay);
         for (int32_t nid = 0; nid < num_nodes && alloc_ok; ++nid) {
             if (!node_is_bdy[nid]) continue;
@@ -1629,6 +1634,8 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
     const double c_air   = (cfg->speed_of_sound_m_s > 50.0) ? cfg->speed_of_sound_m_s : 343.0;
     const double A_zone  = fmax(1.0e-4, plate->area_m2 / (double)Z);
     const double L_z     = sqrt(A_zone);
+    const double L_zx    = (Z >= 4) ? fmax(0.05, 0.25 * si->width_x_m) : L_z;
+    const double L_zy    = fmax(0.05, A_zone / L_zx);
 
     const bool has_flex = (cfg->beam_EI_Nm2 > 0.0 && cfg->beam_mu_kg_m > 0.0);
     const double kB_unit = has_flex ? pow(cfg->beam_mu_kg_m / cfg->beam_EI_Nm2, 0.25) : 0.0;
@@ -1651,8 +1658,9 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
         const double m_eff = si->density_kg_m3 * h_k * (1.0 + fmax(0.0, si->rib_mass_ratio) * (h_mean / h_k));
         const double M_plate = fmax(0.2, fma(m_eff, plate->area_m2, fmax(0.0, cfg->total_beam_mass_kg)));
 
-        /* Angular average over [0, pi) for Cremer-Heckl orthotropic plate mobility */
+        /* Angular average over [0, pi) for Cremer-Heckl orthotropic plate mobility & 2D directional wavenumber */
         double sum_inv_sqrt_D = 0.0, sum_inv_D = 0.0;
+        double kx_u[64], ky_u[64];
         for (int a = 0; a < 64; ++a) {
             const double ang = (((double)a + 0.5) / 64.0) * M_PI;
             const double ca = cos(ang), sa = sin(ang);
@@ -1660,6 +1668,9 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
             const double D_ang = fmax(1.0e-6, D1 * c2 * c2 + 2.0 * D12_eff * c2 * s2 + D2 * s2 * s2);
             sum_inv_sqrt_D += 1.0 / sqrt(D_ang);
             sum_inv_D += 1.0 / D_ang;
+            const double kb_fourth = pow(m_eff / D_ang, 0.25);
+            kx_u[a] = 0.5 * kb_fourth * L_zx * fabs(ca);
+            ky_u[a] = 0.5 * kb_fourth * L_zy * fabs(sa);
         }
         sum_inv_sqrt_D /= 64.0;
         sum_inv_D /= 64.0;
@@ -1669,6 +1680,7 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
         const double d_end = (pin_end_dist_m != NULL) ? fmax(0.0, pin_end_dist_m[k]) : 0.5;
 
         double b0_sq_sum = 0.0, bslp_sq_sum = 0.0, cr0 = 0.0, cr1 = 0.0;
+        double area_cap[32], target_mag[32];
         const size_t base = (size_t)k * (size_t)L;
 
         for (int32_t l = 0; l < L; ++l) {
@@ -1700,15 +1712,21 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
             }
             const double b1 = sqrt((2.0 / M_PI) * G1 * dw);
 
-            /* 3. Passive SEA-calibrated monopole modal area */
-            const double kb_eff = pow(m_eff / fmax(1e-6, sqrt(D1 * D2)), 0.25) * sqrt_om;
-            const double kl = 0.5 * kb_eff * L_z;
-            const double sinc_kl = (kl > 1e-6) ? (sin(kl) / kl) : 1.0;
-            const double A2_phys = (A_zone * A_zone / M_plate) * fmax(1.0e-4, sinc_kl * sinc_kl);
+            /* 3. Passive 64-angle 2D orthotropic SEA radiation area */
+            double area2_ang = 0.0;
+            for (int a = 0; a < 64; ++a) {
+                const double sxy = gp_sinc1(sqrt_om * kx_u[a]) * gp_sinc1(sqrt_om * ky_u[a]);
+                area2_ang = fma(sxy, sxy, area2_ang);
+            }
+            area2_ang *= (1.0 / 64.0);
+
+            const double A2_phys = (A_zone * A_zone / M_plate) * area2_ang;
             const double sig_rad = (rho_air * om * om / (8.0 * M_PI * c_air)) * A2_phys;
             const double sig_phys = 0.5 * eta * om + sig_rad;
             const double sig_band = fmax(0.5 * dw, sig_phys);
-            const double area_l = sqrt((sig_band / fmax(1.0e-6, sig_phys)) * A2_phys);
+            const double area_incoh = sqrt((sig_band / fmax(1.0e-6, sig_phys)) * A2_phys);
+            area_cap[l] = area_incoh;
+            target_mag[l] = sqrt((G0 * om * om * A2_phys) / fmax(1.0e-9, 2.0 * sig_phys));
 
             c->omega[base + l] = om;
             c->sigma[base + l] = sig_band;
@@ -1717,13 +1735,36 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
             c->rot_sin[base + l] = r * sin(om * dt);
             c->b0[base + l] = b0;
             c->bslp[base + l] = b1;
-            c->zone_area[base + l] = area_l;
+            c->zone_area[base + l] = area_incoh;
 
             b0_sq_sum += b0 * b0;
             bslp_sq_sum += b1 * b1;
             cr0 += (b0 * b0) / (om * om);
             cr1 += (b1 * b1) / (om * om);
         }
+
+        /* 2-iteration multi-pole SEA overlap normalization */
+        for (int iter = 0; iter < 2; ++iter) {
+            double next_area[32];
+            for (int32_t l = 0; l < L; ++l) {
+                const double w = c->omega[base + l], w2 = w * w;
+                double h_re = 0.0, h_im = 0.0;
+                for (int32_t j = 0; j < L; ++j) {
+                    const double omj = c->omega[base + j], sigj = c->sigma[base + j];
+                    const double dr = omj * omj + sigj * sigj - w2;
+                    const double di = -2.0 * sigj * w;
+                    const double den = fmax(1.0e-18, dr * dr + di * di);
+                    const double sc = (-w2 * c->b0[base + j] * c->zone_area[base + j]) / den;
+                    h_re = fma(dr, sc, h_re);
+                    h_im = fma(di, sc, h_im);
+                }
+                const double mag = hypot(h_re, h_im);
+                const double a_new = (mag > 1.0e-18) ? (c->zone_area[base + l] * (target_mag[l] / mag)) : c->zone_area[base + l];
+                next_area[l] = gp_clampd(a_new, 0.20 * area_cap[l], area_cap[l]);
+            }
+            memcpy(&c->zone_area[base], next_area, (size_t)L * sizeof(double));
+        }
+
         c->gram_b0_sq[k] = b0_sq_sum;
         c->gram_bslp_sq[k] = bslp_sq_sum;
         c->c_res_port0[k] = cr0;

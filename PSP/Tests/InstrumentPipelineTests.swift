@@ -803,5 +803,53 @@ struct InstrumentPipelineTestCases {
         // Low `maxModalFreqHz` below fundamental must still retain at least mode 0 cleanly
         let plateLowCut = try #require(FEM.GeneralPlate2D(params: params, nx: 8, ny: 6, pins: pins, maxModes: 8, maxModalFreqHz: 5.0))
         #expect(plateLowCut.modeCount == 1)
+
+        // Buckled/indefinite `crown_arch_stiffness < 0` must NOT be clamped to 0: must fail Cholesky with `PSP_EIGS_FACTORIZATION_FAILED`
+        var cCfg = PSPGeneralPlateConfig()
+        cCfg.base = params
+        cCfg.base.crown_arch_stiffness = -1.0e9
+        cCfg.nx = 8
+        cCfg.ny = 6
+        cCfg.max_modes = 8
+        cCfg.max_modal_freq_hz = 1800.0
+        cCfg.sample_rate_hz = 48_000.0
+        var cPin = PSPPlatePinSpec(x_m: 0.45, y_m: 0.35, dir_x: 0.0, dir_y: 1.0)
+        var buckledStatus = PSP_EIGS_OK
+        let buckledPtr = psp_general_plate_create(&cCfg, nil, 0, &cPin, 1, nil, 4, 0.80, &buckledStatus)
+        #expect(buckledPtr == nil)
+        #expect(buckledStatus == PSP_EIGS_FACTORIZATION_FAILED)
+
+        cCfg.base.crown_arch_stiffness = .nan
+        var nanStatus = PSP_EIGS_OK
+        let nanPtr = psp_general_plate_create(&cCfg, nil, 0, &cPin, 1, nil, 4, 0.80, &nanStatus)
+        #expect(nanPtr == nil)
+        #expect(nanStatus == PSP_EIGS_INVALID_ARGUMENT)
+
+        // Verify 2D 64-angle orthotropic SEA continuum radiation has zero 1D-sinc notches across high treble (e.g. C8 = 4186 Hz)
+        let contTreble = try #require(FEM.PlateContinuum(plate: plate, config: .init(poleCount: 12, cutoffHz: 1800.0, maxFrequencyHz: 12_000.0)))
+        let pCountT = contTreble.poleCount
+        let omT = contTreble.omega
+        let sgT = contTreble.sigma
+        let b0T = contTreble.b0
+        let zaT = contTreble.zoneArea
+        func continuumAccelMag(pin: Int, freqHz: Float64) -> Float64 {
+            let w = 2.0 * .pi * freqHz
+            let w2 = w * w
+            var re = 0.0, im = 0.0
+            let base = pin * pCountT
+            for j in 0..<pCountT {
+                let dr = omT[base + j] * omT[base + j] + sgT[base + j] * sgT[base + j] - w2
+                let di = -2.0 * sgT[base + j] * w
+                let den = max(1e-18, dr * dr + di * di)
+                let sc = (-w2 * b0T[base + j] * zaT[base + j]) / den
+                re += dr * sc
+                im += di * sc
+            }
+            return hypot(re, im)
+        }
+        let magC8 = continuumAccelMag(pin: 0, freqHz: 4186.0)
+        let mag3k = continuumAccelMag(pin: 0, freqHz: 3000.0)
+        let mag6k = continuumAccelMag(pin: 0, freqHz: 6000.0)
+        #expect(magC8 > 0.35 * min(mag3k, mag6k), "High-treble C8 (4186 Hz) radiation must remain smooth without 1D sinc notch")
     }
 }
