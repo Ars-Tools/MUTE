@@ -653,4 +653,87 @@ struct GAGeneralizationTestCases {
         #expect(abs(outputEnergy - inputEnergy) / inputEnergy < 1e-13,
                 "EmitterCluster projected stream energy \(outputEnergy) != input energy \(inputEnergy)")
     }
+
+    // MARK: - 7. External `OpaquePointer` Staging & BVH Ray-Trace Echogram Late-Tail FDN Calibration
+
+    @Test
+    func mimoStaticRawHandleStageAndRayTraceEchogramTailModulation() throws {
+        let fs = 48_000.0
+        let room = GA.ImageSource3D(
+            roomSize: SIMD3(10.0, 12.0, 6.0),
+            medium: .lossless,
+            options: .init(maxOrder: 1, includeDirect: false)
+        ) { _ in GA.Material(absorption: 0.18) }
+
+        let mimo = try #require(GA.MIMORoomProcessor(sampleRate: fs, emitterCount: 1, maxReceiverCount: 2, crossfadeSeconds: 0.002))
+        let em = GA.Transducer3D.omni(position: SIMD3(4.0, 4.0, 2.0))
+        let rxBright = GA.Transducer3D.omni(position: SIMD3(6.0, 7.0, 2.2))
+        let rxShadow = GA.Transducer3D.omni(position: SIMD3(6.0, 7.0, 2.2))
+
+        // Construct synthetic BVH echograms: rxBright sees 16x more late-tail energy than rxShadow
+        let binCount = 60
+        let binDur = 0.005 // 300 ms total
+        var binsBright = Array<SIMD8<Float64>>(repeating: .zero, count: binCount)
+        var binsShadow = Array<SIMD8<Float64>>(repeating: .zero, count: binCount)
+        for b in 8..<binCount {
+            let env = exp(-Float64(b) * 0.06)
+            binsBright[b] = SIMD8<Float64>(repeating: 1.60 * env)
+            binsShadow[b] = SIMD8<Float64>(repeating: 0.10 * env)
+        }
+        let echoBright = GA.Echogram(binDuration: binDur, binCount: binCount, bins: binsBright)
+        let echoShadow = GA.Echogram(binDuration: binDur, binCount: binCount, bins: binsShadow)
+
+        // Stage directly into `mimo.rawHandle` via static `GA.MIMORoomProcessor.stage(into:...)`
+        #expect(GA.MIMORoomProcessor.stage(
+            into: mimo.rawHandle,
+            sampleRate: fs,
+            emitterCount: 1,
+            maxReceiverCount: 2,
+            imageSource: room,
+            emitters: [em],
+            receivers: [rxBright, rxShadow],
+            rayTraceEchograms: [echoBright, echoShadow],
+            directPath: .external(advanceSeconds: 0.0),
+            includeFDN: true
+        ))
+
+        let nFrames = 8192
+        var imp = Array<Float64>(repeating: 0.0, count: nFrames)
+        imp[0] = 1.0
+        var out = Array<Float64>(repeating: 0.0, count: 2 * nFrames)
+        mimo.render(acceleration: imp, pressure: &out, frames: nFrames, channels: 2, stride: nFrames, accumulate: false)
+
+        // Compare late FDN tail energy [2400 ..< 8192] (~50 ms .. 170 ms, purely FDN since maxOrder=1 finishes < 45 ms)
+        let tail0 = out[2400..<nFrames].map { $0 * $0 }.reduce(0.0, +)
+        let tail1 = out[(nFrames + 2400)..<(2 * nFrames)].map { $0 * $0 }.reduce(0.0, +)
+        #expect(tail0 > 0.0 && tail1 > 0.0)
+        #expect(tail0 > tail1 * 3.0, "BVH-bright receiver must have substantially stronger late FDN energy: \(tail0) vs \(tail1)")
+
+        // Zero-energy echograms must fall back identically to `rayTraceEchograms: nil` (`rx.diffuseFieldGain`)
+        let mimoZero = try #require(GA.MIMORoomProcessor(sampleRate: fs, emitterCount: 1, maxReceiverCount: 2, crossfadeSeconds: 0.002))
+        let mimoNil  = try #require(GA.MIMORoomProcessor(sampleRate: fs, emitterCount: 1, maxReceiverCount: 2, crossfadeSeconds: 0.002))
+        let zeroEcho = GA.Echogram(binDuration: binDur, binCount: binCount)
+        #expect(mimoZero.prepare(
+            imageSource: room,
+            emitters: [em],
+            receivers: [rxBright, rxShadow],
+            rayTraceEchograms: [zeroEcho, zeroEcho],
+            directPath: .external(advanceSeconds: 0.0),
+            includeFDN: true
+        ))
+        #expect(mimoNil.prepare(
+            imageSource: room,
+            emitters: [em],
+            receivers: [rxBright, rxShadow],
+            rayTraceEchograms: nil,
+            directPath: .external(advanceSeconds: 0.0),
+            includeFDN: true
+        ))
+        var outZero = Array<Float64>(repeating: 0.0, count: 2 * nFrames)
+        var outNil  = Array<Float64>(repeating: 0.0, count: 2 * nFrames)
+        mimoZero.render(acceleration: imp, pressure: &outZero, frames: nFrames, channels: 2, stride: nFrames, accumulate: false)
+        mimoNil.render(acceleration: imp, pressure: &outNil, frames: nFrames, channels: 2, stride: nFrames, accumulate: false)
+        let maxFallbackDiff = zip(outZero, outNil).map { abs($0 - $1) }.max() ?? 1.0
+        #expect(maxFallbackDiff < 1e-15, "Zero tail echogram must fall back identically to rx.diffuseFieldGain: diff=\(maxFallbackDiff)")
+    }
 }

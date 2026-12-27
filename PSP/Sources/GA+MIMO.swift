@@ -143,6 +143,9 @@ extension GA {
         public let maxReceiverCount: Int
         private let handle: OpaquePointer
 
+        /// Underlying C `PSPGAMIMORoom` handle for external lock-free staging or C-kernel audio rendering.
+        public var rawHandle: OpaquePointer { handle }
+
         public init?(sampleRate: Float64 = 48_000.0,
                      emitterCount: Int,
                      maxReceiverCount: Int = 16,
@@ -172,18 +175,52 @@ extension GA {
         }
 
         /// Off-thread: trace early reflections (with 8-band shelf filtering, 3D polar directivity,
-        /// optional near-field 3D obstacle/screen occlusion + inner specular reflections, and shared `advanceSeconds`)
-        /// and stage the calibrated 16-line decorrelated MIMO FDN into a free slot for clickless audio-thread crossfade.
+        /// optional near-field 3D obstacle/screen occlusion + inner specular reflections, optional GPU BVH
+        /// ray-traced echogram late-tail FDN calibration, and shared `advanceSeconds`) and stage into `self.handle`.
         @discardableResult
         public func prepare(imageSource: GA.ImageSource3D,
                             emitters: Array<Transducer3D>,
                             receivers: Array<Transducer3D>,
                             obstacles: Array<ObstacleScreen3D> = [],
+                            rayTraceEchograms: Array<GA.Echogram>? = nil,
                             directPath: DirectPathPolicy = .freeField,
                             includeFDN: Bool = true,
                             fdn: GA.FDN? = nil,
                             shelfCrossoverHz: Float64 = 1800.0) -> Bool {
-            guard emitters.count == emitterCount,
+            Self.stage(into: handle,
+                       sampleRate: sampleRate,
+                       emitterCount: emitterCount,
+                       maxReceiverCount: maxReceiverCount,
+                       imageSource: imageSource,
+                       emitters: emitters,
+                       receivers: receivers,
+                       obstacles: obstacles,
+                       rayTraceEchograms: rayTraceEchograms,
+                       directPath: directPath,
+                       includeFDN: includeFDN,
+                       fdn: fdn,
+                       shelfCrossoverHz: shelfCrossoverHz)
+        }
+
+        /// Off-thread static scene staging into any valid `PSPGAMIMORoom *` (`OpaquePointer`) handle.
+        @discardableResult
+        public static func stage(into roomHandle: OpaquePointer,
+                                 sampleRate: Float64,
+                                 emitterCount: Int,
+                                 maxReceiverCount: Int,
+                                 imageSource: GA.ImageSource3D,
+                                 emitters: Array<Transducer3D>,
+                                 receivers: Array<Transducer3D>,
+                                 obstacles: Array<ObstacleScreen3D> = [],
+                                 rayTraceEchograms: Array<GA.Echogram>? = nil,
+                                 directPath: DirectPathPolicy = .freeField,
+                                 includeFDN: Bool = true,
+                                 fdn: GA.FDN? = nil,
+                                 shelfCrossoverHz: Float64 = 1800.0) -> Bool {
+            guard sampleRate > 0.0,
+                  (1...Self.maxEmitters).contains(emitterCount),
+                  (1...Self.maxReceivers).contains(maxReceiverCount),
+                  emitters.count == emitterCount,
                   (1...maxReceiverCount).contains(receivers.count) else {
                 return false
             }
@@ -446,6 +483,7 @@ extension GA {
 
             // 2) Configure calibrated 16-line MIMO FDN with directional ray injection & orthogonal Walsh-Hadamard tap-outs
             var fdnModel = fdn ?? imageSource.makeFDN(sampleRate: sampleRate, lineCount: 16)
+            let rawPredelaySec = fdnModel.predelaySeconds
             fdnModel.predelaySeconds = max(0.0, fdnModel.predelaySeconds - advanceSec)
             let lineCount = fdnModel.lineCount
 
@@ -520,12 +558,38 @@ extension GA {
                 }
             }
 
+            // Optional per-receiver late-tail FDN modulation from Metal 4 BVH `GA.RayTrace3D` echograms
+            var tailModulation = Array<Float64>(repeating: 1.0, count: receivers.count)
+            if let echos = rayTraceEchograms, echos.count == receivers.count, !echos.isEmpty {
+                var tailEnergies = Array<Float64>(repeating: 0.0, count: receivers.count)
+                let tailStartSec = max(0.020, rawPredelaySec)
+                for (ch, echo) in echos.enumerated() where !echo.bins.isEmpty {
+                    let dtBin = max(echo.binDuration, 1e-6)
+                    let startBin = min(max(0, echo.bins.count / 2), max(1, Int(floor(tailStartSec / dtBin))))
+                    var sumE = 0.0
+                    for bIdx in startBin..<echo.bins.count {
+                        let v = echo.bins[bIdx]
+                        for band in 0..<8 where v[band].isFinite && v[band] > 0.0 {
+                            sumE += v[band]
+                        }
+                    }
+                    tailEnergies[ch] = sumE / 8.0
+                }
+                let meanTail = tailEnergies.reduce(0.0, +) / Float64(receivers.count)
+                if meanTail > 1e-30 {
+                    for ch in 0..<receivers.count {
+                        let ampRatio = min((tailEnergies[ch] / meanTail).squareRoot(), 2.5)
+                        tailModulation[ch] = 0.20 + 0.80 * ampRatio
+                    }
+                }
+            }
+
             withUnsafeMutableBytes(of: &cFDN.output_gain) { ogBytes in
                 let ogBuf = ogBytes.bindMemory(to: Double.self)
                 let strideL = Int(PSP_GA_FDN_MAX_LINES)
                 for (ch, rx) in receivers.enumerated() {
-                    // Exact spherical integral of G(θ)^2: sqrt((1 - p)^2 + p^2 / 3)
-                    let diffuseDirectivity = rx.diffuseFieldGain
+                    // Exact spherical integral of G(θ)^2: sqrt((1 - p)^2 + p^2 / 3), modulated by BVH late-tail ratio
+                    let diffuseDirectivity = rx.diffuseFieldGain * tailModulation[ch]
                     let chGain = rho0 * fdnModel.outputGain * diffuseDirectivity * invSqrtL
                     for k in 0..<lineCount {
                         ogBuf[ch * strideL + k] = chGain * hadamardSign(ch, k)
@@ -534,7 +598,7 @@ extension GA {
             }
 
             return allTaps.withUnsafeBufferPointer { tapBuf in
-                psp_ga_mimo_stage(handle,
+                psp_ga_mimo_stage(roomHandle,
                                   Int32(receivers.count),
                                   &cFDN,
                                   tapBuf.baseAddress,

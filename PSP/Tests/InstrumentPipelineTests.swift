@@ -336,6 +336,23 @@ struct InstrumentPipelineTestCases {
                                            stiffness: k2, mass: m2, maxCount: 4, shift: 1.0)
         try #require(shifted.status == .ok && shifted.count == 4)
         #expect(abs(shifted.eigenvalues[0]) < 1e-10, "Free-free rigid-body mode must recover λ_0 = 0, got \(shifted.eigenvalues[0])")
+
+        // Verify (K + shift*M)^-1 energy-norm certificate rejects severely ill-conditioned SPD pencil (cond ~ 2e13)
+        // where Euclidean L2 residual appears tiny while K^-1 energy error blows up!
+        let startsIll: Array<Int> = [0, 2, 3, 4, 5, 6, 7]
+        let rowsIll: Array<Int32> = [0, 1, 1, 2, 3, 4, 5]
+        let kIllCond: Array<Float64> = [1.0 + 1e-13, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        let mIll: Array<Float64> = [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        let illRes = FEM.lowestEigenpairs(
+            dimension: 6,
+            columnStarts: startsIll,
+            rowIndices: rowsIll,
+            stiffness: kIllCond,
+            mass: mIll,
+            maxCount: 2
+        )
+        #expect(illRes.count == 0, "Ill-conditioned pencil must return 0 certified modes, got \(illRes.count)")
+        #expect(illRes.status == .verificationFailed, "Expected .verificationFailed, got \(illRes.status)")
     }
 
     // MARK: - 4. Non-Rectangular 2-Port `FEM.GeneralPlate2D` + Passive Foster Continuum
@@ -690,5 +707,101 @@ struct InstrumentPipelineTestCases {
 
         let serializedCalls = lock.withLock { $0 }
         #expect(serializedCalls >= 4, "External Metal4QueueSerializer must guard all queue submissions (calls=\(serializedCalls))")
+    }
+
+    // MARK: - 7. `GeneralPlate2D` Custom Zone Callback, Pin Thickness, `PSPPlateFEM` Export & Continuum Getters
+
+    @Test
+    func generalPlateCustomZonePinThicknessExportAndContinuumGetters() throws {
+        var params = PSPPlateParamsSI()
+        params.width_x_m = 0.90
+        params.length_y_m = 0.75
+        params.center_thickness_m = 0.0080
+        params.edge_thickness_m = 0.0080 // Flat base params so any thickness difference comes strictly from `thickness` callback!
+        params.density_kg_m3 = 420.0
+        params.Ex_Pa = 11.5e9
+        params.Ey_Pa = 0.90e9
+        params.Gxy_Pa = 0.70e9
+        params.poisson_xy = 0.36
+        params.rib_stiffness_factor = 4.0
+        params.rib_mass_ratio = 0.15
+        params.rim_rot_stiffness = 10_000.0
+        params.crown_arch_stiffness = 1.0e5
+        params.wood_loss_factor = 0.022
+
+        let pins = [
+            FEM.PlatePin2D(position: SIMD2(0.25, 0.55), direction: SIMD2(0.0, 1.0)), // x < y -> zone 1, thin (5 mm)
+            FEM.PlatePin2D(position: SIMD2(0.65, 0.25), direction: SIMD2(1.0, 0.0)), // x > y -> zone 2, thick (12 mm)
+        ]
+
+        let cfg = FEM.GeneralPlate2D.Config(
+            params: params,
+            nx: 10,
+            ny: 8,
+            pins: pins,
+            zoneCount: 4,
+            maxModes: 48,
+            maxModalFreqHz: 1800.0,
+            sampleRate: 48_000.0,
+            visGridSize: SIMD2(8, 6),
+            thickness: { pt in pt.x > pt.y ? 0.0120 : 0.0050 },
+            zoneFunction: { pt in pt.x > pt.y ? 2 : 1 }
+        )
+        let plate = try #require(FEM.GeneralPlate2D(config: cfg))
+        #expect(plate.modeCount >= 8)
+
+        // Zones 0 and 3 receive zero quadrature area because zoneFunction maps everywhere to 1 or 2!
+        let zMat = plate.modeToZoneArea
+        let mCount = plate.modeCount
+        let z0Max = (0..<mCount).map { abs(zMat[0 * mCount + $0]) }.max() ?? 0.0
+        let z1Max = (0..<mCount).map { abs(zMat[1 * mCount + $0]) }.max() ?? 0.0
+        let z2Max = (0..<mCount).map { abs(zMat[2 * mCount + $0]) }.max() ?? 0.0
+        let z3Max = (0..<mCount).map { abs(zMat[3 * mCount + $0]) }.max() ?? 0.0
+        #expect(z0Max == 0.0 && z3Max == 0.0)
+        #expect(z1Max > 1e-4 && z2Max > 1e-4)
+
+        // Continuum must honor custom `zoneFunction` (`pinZone == [1, 2]`), custom `pin_thickness_m` (thin pin 0 more mobile than thick pin 1),
+        // and `totalBeamMass` in `PlateContinuum.Config`!
+        let contLight = try #require(FEM.PlateContinuum(plate: plate, config: .init(poleCount: 6, totalBeamMass: 0.0)))
+        let contHeavy = try #require(FEM.PlateContinuum(plate: plate, config: .init(poleCount: 6, totalBeamMass: 3.5)))
+        #expect(contLight.pinZone == [1, 2])
+        #expect(contLight.gramPort0Squared[0] > contLight.gramPort0Squared[1] * 2.0,
+                "Thin 5 mm pin must have much higher Foster mobility than thick 12 mm pin")
+        #expect(contLight.omega.count == 12 && contLight.sigma.count == 12)
+        #expect(contLight.rotCos.count == 12 && contLight.rotSin.count == 12)
+        #expect(contLight.b0.count == 12 && contLight.bSlope.count == 12 && contLight.zoneArea.count == 12)
+        let areaSumLight = contLight.zoneArea.reduce(0.0, +)
+        let areaSumHeavy = contHeavy.zoneArea.reduce(0.0, +)
+        #expect(areaSumHeavy < areaSumLight, "Positive totalBeamMass must reduce SEA modal radiation area")
+
+        // Export to heap-allocated fixed-capacity `PSPPlateFEM` (~340 KB; avoid stack overflow on 512 KB worker threads!)
+        let femPtr = UnsafeMutablePointer<PSPPlateFEM>.allocate(capacity: 1)
+        defer { femPtr.deallocate() }
+        let stride = 64
+        let visCells = 8 * 6
+        var slpExport = Array<Float64>(repeating: -1.0, count: pins.count * stride)
+        var visExport = Array<Float32>(repeating: -1.0, count: visCells * stride)
+        plate.export(to: femPtr, slopeToMode: &slpExport, maxModesStride: stride, visPhi: &visExport, visCells: visCells)
+
+        #expect(Int(femPtr.pointee.num_pins) == 2 && Int(femPtr.pointee.num_zones) == 4 && Int(femPtr.pointee.num_modes) == mCount)
+        let slpRef = plate.slopeToMode
+        for p in 0..<pins.count {
+            for m in 0..<mCount {
+                #expect(abs(slpExport[p * stride + m] - slpRef[p * mCount + m]) < 1e-15)
+            }
+            for m in mCount..<stride {
+                #expect(slpExport[p * stride + m] == 0.0)
+            }
+        }
+        let visRef = try #require(plate.visualizationBasis)
+        for c in 0..<visCells {
+            for m in 0..<mCount {
+                #expect(visExport[c * stride + m] == visRef.values[c * mCount + m])
+            }
+        }
+
+        // Low `maxModalFreqHz` below fundamental must still retain at least mode 0 cleanly
+        let plateLowCut = try #require(FEM.GeneralPlate2D(params: params, nx: 8, ny: 6, pins: pins, maxModes: 8, maxModalFreqHz: 5.0))
+        #expect(plateLowCut.modeCount == 1)
     }
 }

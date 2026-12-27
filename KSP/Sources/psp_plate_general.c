@@ -20,6 +20,10 @@ static inline double gp_clampd(double x, double lo, double hi) {
     return simd_clamp(x, lo, hi);
 }
 
+static inline int32_t gp_clampi(int32_t x, int32_t lo, int32_t hi) {
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+
 static inline void gp_hermite_1d(double s, double a, double H[4], double dH[4], double d2H[4]) {
     const double s2 = s * s, s3 = s2 * s;
     const double inv_a = 1.0 / a, inv_a2 = inv_a * inv_a;
@@ -470,6 +474,7 @@ struct PSPGeneralPlate {
     double *mode_to_zone_area;  /* [num_zones * num_modes] */
     double *zone_centers_xyz;   /* [num_zones * 3] */
     double *pin_xy;             /* [num_pins * 2] */
+    double *pin_thickness_m;    /* [num_pins] */
     int32_t *pin_zone;          /* [num_pins] */
     double *gram_phi_sq;        /* [num_pins] */
     double *gram_slope_sq;      /* [num_pins] */
@@ -488,7 +493,7 @@ void psp_general_plate_destroy(PSPGeneralPlate *p) {
     free(p->air_mass_per_rho); free(p->air_alpha_cur);
     free(p->rayleigh_s2_ref); free(p->rayleigh_k_ref); free(p->rayleigh_ds2_dk);
     free(p->phi_to_mode); free(p->slope_to_mode); free(p->mode_to_zone_area);
-    free(p->zone_centers_xyz); free(p->pin_xy); free(p->pin_zone);
+    free(p->zone_centers_xyz); free(p->pin_xy); free(p->pin_thickness_m); free(p->pin_zone);
     free(p->gram_phi_sq); free(p->gram_slope_sq); free(p->gram_cross);
     free(p->vis_phi);
     free(p->scratch_modal_f); free(p->scratch_modal_a);
@@ -859,18 +864,22 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
 
                     /* Accumulate radiation zone & Rayleigh patch area integrals */
                     int32_t best_z = 0;
-                    double best_zd2 = INFINITY;
-                    for (int32_t z = 0; z < ZONES; ++z) {
-                        if (x >= zbounds[z].x0_m && x <= zbounds[z].x1_m &&
-                            y >= zbounds[z].y0_m && y <= zbounds[z].y1_m) {
-                            best_z = z;
-                            best_zd2 = -1.0;
-                            break;
+                    if (cfg->zone_fn != NULL) {
+                        best_z = gp_clampi(cfg->zone_fn(x, y, cfg->zone_ctx), 0, ZONES - 1);
+                    } else {
+                        double best_zd2 = INFINITY;
+                        for (int32_t z = 0; z < ZONES; ++z) {
+                            if (x >= zbounds[z].x0_m && x <= zbounds[z].x1_m &&
+                                y >= zbounds[z].y0_m && y <= zbounds[z].y1_m) {
+                                best_z = z;
+                                best_zd2 = -1.0;
+                                break;
+                            }
+                            double zcx = 0.5 * (zbounds[z].x0_m + zbounds[z].x1_m);
+                            double zcy = 0.5 * (zbounds[z].y0_m + zbounds[z].y1_m);
+                            double zd2 = (x - zcx)*(x - zcx) + (y - zcy)*(y - zcy);
+                            if (zd2 < best_zd2) { best_zd2 = zd2; best_z = z; }
                         }
-                        double zcx = 0.5 * (zbounds[z].x0_m + zbounds[z].x1_m);
-                        double zcy = 0.5 * (zbounds[z].y0_m + zbounds[z].y1_m);
-                        double zd2 = (x - zcx)*(x - zcx) + (y - zcy)*(y - zcy);
-                        if (zd2 < best_zd2) { best_zd2 = zd2; best_z = z; }
                     }
                     zone_area[best_z] += dA;
                     zone_cx_sum[best_z] += x * dA;
@@ -979,13 +988,11 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
 
     /* Solve lowest eigenpairs via Sparse Block Lanczos */
     const int32_t want_modes = (cfg->max_modes > 0 && cfg->max_modes < n_free) ? cfg->max_modes : n_free;
-    const double om_nyq = 0.96 * M_PI * fs;
-    const double om_cut = (isfinite(cfg->max_modal_freq_hz) && cfg->max_modal_freq_hz > 0.0)
-        ? fmin(2.0 * M_PI * cfg->max_modal_freq_hz, om_nyq)
-        : om_nyq;
-    const double lam_max = (isfinite(cfg->max_modal_freq_hz) && cfg->max_modal_freq_hz > 0.0)
-        ? (om_cut * om_cut)
-        : INFINITY;
+    const double om_nyq = (1.0 - 1.0e-9) * M_PI * fs;
+    const bool has_freq_cap = (isfinite(cfg->max_modal_freq_hz) && cfg->max_modal_freq_hz > 0.0);
+    const double om_user_cut = has_freq_cap ? (2.0 * M_PI * cfg->max_modal_freq_hz) : INFINITY;
+    const double om_cut = has_freq_cap ? fmin(om_user_cut, om_nyq) : om_nyq;
+    const double lam_max = has_freq_cap ? (om_cut * om_cut) : INFINITY;
 
     double *lam = (double *)calloc((size_t)want_modes, sizeof(double));
     double *modes = (double *)calloc((size_t)n_free * (size_t)want_modes, sizeof(double));
@@ -997,6 +1004,11 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
         solved = psp_sparse_eigs_lowest(n_free, col_starts, row_indices, k_vals, m_vals,
                                         want_modes, lam_max, 0.0, 1.0e-9, 1.0e-5,
                                         lam, modes, res, &eigs_status);
+        if (solved == 0 && eigs_status == PSP_EIGS_OK && isfinite(lam_max)) {
+            solved = psp_sparse_eigs_lowest(n_free, col_starts, row_indices, k_vals, m_vals,
+                                            1, INFINITY, 0.0, 1.0e-9, 1.0e-5,
+                                            lam, modes, res, &eigs_status);
+        }
     }
     free(col_starts); free(row_indices); free(k_vals); free(m_vals);
     if (out_status) *out_status = eigs_status;
@@ -1010,13 +1022,16 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
         return NULL;
     }
 
-    /* Count physically valid modes below Nyquist */
+    /* Count physically valid modes below Nyquist up to max_modal_freq_hz (retaining at least mode 0 if below Nyquist) */
     int32_t M = 0;
     double max_res = 0.0;
     for (int32_t m = 0; m < solved; ++m) {
-        if (lam[m] > 0.0 && sqrt(lam[m]) * dt < M_PI) {
-            M++;
-            if (res[m] > max_res) max_res = res[m];
+        if (lam[m] > 0.0) {
+            const double om = sqrt(lam[m]);
+            if (om * dt < M_PI && (om <= om_user_cut || M == 0)) {
+                M++;
+                if (res[m] > max_res) max_res = res[m];
+            }
         }
     }
     if (M <= 0) {
@@ -1070,6 +1085,7 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     p->mode_to_zone_area = (double *)calloc((size_t)ZONES * (size_t)M, sizeof(double));
     p->zone_centers_xyz  = (double *)calloc((size_t)ZONES * 3, sizeof(double));
     p->pin_xy            = (double *)calloc((size_t)num_pins * 2, sizeof(double));
+    p->pin_thickness_m   = (double *)calloc((size_t)num_pins, sizeof(double));
     p->pin_zone          = (int32_t *)calloc((size_t)num_pins, sizeof(int32_t));
     p->gram_phi_sq       = (double *)calloc((size_t)num_pins, sizeof(double));
     p->gram_slope_sq     = (double *)calloc((size_t)num_pins, sizeof(double));
@@ -1098,29 +1114,40 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     for (int32_t k = 0; k < num_pins; ++k) {
         p->pin_xy[k * 2 + 0] = pins[k].x_m;
         p->pin_xy[k * 2 + 1] = pins[k].y_m;
+        p->pin_thickness_m[k] = gp_thickness_at(cfg, pins[k].x_m, pins[k].y_m);
         double dlen = hypot(pins[k].dir_x, pins[k].dir_y);
         double sx = (dlen > 1e-12) ? (pins[k].dir_x / dlen) : 0.0;
         double sy = (dlen > 1e-12) ? (pins[k].dir_y / dlen) : 1.0;
         gp_build_stencil(pins[k].x_m, pins[k].y_m, false, sx, sy, NX, NY, ax, ay, elem_active, dof_map, node_nx, node_ny, &st_phi[k]);
         gp_build_stencil(pins[k].x_m, pins[k].y_m, true,  sx, sy, NX, NY, ax, ay, elem_active, dof_map, node_nx, node_ny, &st_slp[k]);
 
-        /* Assign pin to nearest/containing radiation zone */
-        int32_t bz = 0; double bd2 = INFINITY;
-        for (int32_t z = 0; z < ZONES; ++z) {
-            double zcx = p->zone_centers_xyz[z * 3 + 0];
-            double zcy = p->zone_centers_xyz[z * 3 + 1];
-            double d2 = (pins[k].x_m - zcx)*(pins[k].x_m - zcx) + (pins[k].y_m - zcy)*(pins[k].y_m - zcy);
-            if (d2 < bd2) { bd2 = d2; bz = z; }
+        /* Assign pin to custom zone callback or containing/nearest radiation zone */
+        if (cfg->zone_fn != NULL) {
+            p->pin_zone[k] = gp_clampi(cfg->zone_fn(pins[k].x_m, pins[k].y_m, cfg->zone_ctx), 0, ZONES - 1);
+        } else {
+            int32_t bz = 0; double bd2 = INFINITY;
+            for (int32_t z = 0; z < ZONES; ++z) {
+                if (pins[k].x_m >= zbounds[z].x0_m && pins[k].x_m <= zbounds[z].x1_m &&
+                    pins[k].y_m >= zbounds[z].y0_m && pins[k].y_m <= zbounds[z].y1_m) {
+                    bz = z;
+                    break;
+                }
+                double zcx = p->zone_centers_xyz[z * 3 + 0];
+                double zcy = p->zone_centers_xyz[z * 3 + 1];
+                double d2 = (pins[k].x_m - zcx)*(pins[k].x_m - zcx) + (pins[k].y_m - zcy)*(pins[k].y_m - zcy);
+                if (d2 < bd2) { bd2 = d2; bz = z; }
+            }
+            p->pin_zone[k] = bz;
         }
-        p->pin_zone[k] = bz;
     }
 
     /* Pack valid modes */
     double *X_valid = (double *)malloc((size_t)M * (size_t)n_free * sizeof(double));
     int32_t kept = 0;
     for (int32_t m = 0; m < solved && kept < M; ++m) {
-        if (!(lam[m] > 0.0 && sqrt(lam[m]) * dt < M_PI)) continue;
+        if (!(lam[m] > 0.0)) continue;
         const double om = sqrt(lam[m]);
+        if (!(om * dt < M_PI && (om <= om_user_cut || kept == 0))) continue;
         const double *phi_col = modes + (size_t)m * (size_t)n_free;
         memcpy(X_valid + (size_t)kept * (size_t)n_free, phi_col, (size_t)n_free * sizeof(double));
         p->omega_vac[kept] = om;
@@ -1222,13 +1249,13 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                                          cfg->air_density_kg_m3,
                                          cfg->speed_of_sound_m_s);
 
-    /* Optional 2D surface mode-shape grid sampling for real-time GPU visualization */
+    /* Optional 2D surface mode-shape grid sampling for real-time GPU visualization (endpoint-inclusive [0, 1]^2) */
     if (p->vis_phi && p->vis_nx > 0 && p->vis_ny > 0) {
         const int32_t cells = p->vis_nx * p->vis_ny;
         for (int32_t cy = 0; cy < p->vis_ny; ++cy) {
-            const double y = (((double)cy + 0.5) / (double)p->vis_ny) * ly;
+            const double y = (p->vis_ny > 1 ? (double)cy / (double)(p->vis_ny - 1) : 0.5) * ly;
             for (int32_t cx = 0; cx < p->vis_nx; ++cx) {
-                const double x = (((double)cx + 0.5) / (double)p->vis_nx) * lx;
+                const double x = (p->vis_nx > 1 ? (double)cx / (double)(p->vis_nx - 1) : 0.5) * lx;
                 const int32_t cid = cy * p->vis_nx + cx;
                 if (!gp_domain_contains(cfg, x, y)) continue;
                 GPStencil vst;
@@ -1291,6 +1318,95 @@ double psp_general_plate_energy_J(const PSPGeneralPlate *p) {
         e = fma(0.5, w_u * w_u + vm * vm, e);
     }
     return e;
+}
+
+void psp_general_plate_export_fem(const PSPGeneralPlate *src,
+                                  PSPPlateFEM *dst,
+                                  double * _Nullable out_slope_to_mode,
+                                  int32_t max_modes_stride,
+                                  float * _Nullable out_vis_phi,
+                                  int32_t vis_cells) {
+    if (!dst) return;
+    memset(dst, 0, sizeof(*dst));
+    if (!src) return;
+
+    const int32_t P = gp_clampi(src->num_pins, 0, PSP_PLATE_MAX_PINS);
+    const int32_t Z = gp_clampi(src->num_zones, 0, PSP_PLATE_MAX_ZONES);
+    const int32_t stride_cap = (max_modes_stride > 0 && max_modes_stride < PSP_PLATE_MAX_MODES)
+        ? max_modes_stride
+        : PSP_PLATE_MAX_MODES;
+    const int32_t M = gp_clampi(src->num_modes, 0, stride_cap);
+
+    dst->si = src->si;
+    dst->dt = src->dt;
+    dst->num_pins = P;
+    dst->num_zones = Z;
+    dst->num_modes = M;
+    dst->num_dofs = src->num_dofs;
+    dst->baffle_radius_m = src->baffle_radius_m;
+
+    if (M > 0) {
+        const size_t m_bytes = (size_t)M * sizeof(double);
+        memcpy(dst->mode_freq_hz,     src->mode_freq_hz,     m_bytes);
+        memcpy(dst->omega,            src->omega,            m_bytes);
+        memcpy(dst->omega_vac,        src->omega_vac,        m_bytes);
+        memcpy(dst->air_alpha_cur,    src->air_alpha_cur,    m_bytes);
+        memcpy(dst->air_mass_per_rho, src->air_mass_per_rho, m_bytes);
+        memcpy(dst->rayleigh_k_ref,   src->rayleigh_k_ref,   m_bytes);
+        memcpy(dst->rayleigh_s2_ref,  src->rayleigh_s2_ref,  m_bytes);
+        memcpy(dst->rayleigh_ds2_dk,  src->rayleigh_ds2_dk,  m_bytes);
+        memcpy(dst->sigma,            src->sigma,            m_bytes);
+        memcpy(dst->rot_cos,          src->rot_cos,          m_bytes);
+        memcpy(dst->rot_sin,          src->rot_sin,          m_bytes);
+
+        for (int32_t p = 0; p < P; ++p) {
+            memcpy(dst->pin_to_mode + (size_t)p * PSP_PLATE_MAX_MODES,
+                   src->phi_to_mode + (size_t)p * (size_t)src->num_modes,
+                   m_bytes);
+        }
+        for (int32_t z = 0; z < Z; ++z) {
+            memcpy(dst->mode_to_zone_area + (size_t)z * PSP_PLATE_MAX_MODES,
+                   src->mode_to_zone_area + (size_t)z * (size_t)src->num_modes,
+                   m_bytes);
+        }
+    }
+
+    for (int32_t z = 0; z < Z; ++z) {
+        dst->zone_center_xyz_m[z][0] = src->zone_centers_xyz[z * 3 + 0];
+        dst->zone_center_xyz_m[z][1] = src->zone_centers_xyz[z * 3 + 1];
+        dst->zone_center_xyz_m[z][2] = src->zone_centers_xyz[z * 3 + 2];
+    }
+    if (Z > 0) {
+        for (int32_t p = 0; p < P; ++p) {
+            const int32_t pz = gp_clampi(src->pin_zone[p], 0, Z - 1);
+            dst->hf_pin_weights[pz * PSP_PLATE_MAX_PINS + p] = 1.0;
+        }
+    }
+
+    if (out_slope_to_mode != NULL && max_modes_stride > 0) {
+        for (int32_t p = 0; p < P; ++p) {
+            double *dst_row = out_slope_to_mode + (size_t)p * (size_t)max_modes_stride;
+            memset(dst_row, 0, (size_t)max_modes_stride * sizeof(double));
+            if (M > 0) {
+                memcpy(dst_row,
+                       src->slope_to_mode + (size_t)p * (size_t)src->num_modes,
+                       (size_t)M * sizeof(double));
+            }
+        }
+    }
+
+    if (out_vis_phi != NULL && vis_cells > 0 && max_modes_stride > 0) {
+        memset(out_vis_phi, 0, (size_t)vis_cells * (size_t)max_modes_stride * sizeof(float));
+        if (src->vis_phi != NULL && M > 0) {
+            const int32_t src_cells = src->vis_nx * src->vis_ny;
+            const int32_t copy_cells = (vis_cells < src_cells) ? vis_cells : src_cells;
+            for (int32_t c = 0; c < copy_cells; ++c) {
+                memcpy(out_vis_phi + (size_t)c * (size_t)max_modes_stride,
+                       src->vis_phi + (size_t)c * (size_t)src->num_modes,
+                       (size_t)M * sizeof(float));
+            }
+        }
+    }
 }
 
 void psp_general_plate_step_block(PSPGeneralPlate *p,
@@ -1526,19 +1642,14 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
     const double log_step = log(w_hi / w_cut) / (double)L;
 
     for (int32_t k = 0; k < P; ++k) {
-        const double px = plate->pin_xy[k * 2 + 0];
-        const double py = plate->pin_xy[k * 2 + 1];
-        const double nx_n = 2.0 * (px / si->width_x_m) - 1.0;
-        const double ny_n = 2.0 * (py / si->length_y_m) - 1.0;
-        const double r2 = gp_clampd(0.5 * (nx_n * nx_n + ny_n * ny_n), 0.0, 1.0);
-        const double h_k = fmax(1.0e-4, fma(si->edge_thickness_m - si->center_thickness_m, r2, si->center_thickness_m));
+        const double h_k = fmax(1.0e-4, plate->pin_thickness_m[k]);
         const double I_k = (h_k * h_k * h_k) / 12.0;
 
         const double D1 = I_k * Q11;
         const double D2 = I_k * Q22 + rib_EI_sp;
         const double D12_eff = I_k * (Q12 + 2.0 * Q66);
         const double m_eff = si->density_kg_m3 * h_k * (1.0 + fmax(0.0, si->rib_mass_ratio) * (h_mean / h_k));
-        const double M_plate = fmax(0.2, m_eff * plate->area_m2);
+        const double M_plate = fmax(0.2, fma(m_eff, plate->area_m2, fmax(0.0, cfg->total_beam_mass_kg)));
 
         /* Angular average over [0, pi) for Cremer-Heckl orthotropic plate mobility */
         double sum_inv_sqrt_D = 0.0, sum_inv_D = 0.0;
@@ -1630,6 +1741,14 @@ const double *psp_plate_continuum_gram_b0_sq(const PSPPlateContinuum *c)   { ret
 const double *psp_plate_continuum_gram_bslp_sq(const PSPPlateContinuum *c) { return c->gram_bslp_sq; }
 const double *psp_plate_continuum_c_res_port0(const PSPPlateContinuum *c)  { return c->c_res_port0; }
 const double *psp_plate_continuum_c_res_slope(const PSPPlateContinuum *c)  { return c->c_res_slope; }
+const int32_t *psp_plate_continuum_pin_zone(const PSPPlateContinuum *c)    { return c->pin_zone; }
+const double *psp_plate_continuum_omega(const PSPPlateContinuum *c)        { return c->omega; }
+const double *psp_plate_continuum_sigma(const PSPPlateContinuum *c)        { return c->sigma; }
+const double *psp_plate_continuum_rot_cos(const PSPPlateContinuum *c)      { return c->rot_cos; }
+const double *psp_plate_continuum_rot_sin(const PSPPlateContinuum *c)      { return c->rot_sin; }
+const double *psp_plate_continuum_b0(const PSPPlateContinuum *c)           { return c->b0; }
+const double *psp_plate_continuum_bslp(const PSPPlateContinuum *c)         { return c->bslp; }
+const double *psp_plate_continuum_zone_area(const PSPPlateContinuum *c)    { return c->zone_area; }
 
 void psp_plate_continuum_admittance_real(const PSPPlateContinuum *c,
                                          int32_t pin_index,

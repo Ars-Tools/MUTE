@@ -26,6 +26,9 @@ typedef bool (*PSPPlateDomainFn)(double x_m, double y_m, void * _Nullable ctx);
 /// Optional thickness distribution callback `h(x, y)` [m] (when NULL, uses quadratic center-to-edge taper).
 typedef double (*PSPPlateThicknessFn)(double x_m, double y_m, void * _Nullable ctx);
 
+/// Optional custom radiation-zone assignment callback `z(x, y)` returning `0 ..< num_zones` (when NULL, uses `zones`).
+typedef int32_t (*PSPPlateZoneFn)(double x_m, double y_m, void * _Nullable ctx);
+
 /// One discrete 1D stiffener (scalloped rib or curved/split bridge) defined along a 2D polyline.
 typedef struct {
     int32_t num_points;                 ///< Polyline vertex count (>= 2)
@@ -66,6 +69,8 @@ typedef struct {
     void * _Nullable contains_ctx;
     PSPPlateThicknessFn _Nullable thickness_fn;
     void * _Nullable thickness_ctx;
+    PSPPlateZoneFn _Nullable zone_fn;
+    void * _Nullable zone_ctx;
 } PSPGeneralPlateConfig;
 
 /// Opaque dynamically allocated generalized 2-port C1 Hermite plate modal resonator.
@@ -141,6 +146,16 @@ void psp_general_plate_step_ports_sample(PSPGeneralPlate *plate,
 /// Total mechanical energy (kinetic + potential) currently stored in all modes [J].
 double psp_general_plate_energy_J(const PSPGeneralPlate *plate);
 
+/// Export solved modal/radiation arrays into a fixed-capacity `PSPPlateFEM` struct
+/// (plus optional row-strided `out_slope_to_mode` `[num_pins * max_modes_stride]` and
+/// `out_vis_phi` `[vis_cells * max_modes_stride]`).
+void psp_general_plate_export_fem(const PSPGeneralPlate *src,
+                                  PSPPlateFEM *dst,
+                                  double * _Nullable out_slope_to_mode,
+                                  int32_t max_modes_stride,
+                                  float * _Nullable out_vis_phi,
+                                  int32_t vis_cells);
+
 /* ========================================================================= *
  *  Passive 2-Port Foster Above-Band Continuum Completion (Arbitrary P, Z, L)
  * ========================================================================= */
@@ -156,6 +171,7 @@ typedef struct {
     double rib_EI_per_spacing;  ///< Optional smeared rib EI/spacing [N*m] (0 -> derive from plate params)
     double air_density_kg_m3;   ///< Ambient air density rho_0 [kg/m^3]
     double speed_of_sound_m_s;  ///< Ambient sound speed c_0 [m/s]
+    double total_beam_mass_kg;  ///< Optional total stiffener/rib/bridge mass added to SEA plate mass [kg]
 } PSPPlateContinuumConfig;
 
 typedef struct PSPPlateContinuum PSPPlateContinuum;
@@ -177,6 +193,14 @@ const double *psp_plate_continuum_gram_b0_sq(const PSPPlateContinuum *cont);
 const double *psp_plate_continuum_gram_bslp_sq(const PSPPlateContinuum *cont);
 const double *psp_plate_continuum_c_res_port0(const PSPPlateContinuum *cont);
 const double *psp_plate_continuum_c_res_slope(const PSPPlateContinuum *cont);
+const int32_t *psp_plate_continuum_pin_zone(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_omega(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_sigma(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_rot_cos(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_rot_sin(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_b0(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_bslp(const PSPPlateContinuum *cont);
+const double *psp_plate_continuum_zone_area(const PSPPlateContinuum *cont);
 
 /// Evaluate exact analytical driving-point 2-port admittance real part `Re Y_00(omega), Re Y_11(omega)` at pin `p`
 /// (guaranteed >= 0 for all omega due to passive Foster pole-residue construction).

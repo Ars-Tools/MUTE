@@ -111,8 +111,93 @@ extension FEM {
     /// oblique boundary folding, rotated principal axes, discrete 1D ribs & torsional bridges,
     /// 2-port reciprocal pin coupling, Rayleigh fluid loading, and GPU visualization sampling.
     public final class GeneralPlate2D: @unchecked Sendable {
+        /// Configuration for `FEM.GeneralPlate2D` supporting arbitrary planforms, thickness distribution, and custom radiation-zone mapping.
+        public struct Config: Sendable {
+            public var params: PSPPlateParamsSI
+            public var planform: PlatePlanform?
+            public var grainAngleRadians: Float64
+            public var nx: Int
+            public var ny: Int
+            public var stiffeners: Array<PlateStiffener1D>
+            public var pins: Array<PlatePin2D>
+            public var zones: Array<PSPPlateZoneBounds>?
+            public var zoneCount: Int
+            public var defaultPlaneZ: Float64
+            public var maxModes: Int
+            public var maxModalFreqHz: Float64
+            public var airDensity: Float64
+            public var speedOfSound: Float64
+            public var sampleRate: Float64
+            public var visGridSize: SIMD2<Int>
+            public var thickness: (@Sendable (SIMD2<Float64>) -> Float64)?
+            public var zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)?
+
+            public init(
+                params: PSPPlateParamsSI,
+                planform: PlatePlanform? = nil,
+                grainAngleRadians: Float64 = 0.0,
+                nx: Int = 20,
+                ny: Int = 16,
+                stiffeners: Array<PlateStiffener1D> = [],
+                pins: Array<PlatePin2D>,
+                zones: Array<PSPPlateZoneBounds>? = nil,
+                zoneCount: Int = 4,
+                defaultPlaneZ: Float64 = 0.80,
+                maxModes: Int = 160,
+                maxModalFreqHz: Float64 = 3400.0,
+                airDensity: Float64 = 1.204,
+                speedOfSound: Float64 = 343.0,
+                sampleRate: Float64 = 48_000.0,
+                visGridSize: SIMD2<Int> = .zero,
+                thickness: (@Sendable (SIMD2<Float64>) -> Float64)? = nil,
+                zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)? = nil
+            ) {
+                self.params = params
+                self.planform = planform
+                self.grainAngleRadians = grainAngleRadians
+                self.nx = nx
+                self.ny = ny
+                self.stiffeners = stiffeners
+                self.pins = pins
+                self.zones = zones
+                self.zoneCount = zoneCount
+                self.defaultPlaneZ = defaultPlaneZ
+                self.maxModes = maxModes
+                self.maxModalFreqHz = maxModalFreqHz
+                self.airDensity = airDensity
+                self.speedOfSound = speedOfSound
+                self.sampleRate = sampleRate
+                self.visGridSize = visGridSize
+                self.thickness = thickness
+                self.zoneFunction = zoneFunction
+            }
+        }
+
         public let rawPointer: OpaquePointer
         public let solveStatus: FEM.EigenStatus
+
+        public convenience init?(config: Config) {
+            self.init(
+                params: config.params,
+                planform: config.planform,
+                grainAngleRadians: config.grainAngleRadians,
+                nx: config.nx,
+                ny: config.ny,
+                stiffeners: config.stiffeners,
+                pins: config.pins,
+                zones: config.zones,
+                zoneCount: config.zoneCount,
+                defaultPlaneZ: config.defaultPlaneZ,
+                maxModes: config.maxModes,
+                maxModalFreqHz: config.maxModalFreqHz,
+                airDensity: config.airDensity,
+                speedOfSound: config.speedOfSound,
+                sampleRate: config.sampleRate,
+                visGridSize: config.visGridSize,
+                thickness: config.thickness,
+                zoneFunction: config.zoneFunction
+            )
+        }
 
         public init?(
             params: PSPPlateParamsSI,
@@ -131,7 +216,8 @@ extension FEM {
             speedOfSound: Float64 = 343.0,
             sampleRate: Float64 = 48_000.0,
             visGridSize: SIMD2<Int> = .zero,
-            thickness: (@Sendable (SIMD2<Float64>) -> Float64)? = nil
+            thickness: (@Sendable (SIMD2<Float64>) -> Float64)? = nil,
+            zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)? = nil
         ) {
             guard !pins.isEmpty else { return nil }
             var si = params
@@ -143,12 +229,16 @@ extension FEM {
             final class CallbackBox {
                 let planform: PlatePlanform?
                 let thickness: (@Sendable (SIMD2<Float64>) -> Float64)?
-                init(planform: PlatePlanform?, thickness: (@Sendable (SIMD2<Float64>) -> Float64)?) {
+                let zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)?
+                init(planform: PlatePlanform?,
+                     thickness: (@Sendable (SIMD2<Float64>) -> Float64)?,
+                     zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)?) {
                     self.planform = planform
                     self.thickness = thickness
+                    self.zoneFunction = zoneFunction
                 }
             }
-            let box = CallbackBox(planform: planform, thickness: thickness)
+            let box = CallbackBox(planform: planform, thickness: thickness, zoneFunction: zoneFunction)
             let boxPtr = Unmanaged.passUnretained(box).toOpaque()
 
             var cfg = PSPGeneralPlateConfig()
@@ -178,6 +268,14 @@ extension FEM {
                     guard let ctx else { return 0.008 }
                     let b = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
                     return b.thickness?(SIMD2(x, y)) ?? 0.008
+                }
+            }
+            if zoneFunction != nil {
+                cfg.zone_ctx = boxPtr
+                cfg.zone_fn = { x, y, ctx in
+                    guard let ctx else { return 0 }
+                    let b = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+                    return Int32(b.zoneFunction?(SIMD2(x, y)) ?? 0)
                 }
             }
 
@@ -382,6 +480,16 @@ extension FEM {
             psp_general_plate_update_damping_air(rawPointer, lossFactor, airDensity, speedOfSound)
         }
 
+        /// Export solved modal/radiation arrays into a fixed-capacity C `PSPPlateFEM` struct
+        /// (plus optional row-strided `slopeToMode` `[pinCount * maxModesStride]` and `visPhi` `[visCells * maxModesStride]`).
+        public func export(to dst: UnsafeMutablePointer<PSPPlateFEM>,
+                           slopeToMode: UnsafeMutablePointer<Float64>? = nil,
+                           maxModesStride: Int = Int(PSP_PLATE_MAX_MODES),
+                           visPhi: UnsafeMutablePointer<Float32>? = nil,
+                           visCells: Int = 0) {
+            psp_general_plate_export_fem(rawPointer, dst, slopeToMode, Int32(maxModesStride), visPhi, Int32(visCells))
+        }
+
         /// RT-safe 1-port block stepping (`pinForces`: `[frameCount × pinCount]` -> `zoneVolumeAccelerations`: `[frameCount × zoneCount]`).
         public func stepBlock(pinForces: UnsafePointer<Float64>,
                               zoneVolumeAccelerations: UnsafeMutablePointer<Float64>,
@@ -404,7 +512,69 @@ extension FEM {
     /// `f_cut` up to `min(0.47 * fs, 16 kHz)` with Cremer-Heckl orthotropic plate + finite-taper beam mobilities
     /// and Kramers-Kronig static residual compliance.
     public final class PlateContinuum: @unchecked Sendable {
+        /// Configuration for `FEM.PlateContinuum` above-band passive 2-port Foster continuation.
+        public struct Config: Sendable {
+            public var poleCount: Int
+            public var cutoffHz: Float64
+            public var maxFrequencyHz: Float64
+            public var beamEI: Float64
+            public var beamGJ: Float64
+            public var beamLinearMass: Float64
+            public var beamRotaryInertia: Float64
+            public var ribEIPerSpacing: Float64
+            public var airDensity: Float64
+            public var speedOfSound: Float64
+            public var totalBeamMass: Float64
+            public var pinEndDistancesMeters: Array<Float64>?
+
+            public init(
+                poleCount: Int = 8,
+                cutoffHz: Float64 = 0.0,
+                maxFrequencyHz: Float64 = 0.0,
+                beamEI: Float64 = 0.0,
+                beamGJ: Float64 = 0.0,
+                beamLinearMass: Float64 = 0.0,
+                beamRotaryInertia: Float64 = 0.0,
+                ribEIPerSpacing: Float64 = 0.0,
+                airDensity: Float64 = 1.204,
+                speedOfSound: Float64 = 343.0,
+                totalBeamMass: Float64 = 0.0,
+                pinEndDistancesMeters: Array<Float64>? = nil
+            ) {
+                self.poleCount = poleCount
+                self.cutoffHz = cutoffHz
+                self.maxFrequencyHz = maxFrequencyHz
+                self.beamEI = beamEI
+                self.beamGJ = beamGJ
+                self.beamLinearMass = beamLinearMass
+                self.beamRotaryInertia = beamRotaryInertia
+                self.ribEIPerSpacing = ribEIPerSpacing
+                self.airDensity = airDensity
+                self.speedOfSound = speedOfSound
+                self.totalBeamMass = totalBeamMass
+                self.pinEndDistancesMeters = pinEndDistancesMeters
+            }
+        }
+
         public let rawPointer: OpaquePointer
+
+        public convenience init?(plate: GeneralPlate2D, config: Config) {
+            self.init(
+                plate: plate,
+                poleCount: config.poleCount,
+                cutoffHz: config.cutoffHz,
+                maxFrequencyHz: config.maxFrequencyHz,
+                beamEI: config.beamEI,
+                beamGJ: config.beamGJ,
+                beamLinearMass: config.beamLinearMass,
+                beamRotaryInertia: config.beamRotaryInertia,
+                ribEIPerSpacing: config.ribEIPerSpacing,
+                airDensity: config.airDensity,
+                speedOfSound: config.speedOfSound,
+                pinEndDistancesMeters: config.pinEndDistancesMeters,
+                totalBeamMass: config.totalBeamMass
+            )
+        }
 
         public init?(plate: GeneralPlate2D,
                      poleCount: Int = 8,
@@ -417,7 +587,8 @@ extension FEM {
                      ribEIPerSpacing: Float64 = 0.0,
                      airDensity: Float64 = 1.204,
                      speedOfSound: Float64 = 343.0,
-                     pinEndDistancesMeters: Array<Float64>? = nil) {
+                     pinEndDistancesMeters: Array<Float64>? = nil,
+                     totalBeamMass: Float64 = 0.0) {
             var cfg = PSPPlateContinuumConfig(
                 num_poles: Int32(poleCount),
                 f_cut_hz: cutoffHz,
@@ -428,7 +599,8 @@ extension FEM {
                 beam_I_rot_kg_m: beamRotaryInertia,
                 rib_EI_per_spacing: ribEIPerSpacing,
                 air_density_kg_m3: airDensity,
-                speed_of_sound_m_s: speedOfSound
+                speed_of_sound_m_s: speedOfSound,
+                total_beam_mass_kg: totalBeamMass
             )
             let created: OpaquePointer?
             if let dists = pinEndDistancesMeters, dists.count == plate.pinCount {
@@ -466,6 +638,38 @@ extension FEM {
 
         public var staticResidualComplianceSlope: Array<Float64> {
             Array(UnsafeBufferPointer(start: psp_plate_continuum_c_res_slope(rawPointer), count: pinCount))
+        }
+
+        public var pinZone: Array<Int32> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_pin_zone(rawPointer), count: pinCount))
+        }
+
+        public var omega: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_omega(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var sigma: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_sigma(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var rotCos: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_rot_cos(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var rotSin: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_rot_sin(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var b0: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_b0(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var bSlope: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_bslp(rawPointer), count: pinCount * poleCount))
+        }
+
+        public var zoneArea: Array<Float64> {
+            Array(UnsafeBufferPointer(start: psp_plate_continuum_zone_area(rawPointer), count: pinCount * poleCount))
         }
 
         /// Exact real part of the passive Foster 2-port driving-point admittance at `pinIndex` (`>= 0` for all `omega`).

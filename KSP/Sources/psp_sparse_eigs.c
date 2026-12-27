@@ -462,8 +462,11 @@ int32_t psp_sparse_eigs_lowest(int32_t n,
             if (phi[imax] < 0.0) cblas_dscal(n, -1.0, phi, 1);
         }
 
-        /* Exact Rayleigh quotient on original (K, M), M-normalization, and independent L2 residual certificate:
-         * r_i = ||K x_i - lambda_i M x_i||_2 / (||K x_i||_2 + |lambda_i| * ||M x_i||_2) <= tol_cert. */
+        /* Exact Rayleigh quotient on original (K, M), M-normalization, and dual L2 + (K + shift*M)^-1 energy-norm
+         * residual certificate:
+         *   1) rel_res    = ||r_i||_2 / (||K x_i||_2 + (|lambda_i| + shift) * ||M x_i||_2) <= tol_cert
+         *   2) energy_res = sqrt(max(r_i^T (K + shift*M)^-1 r_i, 0) / max(|lambda_i| + shift, DBL_MIN)) <= tol_cert
+         *   3) lambda_i + shift > 0 (lambda_i > 0 when shift == 0). */
         bool all_certified = true;
         int32_t in_band_count = 0;
 
@@ -496,25 +499,40 @@ int32_t psp_sparse_eigs_lowest(int32_t n,
                 }
                 out_lambda[idx] = lam;
 
-                /* Independent L2 residual: ||K x - lam M x||_2 / (||K x||_2 + (|lam| + shift) ||M x||_2)
-                 * (reduces identically to ||K x||_2 + |lam| ||M x||_2 when shift == 0, while remaining
-                 * well-scaled for rigid-body zero modes lam == 0 in shifted semi-definite problems). */
+                double *r_col = B + (size_t)j * (size_t)n;
                 double res2 = 0.0, kx2 = 0.0, mx2 = 0.0;
                 for (int32_t r = 0; r < n; ++r) {
                     const double kv = T[(size_t)r * b + j];
                     const double mv = MR[(size_t)r * b + j];
                     const double diff = kv - lam * mv;
+                    r_col[r] = diff;
                     res2 = fma(diff, diff, res2);
                     kx2 = fma(kv, kv, kx2);
                     mx2 = fma(mv, mv, mx2);
                 }
                 const double denom = fmax(sqrt(kx2) + (fabs(lam) + shift) * sqrt(mx2), DBL_MIN);
-                const double rel_res = sqrt(res2) / denom;
-                if (out_residuals) out_residuals[idx] = rel_res;
+                G[j] = sqrt(res2) / denom;
+            }
+
+            DenseMatrix_Double B_cert = { .rowCount = n, .columnCount = cols, .columnStride = n, .data = B };
+            DenseMatrix_Double W_cert = { .rowCount = n, .columnCount = cols, .columnStride = n, .data = W };
+            SparseSolve(K_chol, B_cert, W_cert, solve_work);
+
+            for (int32_t j = 0; j < cols; ++j) {
+                const int32_t idx = first + j;
+                const double lam = out_lambda[idx];
+                const double rel_res = G[j];
+                const double rw = cblas_ddot(n, B + (size_t)j * (size_t)n, 1, W + (size_t)j * (size_t)n, 1);
+                const double energy_res = isfinite(rw)
+                    ? sqrt(fmax(rw, 0.0) / fmax(fabs(lam) + shift, DBL_MIN))
+                    : INFINITY;
+                const double cert_res = fmax(rel_res, energy_res);
+                if (out_residuals) out_residuals[idx] = cert_res;
 
                 if (!bounded || lam <= lambda_max) {
                     in_band_count = idx + 1;
-                    if (!(rel_res <= tol_cert)) {
+                    const bool pos_ok = (shift == 0.0) ? (lam > 0.0) : (lam + shift > 0.0);
+                    if (!(pos_ok && isfinite(rel_res) && rel_res <= tol_cert && energy_res <= tol_cert)) {
                         all_certified = false;
                     }
                 }
