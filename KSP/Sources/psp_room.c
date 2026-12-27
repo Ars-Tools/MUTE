@@ -153,7 +153,7 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
 
     const double angle_deg = simd_clamp(s->open_angle_deg, 0.0, 88.0);
     const double eff_deg = (s->hinge_axis == 3)
-        ? simd_clamp(angle_deg * 1.75, 0.8, 84.0)
+        ? simd_clamp(angle_deg * 1.625, 0.8, 78.0)
         : fmax(0.8, angle_deg);
     double sin_t = 0.0, cos_t = 1.0;
     sincospi(eff_deg / 180.0, &sin_t, &cos_t);
@@ -177,12 +177,12 @@ static Screen3D build_screen3d(const PSPRoomScreen *s) {
         out.n  = (simd_double3){-sin_t, -cos_t, 0.0};
         out.slat_n = out.n;
     } else if (out.axis == 3) {
-        // Stationary vertical Giraffe frame at y = hinge_y_m filled with horizontal Venetian-swell slats.
+        // Stationary vertical Giraffe frame at y = hinge_y_m filled with top-hinged awning louver slats.
         out.p0 = (simd_double3){s->hinge_x_m, s->hinge_y_m, s->hinge_z_m};
         out.tx = (simd_double3){1.0,  0.0, 0.0};
         out.ty = (simd_double3){0.0,  0.0, 1.0};
         out.n  = (simd_double3){0.0, -1.0, 0.0};
-        out.slat_n = (simd_double3){0.0, -cos_t, -sin_t};
+        out.slat_n = (simd_double3){0.0, -cos_t, sin_t};
     } else {
         out.p0 = (simd_double3){s->hinge_x_m, s->origin_y_m, s->hinge_z_m};
         out.tx = (simd_double3){cos_t, 0.0, sin_t};

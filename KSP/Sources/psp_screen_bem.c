@@ -336,7 +336,7 @@ static double build_lid_panels(const PSPScreenBEM *bem,
     const double angle_deg = clampd(bem->si.open_angle_deg, 0.0, 88.0);
     const int32_t axis = bem->si.hinge_axis;
     const double eff_deg = (axis == PSP_BEM_HINGE_LOUVER_X)
-        ? clampd(angle_deg * 1.75, 0.8, 84.0)
+        ? clampd(angle_deg * 1.625, 0.8, 78.0)
         : fmax(0.8, angle_deg);
     double sin_t, cos_t;
     sincospi(eff_deg / 180.0, &sin_t, &cos_t);
@@ -352,9 +352,9 @@ static double build_lid_panels(const PSPScreenBEM *bem,
         lid_ty = (simd_double3){ 0.0,    0.0,   1.0};
         lid_n  = (simd_double3){-sin_t, -cos_t, 0.0};
     } else if (axis == PSP_BEM_HINGE_LOUVER_X) {
-        lid_tx = (simd_double3){1.0,  0.0,    0.0};
-        lid_ty = (simd_double3){0.0, -sin_t,  cos_t};
-        lid_n  = (simd_double3){0.0, -cos_t, -sin_t};
+        lid_tx = (simd_double3){1.0,  0.0,   0.0};
+        lid_ty = (simd_double3){0.0,  sin_t, cos_t};
+        lid_n  = (simd_double3){0.0, -cos_t, sin_t};
     } else {
         lid_tx = (simd_double3){ cos_t, 0.0, sin_t};
         lid_ty = (simd_double3){ 0.0,   1.0, 0.0};
@@ -363,7 +363,7 @@ static double build_lid_panels(const PSPScreenBEM *bem,
 
     const double row_step = ly / (double)NY;
     const double lid_ay = (axis == PSP_BEM_HINGE_LOUVER_X)
-        ? (row_step - smoothstep_d(1.5, 8.0, angle_deg) * (row_step - fmin(row_step, 0.096)))
+        ? (row_step - smoothstep_d(1.5, 8.0, angle_deg) * (row_step - fmin(row_step, 0.092)))
         : row_step;
     /* Hardwood lacquered lid (~20 mm maple/mahogany, areal mass ~18 kg/m^2) low-bass mass-law compliance */
     const double lid_compliance = rho0 / 18.0;
@@ -373,16 +373,35 @@ static double build_lid_panels(const PSPScreenBEM *bem,
     for (int32_t iy = 0; iy < NY; iy++) {
         double u_lo = 0.0, u_hi = wx;
         screen_row_bounds_x(bem, iy, wx, &u_lo, &u_hi);
-        const double lid_ax = fmax(0.01, (u_hi - u_lo) / (double)NX);
-        const double lid_area = lid_ax * lid_ay;
-        /* Square-normalized rectangular Hadamard radius: equals sqrt(area / pi) identically for
-         * square panels (ax == ay) and scales as sqrt(2 * ax * ay / (ax^2 + ay^2)) for elongated strips. */
-        const double aspect_scale = sqrt((2.0 * lid_ax * lid_ay) / (lid_ax * lid_ax + lid_ay * lid_ay));
-        const double lid_a_eq = sqrt(lid_area / M_PI) * aspect_scale;
+        double u_bot_hi = u_hi;
+        double u_top_hi = u_hi;
+        if (axis == PSP_BEM_HINGE_LOUVER_X && bem->si.has_custom_planform) {
+            double prev_lo = 0.0, prev_hi = wx;
+            if (iy > 0) screen_row_bounds_x(bem, iy - 1, wx, &prev_lo, &prev_hi);
+            double next_lo = 0.0, next_hi = u_hi;
+            if (iy + 1 < NY) screen_row_bounds_x(bem, iy + 1, wx, &next_lo, &next_hi);
+            else next_hi = fmax(u_lo + 0.04 * wx, 0.5 * u_hi);
+            u_bot_hi = fmax(u_hi, 0.5 * (prev_hi + u_hi));
+            u_top_hi = fmin(u_hi, 0.5 * (u_hi + next_hi));
+        }
+        const double span_hi_eff = (axis == PSP_BEM_HINGE_LOUVER_X && bem->si.has_custom_planform) ? u_bot_hi : u_hi;
+        const double lid_ax = fmax(0.01, (span_hi_eff - u_lo) / (double)NX);
         const double v_local = ((double)iy + 0.5) * row_step;
 
         for (int32_t ix = 0; ix < NX; ix++) {
             double const u_s = u_lo + ((double)ix + 0.5) * lid_ax;
+            double pan_ay = lid_ay;
+            double z_hinge_row = bem->si.hinge_z_m + (double)(iy + 1) * row_step;
+            if (axis == PSP_BEM_HINGE_LOUVER_X && bem->si.has_custom_planform && u_s > u_top_hi && u_bot_hi > u_top_hi + 1.0e-4) {
+                /* Curved bentside miter taper: outer slat columns follow the sloped bentside ceiling smoothly */
+                const double frac = clampd((u_bot_hi - u_s) / (u_bot_hi - u_top_hi), 0.25, 1.0);
+                pan_ay = lid_ay * frac;
+                z_hinge_row = bem->si.hinge_z_m + ((double)iy + frac) * row_step;
+            }
+            const double lid_area = lid_ax * pan_ay;
+            const double aspect_scale = sqrt((2.0 * lid_ax * pan_ay) / (lid_ax * lid_ax + pan_ay * pan_ay));
+            const double lid_a_eq = sqrt(lid_area / M_PI) * aspect_scale;
+
             simd_double3 pos;
             if (axis == PSP_BEM_HINGE_REAR_X) {
                 pos = (simd_double3){
@@ -399,8 +418,8 @@ static double build_lid_panels(const PSPScreenBEM *bem,
             } else if (axis == PSP_BEM_HINGE_LOUVER_X) {
                 pos = (simd_double3){
                     bem->si.hinge_x_m + u_s,
-                    bem->si.hinge_y_m,
-                    bem->si.hinge_z_m + v_local
+                    bem->si.hinge_y_m - 0.5 * pan_ay * sin_t,
+                    z_hinge_row - 0.5 * pan_ay * cos_t
                 };
             } else {
                 pos = (simd_double3){
@@ -1044,7 +1063,7 @@ bool psp_screen_bem_solve_firs(PSPScreenBEM *bem,
     const bool has_louver_enclosure = (bem->si.hinge_axis == PSP_BEM_HINGE_LOUVER_X) &&
                                       (bem->si.case_rim_depth_m > 0.005);
     const double louver_closed_w = has_louver_enclosure
-        ? (cospi(clampd(angle_deg * 1.75, 0.8, 84.0) / 180.0) * clampd(bem->si.reflectivity, 0.0, 1.0))
+        ? (cospi(clampd(angle_deg * 1.625, 0.8, 78.0) / 180.0) * clampd(bem->si.reflectivity, 0.0, 1.0))
         : 0.0;
     const double omega_swell = 2.0 * M_PI * 520.0;
 
