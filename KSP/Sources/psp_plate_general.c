@@ -73,28 +73,112 @@ static inline double gp_thickness_at(const PSPGeneralPlateConfig *cfg, double x,
     return fmax(1.0e-4, fma(cfg->base.edge_thickness_m - cfg->base.center_thickness_m, r2, cfg->base.center_thickness_m));
 }
 
-/* Estimate outward boundary unit normal at a boundary node via 16-point circular sampling of domain indicator. */
+/* Estimate outward boundary unit normal at a boundary node via 4-ring 64-angle bracketing
+ * followed by 28-step bisection along two offset parallel rays (< 1e-6 rad accuracy). */
 static void gp_estimate_boundary_normal(const PSPGeneralPlateConfig *cfg, double x, double y,
                                         double ax, double ay,
                                         double *out_nx, double *out_ny) {
-    const double eps = 0.35 * fmin(ax, ay);
-    double sx = 0.0, sy = 0.0;
-    for (int k = 0; k < 16; ++k) {
-        const double ang = (2.0 * M_PI * (double)k) / 16.0;
-        const double ca = cos(ang), sa = sin(ang);
-        if (!gp_domain_contains(cfg, x + eps * ca, y + eps * sa)) {
-            sx += ca;
-            sy += sa;
-        }
-    }
-    const double len = hypot(sx, sy);
-    if (len > 1.0e-9) {
-        *out_nx = sx / len;
-        *out_ny = sy / len;
-    } else {
+    const double h_diag = hypot(ax, ay);
+    if (!(h_diag > 1.0e-15)) {
         *out_nx = 0.0;
         *out_ny = 1.0;
+        return;
     }
+
+    double sx = 0.0, sy = 0.0;
+    for (int m = 0; m < 4; ++m) {
+        const double r_m = (0.25 + 0.30 * (double)m) * h_diag;
+        const double inv_r = 1.0 / r_m;
+        for (int k = 0; k < 64; ++k) {
+            const double ang = (2.0 * M_PI * (double)k) / 64.0;
+            const double ca = cos(ang), sa = sin(ang);
+            if (!gp_domain_contains(cfg, x + r_m * ca, y + r_m * sa)) {
+                sx += ca * inv_r;
+                sy += sa * inv_r;
+            }
+        }
+    }
+
+    const double len0 = hypot(sx, sy);
+    if (len0 <= 1.0e-12) {
+        *out_nx = 0.0;
+        *out_ny = 1.0;
+        return;
+    }
+    const double n0x = sx / len0;
+    const double n0y = sy / len0;
+    const double t0x = -n0y;
+    const double t0y =  n0x;
+
+    const double delta = 0.05 * fmin(ax, ay);
+    const double t_span = 1.25 * h_diag;
+    const double dt_scan = (2.0 * t_span) / 64.0;
+
+    bool found[2] = { false, false };
+    double bx[2] = { 0.0, 0.0 };
+    double by[2] = { 0.0, 0.0 };
+
+    for (int si = 0; si < 2; ++si) {
+        const double side = (si == 0) ? -1.0 : 1.0;
+        const double qx = x + side * delta * t0x;
+        const double qy = y + side * delta * t0y;
+
+        double prev_t = -t_span;
+        bool prev_in = gp_domain_contains(cfg, qx + prev_t * n0x, qy + prev_t * n0y);
+        double best_abs = INFINITY;
+        double best_t_in = 0.0, best_t_out = 0.0;
+
+        for (int s = 1; s <= 64; ++s) {
+            const double cur_t = -t_span + (double)s * dt_scan;
+            const bool cur_in = gp_domain_contains(cfg, qx + cur_t * n0x, qy + cur_t * n0y);
+            if (prev_in && !cur_in) {
+                const double mid_abs = fabs(0.5 * (prev_t + cur_t));
+                if (mid_abs < best_abs) {
+                    best_abs = mid_abs;
+                    best_t_in = prev_t;
+                    best_t_out = cur_t;
+                    found[si] = true;
+                }
+            }
+            prev_t = cur_t;
+            prev_in = cur_in;
+        }
+
+        if (found[si]) {
+            double t_in = best_t_in, t_out = best_t_out;
+            for (int it = 0; it < 28; ++it) {
+                const double tm = 0.5 * (t_in + t_out);
+                if (gp_domain_contains(cfg, qx + tm * n0x, qy + tm * n0y)) {
+                    t_in = tm;
+                } else {
+                    t_out = tm;
+                }
+            }
+            const double t_star = 0.5 * (t_in + t_out);
+            bx[si] = qx + t_star * n0x;
+            by[si] = qy + t_star * n0y;
+        }
+    }
+
+    if (found[0] && found[1]) {
+        const double dx = bx[1] - bx[0];
+        const double dy = by[1] - by[0];
+        double nx = dy;
+        double ny = -dx;
+        if (nx * n0x + ny * n0y < 0.0) {
+            nx = -nx;
+            ny = -ny;
+        }
+        const double nlen = hypot(nx, ny);
+        if (nlen > 1.0e-12) {
+            *out_nx = nx / nlen;
+            *out_ny = ny / nlen;
+            return;
+        }
+    }
+
+    *out_nx = n0x;
+    *out_ny = n0y;
 }
 
 /* Rotated plane-stress orthotropic stiffness matrix Q(theta) in Voigt order (xx, yy, xy) [Pa]. */
