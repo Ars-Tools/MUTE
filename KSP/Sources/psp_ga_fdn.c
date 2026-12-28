@@ -47,7 +47,44 @@ struct PSPGAFDNState {
 };
 
 static inline void mix_hadamard(double *v, int32_t n) {
-    /* Normalized Walsh-Hadamard transform (unitary: H^T H = I) for n in {4, 8, 16}. */
+    if (n == 16) {
+        /* 16x16 orthogonal Fast Walsh-Hadamard transform composed with a signed coprime
+         * stride-3 permutation: Q^T Q = I_16 with |Q_ij| = 1/4 across all 16 delay lines,
+         * breaking 2-cycle involution (H^2 = I) to prevent metallic eigenmode clustering. */
+        const double a0 = v[0] + v[1],   a1 = v[0] - v[1],   a2 = v[2] + v[3],   a3 = v[2] - v[3];
+        const double a4 = v[4] + v[5],   a5 = v[4] - v[5],   a6 = v[6] + v[7],   a7 = v[6] - v[7];
+        const double a8 = v[8] + v[9],   a9 = v[8] - v[9],   a10= v[10]+ v[11],  a11= v[10]- v[11];
+        const double a12= v[12]+ v[13],  a13= v[12]- v[13],  a14= v[14]+ v[15],  a15= v[14]- v[15];
+
+        const double b0 = a0 + a2,   b1 = a1 + a3,   b2 = a0 - a2,   b3 = a1 - a3;
+        const double b4 = a4 + a6,   b5 = a5 + a7,   b6 = a4 - a6,   b7 = a5 - a7;
+        const double b8 = a8 + a10,  b9 = a9 + a11,  b10= a8 - a10,  b11= a9 - a11;
+        const double b12= a12+ a14,  b13= a13+ a15,  b14= a12- a14,  b15= a13- a15;
+
+        const double c0 = b0 + b4,   c1 = b1 + b5,   c2 = b2 + b6,   c3 = b3 + b7;
+        const double c4 = b0 - b4,   c5 = b1 - b5,   c6 = b2 - b6,   c7 = b3 - b7;
+        const double c8 = b8 + b12,  c9 = b9 + b13,  c10= b10+ b14,  c11= b11+ b15;
+        const double c12= b8 - b12,  c13= b9 - b13,  c14= b10- b14,  c15= b11- b15;
+
+        v[0]  =  0.25 * (c0 + c8);
+        v[1]  = -0.25 * (c3 + c11);
+        v[2]  =  0.25 * (c6 + c14);
+        v[3]  = -0.25 * (c1 - c9);
+        v[4]  = -0.25 * (c4 - c12);
+        v[5]  = -0.25 * (c7 - c15);
+        v[6]  =  0.25 * (c2 + c10);
+        v[7]  = -0.25 * (c5 - c13);
+        v[8]  = -0.25 * (c0 - c8);
+        v[9]  = -0.25 * (c3 - c11);
+        v[10] =  0.25 * (c6 - c14);
+        v[11] =  0.25 * (c1 + c9);
+        v[12] = -0.25 * (c4 + c12);
+        v[13] =  0.25 * (c7 + c15);
+        v[14] = -0.25 * (c2 - c10);
+        v[15] =  0.25 * (c5 - c13);
+        return;
+    }
+    /* Normalized Walsh-Hadamard transform (unitary: H^T H = I) for n in {4, 8}. */
     for (int32_t step = 1; step < n; step <<= 1) {
         for (int32_t i = 0; i < n; i += (step << 1)) {
             for (int32_t j = 0; j < step; ++j) {

@@ -95,9 +95,11 @@ extension GA {
             let t60Lo = max(0.05, 0.5 * (bandT60[1] + bandT60[2]))
             let t60Hi = max(0.03, min(t60Lo, 0.5 * (bandT60[6] + bandT60[7])))
 
-            // Delay lengths distributed around 0.85 * mfp .. 2.35 * mfp with mutually prime sample counts
-            let minSec = max(0.004, 0.85 * mfpSec)
-            let maxSec = max(minSec * 2.2, 2.35 * mfpSec)
+            // Bounded modal-density delay lengths: clamp base MFP to [15 ms, 72 ms] with spread [0.53 .. 1.67]
+            // so large halls/cathedrals maintain dense modal overlap without metallic eigenmode beating.
+            let clampedMFP = min(max(mfpSec, 0.015), 0.072)
+            let minSec = 0.53 * clampedMFP
+            let maxSec = 1.67 * clampedMFP
             let validCount = (lineCount == 4 || lineCount == 8 || lineCount == 16) ? lineCount : 16
             let delays = generatePrimeDelays(count: validCount, minSeconds: minSec, maxSeconds: maxSec, sampleRate: sampleRate)
 

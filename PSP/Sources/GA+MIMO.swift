@@ -481,10 +481,9 @@ extension GA {
                 }
             }
 
-            // 2) Configure calibrated 16-line MIMO FDN with directional ray injection & orthogonal Walsh-Hadamard tap-outs
-            var fdnModel = fdn ?? imageSource.makeFDN(sampleRate: sampleRate, lineCount: 16)
+            // 2) Configure calibrated 16-line MIMO FDN with staggered physical ray-to-wall injection & recirculation-safe diffuse taps
+            let fdnModel = fdn ?? imageSource.makeFDN(sampleRate: sampleRate, lineCount: 16)
             let rawPredelaySec = fdnModel.predelaySeconds
-            fdnModel.predelaySeconds = max(0.0, fdnModel.predelaySeconds - advanceSec)
             let lineCount = fdnModel.lineCount
 
             var cFDN = PSPGAMIMOFDNConfig()
@@ -503,15 +502,14 @@ extension GA {
                 return SIMD3(r * cos(phi), r * sin(phi), z)
             }
 
-            // Orthogonal Walsh-Hadamard rows H[ch][k] in {-1, +1} / sqrt(L):
-            // Guarantees exact energy conservation (||row|| = 1) and zero cross-correlation between surround channels!
-            func hadamardSign(_ row: Int, _ col: Int) -> Float64 {
-                let bits = (row & col).nonzeroBitCount
-                return (bits & 1) == 0 ? 1.0 : -1.0
-            }
-
             let invSqrtL = 1.0 / sqrt(Float64(lineCount))
-            let predelaySamples = Int32(max(0, Int(round(fdnModel.predelaySeconds * sampleRate))))
+            let alphaMean = min(
+                max((imageSource.meanAbsorption[2] + imageSource.meanAbsorption[3] + imageSource.meanAbsorption[4]) / 3.0, 0.03),
+                0.98
+            )
+            let mAirMid = mAir[3]
+            let fallbackDist = (4.0 * imageSource.volume) / max(imageSource.surfaceArea, 1.0)
+            let maxDelaySamples = max(1, Int(floor(0.34 * sampleRate)))
 
             withUnsafeMutableBytes(of: &cFDN.lengths) { lBytes in
                 withUnsafeMutableBytes(of: &cFDN.g_dc) { dcBytes in
@@ -540,19 +538,21 @@ extension GA {
                     let idBuf = idBytes.bindMemory(to: Int32.self)
                     let igBuf = igBytes.bindMemory(to: Double.self)
                     let strideL = Int(PSP_GA_FDN_MAX_LINES)
+                    let wallRefl = (1.0 - alphaMean).squareRoot()
                     for (z, em) in emitters.enumerated() {
                         for k in 0..<lineCount {
                             let dir = fibDirs[k]
+                            let dWall = imageSource.firstBoundaryDistance(from: em.position, direction: dir) ?? fallbackDist
                             var screenW = 1.0
                             if !obsGroups.isEmpty {
                                 // Weight directional FDN injection by near-field obstacle occlusion / reflection
-                                let wallLim = imageSource.firstBoundaryDistance(from: em.position, direction: dir) ?? 2.0
-                                let probeEnd = em.position + dir * min(2.0, wallLim)
+                                let probeEnd = em.position + dir * min(2.0, dWall)
                                 let trans = segmentTransmission(em.position, probeEnd)
                                 screenW = max(trans, obstacles.map(\.reflectivity).max() ?? trans)
                             }
-                            idBuf[z * strideL + k] = predelaySamples
-                            igBuf[z * strideL + k] = invSqrtL * em.gain(along: dir) * screenW
+                            let dSamp = min(maxDelaySamples, max(1, Int(round((dWall / c0 - advanceSec) * sampleRate))))
+                            idBuf[z * strideL + k] = Int32(dSamp)
+                            igBuf[z * strideL + k] = invSqrtL * em.gain(along: dir) * screenW * wallRefl * exp(-0.5 * mAirMid * dWall)
                         }
                     }
                 }
@@ -587,12 +587,24 @@ extension GA {
             withUnsafeMutableBytes(of: &cFDN.output_gain) { ogBytes in
                 let ogBuf = ogBytes.bindMemory(to: Double.self)
                 let strideL = Int(PSP_GA_FDN_MAX_LINES)
+                let sabineWallFactor = ((1.0 - alphaMean) / max(imageSource.surfaceArea, 1.0)).squareRoot()
                 for (ch, rx) in receivers.enumerated() {
-                    // Exact spherical integral of G(θ)^2: sqrt((1 - p)^2 + p^2 / 3), modulated by BVH late-tail ratio
-                    let diffuseDirectivity = rx.diffuseFieldGain * tailModulation[ch]
-                    let chGain = rho0 * fdnModel.outputGain * diffuseDirectivity * invSqrtL
+                    // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alphaMean) buildup;
+                    // normalize diffuse pressure taps by sqrt((1 - alphaMean) / surfaceArea) with per-receiver phase decorrelation.
+                    let diffGain = 0.082 * rho0 * rx.diffuseFieldGain * tailModulation[ch] * sabineWallFactor
+                    let basePh = 0.71 + simd.dot(rx.position, SIMD3<Float64>(1.7, 2.1, 0.8))
+                    var rawWeights = Array<Float64>(repeating: 0.0, count: lineCount)
+                    var sumSq = 0.0
                     for k in 0..<lineCount {
-                        ogBuf[ch * strideL + k] = chGain * hadamardSign(ch, k)
+                        let kd = Float64(k)
+                        let w = sin((kd + 1.0) * basePh + 0.37 * kd * kd)
+                        rawWeights[k] = w
+                        sumSq += w * w
+                    }
+                    let norm = sumSq > 1e-12 ? ((0.5 * Float64(lineCount)) / sumSq).squareRoot() : 1.0
+                    let scale = diffGain * norm
+                    for k in 0..<lineCount {
+                        ogBuf[ch * strideL + k] = scale * rawWeights[k]
                     }
                 }
             }

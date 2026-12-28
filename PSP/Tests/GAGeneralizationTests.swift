@@ -749,4 +749,49 @@ struct GAGeneralizationTestCases {
         outOfBounds.walls = 0.0
         #expect(outOfBounds.limited.width == 36.0 && outOfBounds.limited.walls == 0.03)
     }
+
+    // MARK: - 8. Cathedral Bounded Modal-Density Delays, Staggered Ray-to-Wall FDN & Recirculation-Safe Gain
+
+    @Test
+    func cathedralBoundedModalDensityDelaysStaggeredInjectionAndSabineGain() throws {
+        let fs = 48_000.0
+        let catSize = SIMD3<Float64>(26.0, 44.0, 23.0) // V = 26,312 m³, mfpSec ≈ 55.7 ms
+        let catRoom = GA.ImageSource3D(
+            roomSize: catSize,
+            medium: .init(speedOfSound: 343.0, airDensity: 1.204, airAbsorption: .standard),
+            options: .init(maxOrder: 1, includeDirect: true)
+        ) { _ in GA.Material(absorption: 0.12) }
+
+        let catFDN = catRoom.makeFDN(sampleRate: fs, lineCount: 16)
+        #expect(catFDN.delayLengths.count == 16)
+        // Clamped [0.015, 0.072] * [0.53 .. 1.67] keeps Cathedral delays <= ~4500 samples (~94 ms) instead of ~131 ms
+        #expect(catFDN.delayLengths.min()! >= 1350 && catFDN.delayLengths.max()! <= 4550,
+                "Cathedral FDN delays out of bounded modal-density range: \(catFDN.delayLengths)")
+
+        let mimo = try #require(GA.MIMORoomProcessor(sampleRate: fs, emitterCount: 1, maxReceiverCount: 2))
+        let em = GA.Transducer3D.omni(position: SIMD3(13.0, 12.0, 1.5))
+        let rxL = GA.Transducer3D.cardioid(position: SIMD3(12.2, 20.0, 1.7), direction: SIMD3(0, -1, 0))
+        let rxR = GA.Transducer3D.cardioid(position: SIMD3(13.8, 20.0, 1.7), direction: SIMD3(0, -1, 0))
+        #expect(mimo.prepare(imageSource: catRoom, emitters: [em], receivers: [rxL, rxR], directPath: .freeField, includeFDN: true))
+
+        let nFrames = 16_384
+        var imp = Array<Float64>(repeating: 0.0, count: nFrames); imp[0] = 1.0
+        var out = Array<Float64>(repeating: 0.0, count: 2 * nFrames)
+        mimo.render(acceleration: imp, pressure: &out, frames: nFrames, channels: 2, stride: nFrames, accumulate: false)
+
+        // Direct + early window [0 ..< 8400] (includes 56m back-wall bounce at ~163 ms) vs pure FDN tail [9600 ..< 16384]
+        let earlyE = out[0..<8400].map { $0 * $0 }.reduce(0.0, +)
+        let lateL = Array(out[9600..<nFrames])
+        let lateR = Array(out[(nFrames + 9600)..<(2 * nFrames)])
+        let lateEL = lateL.map { $0 * $0 }.reduce(0.0, +)
+        let lateER = lateR.map { $0 * $0 }.reduce(0.0, +)
+        #expect(earlyE > 0.0 && lateEL > 0.0 && lateER > 0.0)
+        // Recirculation-safe Sabine gain must not overdrive low-absorption Cathedral tail above direct+early energy
+        #expect(lateEL < earlyE * 1.5, "Cathedral late tail over-driven relative to direct+early: late=\(lateEL) vs early=\(earlyE)")
+
+        // Per-receiver phase decorrelation yields low L/R cross-correlation in the pure FDN tail
+        let dotLR = zip(lateL, lateR).map(*).reduce(0.0, +)
+        let corrLR = abs(dotLR) / max((lateEL * lateER).squareRoot(), 1e-30)
+        #expect(corrLR < 0.35, "Stereo diffuse FDN taps must be spatially decorrelated: |corr|=\(corrLR)")
+    }
 }

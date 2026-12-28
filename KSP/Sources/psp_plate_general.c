@@ -479,6 +479,7 @@ struct PSPGeneralPlate {
     double *zone_centers_xyz;   /* [num_zones * 3] */
     double *pin_xy;             /* [num_pins * 2] */
     double *pin_thickness_m;    /* [num_pins] */
+    double *pin_y_span_m;       /* [num_pins] */
     int32_t *pin_zone;          /* [num_pins] */
     double *gram_phi_sq;        /* [num_pins] */
     double *gram_slope_sq;      /* [num_pins] */
@@ -497,7 +498,7 @@ void psp_general_plate_destroy(PSPGeneralPlate *p) {
     free(p->air_mass_per_rho); free(p->air_alpha_cur);
     free(p->rayleigh_s2_ref); free(p->rayleigh_k_ref); free(p->rayleigh_ds2_dk);
     free(p->phi_to_mode); free(p->slope_to_mode); free(p->mode_to_zone_area);
-    free(p->zone_centers_xyz); free(p->pin_xy); free(p->pin_thickness_m); free(p->pin_zone);
+    free(p->zone_centers_xyz); free(p->pin_xy); free(p->pin_thickness_m); free(p->pin_y_span_m); free(p->pin_zone);
     free(p->gram_phi_sq); free(p->gram_slope_sq); free(p->gram_cross);
     free(p->vis_phi);
     free(p->scratch_modal_f); free(p->scratch_modal_a);
@@ -776,13 +777,19 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     const int32_t iy_map[4] = {0, 0, 2, 2};
     double total_area = 0.0;
 
-    /* Pre-evaluate 1D Hermite basis at 4 GL points */
+    /* Pre-evaluate 1D Hermite basis at 4 GL points and element endpoints s in {0, 1} */
     double Hx_g[4][4], dHx_g[4][4], d2Hx_g[4][4];
     double Hy_g[4][4], dHy_g[4][4], d2Hy_g[4][4];
     for (int g = 0; g < 4; ++g) {
         gp_hermite_1d(GL4_T[g], ax, Hx_g[g], dHx_g[g], d2Hx_g[g]);
         gp_hermite_1d(GL4_T[g], ay, Hy_g[g], dHy_g[g], d2Hy_g[g]);
     }
+    double HxE[2][4], dHxE[2][4], d2HxE_unused[4];
+    double HyE[2][4], dHyE[2][4], d2HyE_unused[4];
+    gp_hermite_1d(0.0, ax, HxE[0], dHxE[0], d2HxE_unused);
+    gp_hermite_1d(1.0, ax, HxE[1], dHxE[1], d2HxE_unused);
+    gp_hermite_1d(0.0, ay, HyE[0], dHyE[0], d2HyE_unused);
+    gp_hermite_1d(1.0, ay, HyE[1], dHyE[1], d2HyE_unused);
 
     for (int32_t ey = 0; ey < NY && alloc_ok; ++ey) {
         for (int32_t ex = 0; ex < NX && alloc_ok; ++ex) {
@@ -910,24 +917,76 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                 }
             }
 
+            /* Consistent 4-point GL perimeter rotational clamping stiffness k_rim along exposed element edges */
+            if (k_rim != 0.0) {
+                const bool vert_rim[2] = {
+                    (ex == 0)      || !elem_active[ey * NX + (ex - 1)],
+                    (ex == NX - 1) || !elem_active[ey * NX + (ex + 1)]
+                };
+                const bool horiz_rim[2] = {
+                    (ey == 0)      || !elem_active[(ey - 1) * NX + ex],
+                    (ey == NY - 1) || !elem_active[(ey + 1) * NX + ex]
+                };
+                for (int side = 0; side < 2; ++side) {
+                    if (vert_rim[side]) {
+                        for (int gy = 0; gy < 4; ++gy) {
+                            const double ds_y = GL4_W[gy] * ay;
+                            double N_wx[16];
+                            for (int c = 0; c < 4; ++c) {
+                                const int hx0 = ix_map[c], hy0 = iy_map[c], b = c * 4;
+                                N_wx[b + 0] = dHxE[side][hx0]     * Hy_g[gy][hy0];
+                                N_wx[b + 1] = dHxE[side][hx0 + 1] * Hy_g[gy][hy0];
+                                N_wx[b + 2] = dHxE[side][hx0]     * Hy_g[gy][hy0 + 1];
+                                N_wx[b + 3] = dHxE[side][hx0 + 1] * Hy_g[gy][hy0 + 1];
+                                if (gd[b + 2] == -2) {
+                                    gp_fold_oblique(&N_wx[b], node_nx[corners[c]], node_ny[corners[c]]);
+                                }
+                            }
+                            for (int i = 0; i < 16; ++i) {
+                                if (gd[i] < 0) continue;
+                                const double kw_i = k_rim * N_wx[i] * ds_y;
+                                if (kw_i == 0.0) continue;
+                                for (int j = i; j < 16; ++j) {
+                                    if (gd[j] < 0) continue;
+                                    Ke[i][j] += kw_i * N_wx[j];
+                                }
+                            }
+                        }
+                    }
+                    if (horiz_rim[side]) {
+                        for (int gx = 0; gx < 4; ++gx) {
+                            const double ds_x = GL4_W[gx] * ax;
+                            double N_wy[16];
+                            for (int c = 0; c < 4; ++c) {
+                                const int hx0 = ix_map[c], hy0 = iy_map[c], b = c * 4;
+                                N_wy[b + 0] = Hx_g[gx][hx0]     * dHyE[side][hy0];
+                                N_wy[b + 1] = Hx_g[gx][hx0 + 1] * dHyE[side][hy0];
+                                N_wy[b + 2] = Hx_g[gx][hx0]     * dHyE[side][hy0 + 1];
+                                N_wy[b + 3] = Hx_g[gx][hx0 + 1] * dHyE[side][hy0 + 1];
+                                if (gd[b + 2] == -2) {
+                                    gp_fold_oblique(&N_wy[b], node_nx[corners[c]], node_ny[corners[c]]);
+                                }
+                            }
+                            for (int i = 0; i < 16; ++i) {
+                                if (gd[i] < 0) continue;
+                                const double kw_i = k_rim * N_wy[i] * ds_x;
+                                if (kw_i == 0.0) continue;
+                                for (int j = i; j < 16; ++j) {
+                                    if (gd[j] < 0) continue;
+                                    Ke[i][j] += kw_i * N_wy[j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for (int i = 0; i < 16 && alloc_ok; ++i) {
                 if (gd[i] < 0) continue;
                 for (int j = i; j < 16 && alloc_ok; ++j) {
                     if (gd[j] < 0) continue;
                     alloc_ok = gp_trip_push(&trips, gd[i], gd[j], Ke[i][j], Me[i][j]);
                 }
-            }
-        }
-    }
-
-    /* Perimeter rotational clamping stiffness k_rim along all boundary normal-slope DOFs */
-    if (k_rim != 0.0 && alloc_ok) {
-        const double ds_bdy = 0.5 * (ax + ay);
-        for (int32_t nid = 0; nid < num_nodes && alloc_ok; ++nid) {
-            if (!node_is_bdy[nid]) continue;
-            int32_t g = (dof_map[nid * 4 + 1] >= 0) ? dof_map[nid * 4 + 1] : dof_map[nid * 4 + 2];
-            if (g >= 0) {
-                alloc_ok = gp_trip_push(&trips, g, g, k_rim * ds_bdy, 0.0);
             }
         }
     }
@@ -1091,6 +1150,7 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     p->zone_centers_xyz  = (double *)calloc((size_t)ZONES * 3, sizeof(double));
     p->pin_xy            = (double *)calloc((size_t)num_pins * 2, sizeof(double));
     p->pin_thickness_m   = (double *)calloc((size_t)num_pins, sizeof(double));
+    p->pin_y_span_m      = (double *)calloc((size_t)num_pins, sizeof(double));
     p->pin_zone          = (int32_t *)calloc((size_t)num_pins, sizeof(int32_t));
     p->gram_phi_sq       = (double *)calloc((size_t)num_pins, sizeof(double));
     p->gram_slope_sq     = (double *)calloc((size_t)num_pins, sizeof(double));
@@ -1120,6 +1180,17 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
         p->pin_xy[k * 2 + 0] = pins[k].x_m;
         p->pin_xy[k * 2 + 1] = pins[k].y_m;
         p->pin_thickness_m[k] = gp_thickness_at(cfg, pins[k].x_m, pins[k].y_m);
+        if (cfg->contains_fn == NULL) {
+            p->pin_y_span_m[k] = ly;
+        } else {
+            int32_t active_y_cnt = 0;
+            const double px_k = gp_clampd(pins[k].x_m, 1.0e-6 * lx, (1.0 - 1.0e-6) * lx);
+            for (int32_t s = 0; s < 256; ++s) {
+                const double y_s = (((double)s + 0.5) / 256.0) * ly;
+                if (gp_domain_contains(cfg, px_k, y_s)) active_y_cnt++;
+            }
+            p->pin_y_span_m[k] = fmax(0.15 * ly, (double)active_y_cnt * (ly / 256.0));
+        }
         double dlen = hypot(pins[k].dir_x, pins[k].dir_y);
         double sx = (dlen > 1e-12) ? (pins[k].dir_x / dlen) : 0.0;
         double sy = (dlen > 1e-12) ? (pins[k].dir_y / dlen) : 1.0;
@@ -1632,10 +1703,6 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
     const double eta = gp_clampd(si->wood_loss_factor, 1.0e-4, 0.5);
     const double rho_air = (cfg->air_density_kg_m3 > 0.0) ? cfg->air_density_kg_m3 : 1.204;
     const double c_air   = (cfg->speed_of_sound_m_s > 50.0) ? cfg->speed_of_sound_m_s : 343.0;
-    const double A_zone  = fmax(1.0e-4, plate->area_m2 / (double)Z);
-    const double L_z     = sqrt(A_zone);
-    const double L_zx    = (Z >= 4) ? fmax(0.05, 0.25 * si->width_x_m) : L_z;
-    const double L_zy    = fmax(0.05, A_zone / L_zx);
 
     const bool has_flex = (cfg->beam_EI_Nm2 > 0.0 && cfg->beam_mu_kg_m > 0.0);
     const double kB_unit = has_flex ? pow(cfg->beam_mu_kg_m / cfg->beam_EI_Nm2, 0.25) : 0.0;
@@ -1652,11 +1719,29 @@ PSPPlateContinuum * _Nullable psp_plate_continuum_create(
         const double h_k = fmax(1.0e-4, plate->pin_thickness_m[k]);
         const double I_k = (h_k * h_k * h_k) / 12.0;
 
+        const double pin_span_y = (plate->pin_y_span_m != NULL && plate->pin_y_span_m[k] > 0.0)
+            ? plate->pin_y_span_m[k]
+            : si->length_y_m;
+        double A_zone, L_zx, L_zy;
+        if (Z >= 8) {
+            L_zx = fmax(0.05, 0.25 * si->width_x_m);
+            L_zy = fmax(0.05, 0.5 * pin_span_y);
+            A_zone = L_zx * L_zy;
+        } else if (Z == 4) {
+            L_zx = fmax(0.05, 0.5 * si->width_x_m);
+            L_zy = fmax(0.05, 0.5 * pin_span_y);
+            A_zone = L_zx * L_zy;
+        } else {
+            A_zone = fmax(1.0e-4, plate->area_m2 / (double)Z);
+            L_zx = sqrt(A_zone);
+            L_zy = L_zx;
+        }
+
         const double D1 = I_k * Q11;
         const double D2 = I_k * Q22 + rib_EI_sp;
         const double D12_eff = I_k * (Q12 + 2.0 * Q66);
         const double m_eff = si->density_kg_m3 * h_k * (1.0 + fmax(0.0, si->rib_mass_ratio) * (h_mean / h_k));
-        const double M_plate = fmax(0.2, fma(m_eff, plate->area_m2, fmax(0.0, cfg->total_beam_mass_kg)));
+        const double M_plate = fmax(0.5, fma(m_eff, plate->area_m2, fmax(0.0, cfg->total_beam_mass_kg)));
 
         /* Angular average over [0, pi) for Cremer-Heckl orthotropic plate mobility & 2D directional wavenumber */
         double sum_inv_sqrt_D = 0.0, sum_inv_D = 0.0;

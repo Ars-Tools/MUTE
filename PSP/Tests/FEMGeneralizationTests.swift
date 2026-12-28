@@ -750,4 +750,74 @@ struct FEMGeneralizationTests {
                              apertureVolumeAccelerations: &blkA, frameCount: 64)
         #expect(blkZ.allSatisfy(\.isFinite) && blkA.allSatisfy(\.isFinite) && portedDrum.energyJoules > 0.0)
     }
+
+    @Test
+    func generalPlateConsistentObliqueRimGLIntegralAndLocalPinSpanContinuum() throws {
+        let lx = 1.48, ly = 1.95
+        // Tapered oblique wing planform: full length (~0.98 * ly) on bass side (x <= 0.45),
+        // tapering linearly along a ~28° bentside down to ~0.48 * ly at treble bout (x = 1.35).
+        let planform = FEM.PlatePlanform.custom(width: lx, length: ly) { pt in
+            guard pt.x > 0.01 && pt.x < lx - 0.01 && pt.y > 0.01 else { return false }
+            let t = min(max((pt.x - 0.45) / (lx - 0.45), 0.0), 1.0)
+            let yTop = (0.98 - 0.50 * t) * ly
+            return pt.y < yTop
+        }
+        let pins = [
+            FEM.PlatePin2D(position: SIMD2(0.28, 0.70)), // Bass spine: local Y-span ≈ 0.97 * ly
+            FEM.PlatePin2D(position: SIMD2(1.32, 0.45)), // Narrow treble bout: local Y-span ≈ 0.50 * ly
+        ]
+
+        func makeWing(kRim: Float64) throws -> FEM.GeneralPlate2D {
+            let si = PSPPlateParamsSI(
+                width_x_m: lx,
+                length_y_m: ly,
+                center_thickness_m: 0.0085,
+                edge_thickness_m: 0.0085,
+                density_kg_m3: 410.0,
+                Ex_Pa: 11.5e9,
+                Ey_Pa: 0.85e9,
+                Gxy_Pa: 0.72e9,
+                poisson_xy: 0.36,
+                rib_stiffness_factor: 8.0,
+                rib_mass_ratio: 0.22,
+                bridge_mass_kg_m: 0.0,
+                rim_rot_stiffness: kRim,
+                crown_arch_stiffness: 0.0,
+                wood_loss_factor: 0.015
+            )
+            return try #require(FEM.GeneralPlate2D(
+                params: si,
+                planform: planform,
+                nx: 14,
+                ny: 14,
+                pins: pins,
+                zoneCount: 8,
+                maxModes: 24,
+                maxModalFreqHz: 1800.0
+            ))
+        }
+
+        let wingHinged = try makeWing(kRim: 0.0)
+        let wingMedium = try makeWing(kRim: 1200.0)
+        let wingClamped = try makeWing(kRim: 80_000.0)
+
+        let fHinged = wingHinged.eigenfrequenciesHz
+        let fMedium = wingMedium.eigenfrequenciesHz
+        let fClamped = wingClamped.eigenfrequenciesHz
+        #expect(fHinged.count >= 6 && fMedium.count >= 6 && fClamped.count >= 6)
+        for m in 0..<6 {
+            #expect(fHinged[m] < fMedium[m] && fMedium[m] < fClamped[m],
+                    "Consistent 4-pt GL oblique rim integral must stiffen mode \(m): \(fHinged[m]) < \(fMedium[m]) < \(fClamped[m])")
+        }
+
+        // Uniform plate thickness isolates exact per-pin local Y-span scaling in PlateContinuum (Z = 8):
+        let cont = try #require(FEM.PlateContinuum(plate: wingMedium))
+        let L = cont.poleCount
+        #expect(L == 8)
+        let areas = cont.zoneArea
+        let bassAreaSq = areas[0..<L].map { $0 * $0 }.reduce(0.0, +)
+        let trebleAreaSq = areas[L..<(2 * L)].map { $0 * $0 }.reduce(0.0, +)
+        #expect(trebleAreaSq < 0.72 * bassAreaSq,
+                "Narrow treble bout pin must have smaller continuum radiation area^2 than wide bass pin: treble=\(trebleAreaSq) vs bass=\(bassAreaSq)")
+    }
 }
