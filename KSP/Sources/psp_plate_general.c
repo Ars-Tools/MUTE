@@ -665,10 +665,10 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
         }
     }
 
-    /* Assign free DOFs:
+    /* Assign free DOFs (Bogner-Fox-Schmit C1 Hermite):
      * - Interior nodes: 4 free DOFs (w, wx, wy, wxy)
-     * - Axis-aligned boundary nodes: w=0, tangential slope=0, twist=0 -> 1 free normal slope DOF
-     * - Oblique boundary nodes: w=0, twist=0, fold (wx, wy) -> single w_n at slot 1, mark slot 2 = -2 */
+     * - Boundary nodes: w=0, tangential slope=0, normal slope free (or folded onto slot 1 with slot 2 = -2 on interior
+     *   oblique staircase corners), and mixed cross-derivative wxy = d_s w_n (slot 3) ALWAYS free to prevent C1 locking! */
     int32_t n_free = 0;
     for (int32_t i = 0; i < num_nodes * 4; ++i) dof_map[i] = -1;
     for (int32_t ny_i = 0; ny_i < nodes_y; ++ny_i) {
@@ -681,21 +681,24 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                 dof_map[nid * 4 + 2] = n_free++;
                 dof_map[nid * 4 + 3] = n_free++;
             } else {
-                const double onx = node_nx[nid], ony = node_ny[nid];
-                /* Corner with both faces clamped or smooth oblique boundary? Allow 1 normal-slope DOF unless sharp corner */
-                const bool on_x_edge = (nx_i == 0 || nx_i == NX);
-                const bool on_y_edge = (ny_i == 0 || ny_i == NY);
-                if (on_x_edge && on_y_edge && !cfg->contains_fn) {
-                    /* Sharp rectangular corner: w=wx=wy=wxy=0 */
-                } else if (fabs(onx) > 0.995 && fabs(ony) < 0.095) {
-                    dof_map[nid * 4 + 1] = n_free++; /* wx is normal slope */
-                } else if (fabs(ony) > 0.995 && fabs(onx) < 0.095) {
-                    dof_map[nid * 4 + 2] = n_free++; /* wy is normal slope */
+                const bool sw = (nx_i > 0  && ny_i > 0  && elem_active[(ny_i - 1) * NX + (nx_i - 1)]);
+                const bool se = (nx_i < NX && ny_i > 0  && elem_active[(ny_i - 1) * NX + nx_i]);
+                const bool nw = (nx_i > 0  && ny_i < NY && elem_active[ny_i * NX + (nx_i - 1)]);
+                const bool ne = (nx_i < NX && ny_i < NY && elem_active[ny_i * NX + nx_i]);
+                const bool on_vert_rim = (nx_i == 0 || nx_i == NX);
+                const bool on_horz_rim = (ny_i == 0 || ny_i == NY);
+                const bool has_horz_rim = (nw != sw) || (ne != se);
+                const bool has_vert_rim = (sw != se) || (nw != ne);
+                if (has_horz_rim && has_vert_rim) {
+                    if (!(on_vert_rim || on_horz_rim)) {
+                        dof_map[nid * 4 + 1] = n_free++;
+                        dof_map[nid * 4 + 2] = -2;
+                    }
                 } else {
-                    /* Oblique boundary: fold (wx, wy) onto normal slope w_n at slot 1, sentinel -2 at slot 2 */
-                    dof_map[nid * 4 + 1] = n_free++;
-                    dof_map[nid * 4 + 2] = -2;
+                    if (!has_horz_rim) dof_map[nid * 4 + 1] = n_free++;
+                    if (!has_vert_rim) dof_map[nid * 4 + 2] = n_free++;
                 }
+                dof_map[nid * 4 + 3] = n_free++;
             }
         }
     }
@@ -726,11 +729,21 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
         }
     }
 
-    /* Precompute 4-point Gauss-Legendre on [0, 1] */
-    static const double GL4_T[4] = { 0.06943184420297371239, 0.33000947820757186760,
-                                     0.66999052179242813240, 0.93056815579702628761 };
-    static const double GL4_W[4] = { 0.17392742256872692869, 0.32607257743127307131,
-                                     0.32607257743127307131, 0.17392742256872692869 };
+    /* Precompute 5-point Gauss-Legendre on [0, 1] (exact up to degree 9) */
+    static const double GL5_T[5] = {
+        0.04691007703066800360,
+        0.23076534494715845448,
+        0.50000000000000000000,
+        0.76923465505284154552,
+        0.95308992296933199640
+    };
+    static const double GL5_W[5] = {
+        0.11846344252809454376,
+        0.23931433524968323402,
+        0.28444444444444444444,
+        0.23931433524968323402,
+        0.11846344252809454376
+    };
 
     double Qrot[3][3];
     gp_rotated_Q(&cfg->base, cfg->grain_angle_rad, Qrot);
@@ -777,12 +790,12 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     const int32_t iy_map[4] = {0, 0, 2, 2};
     double total_area = 0.0;
 
-    /* Pre-evaluate 1D Hermite basis at 4 GL points and element endpoints s in {0, 1} */
-    double Hx_g[4][4], dHx_g[4][4], d2Hx_g[4][4];
-    double Hy_g[4][4], dHy_g[4][4], d2Hy_g[4][4];
-    for (int g = 0; g < 4; ++g) {
-        gp_hermite_1d(GL4_T[g], ax, Hx_g[g], dHx_g[g], d2Hx_g[g]);
-        gp_hermite_1d(GL4_T[g], ay, Hy_g[g], dHy_g[g], d2Hy_g[g]);
+    /* Pre-evaluate 1D Hermite basis at 5 GL points and element endpoints s in {0, 1} */
+    double Hx_g[5][4], dHx_g[5][4], d2Hx_g[5][4];
+    double Hy_g[5][4], dHy_g[5][4], d2Hy_g[5][4];
+    for (int g = 0; g < 5; ++g) {
+        gp_hermite_1d(GL5_T[g], ax, Hx_g[g], dHx_g[g], d2Hx_g[g]);
+        gp_hermite_1d(GL5_T[g], ay, Hy_g[g], dHy_g[g], d2Hy_g[g]);
     }
     double HxE[2][4], dHxE[2][4], d2HxE_unused[4];
     double HyE[2][4], dHyE[2][4], d2HyE_unused[4];
@@ -811,11 +824,11 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
             const double x0 = (double)ex * ax;
             const double y0 = (double)ey * ay;
 
-            for (int gy = 0; gy < 4; ++gy) {
-                const double y = y0 + GL4_T[gy] * ay;
-                for (int gx = 0; gx < 4; ++gx) {
-                    const double x = x0 + GL4_T[gx] * ax;
-                    const double dA = ax * ay * GL4_W[gx] * GL4_W[gy];
+            for (int gy = 0; gy < 5; ++gy) {
+                const double y = y0 + GL5_T[gy] * ay;
+                for (int gx = 0; gx < 5; ++gx) {
+                    const double x = x0 + GL5_T[gx] * ax;
+                    const double dA = ax * ay * GL5_W[gx] * GL5_W[gy];
                     total_area += dA;
 
                     const double h = gp_thickness_at(cfg, x, y);
@@ -917,7 +930,7 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                 }
             }
 
-            /* Consistent 4-point GL perimeter rotational clamping stiffness k_rim along exposed element edges */
+            /* Consistent 5-point GL perimeter rotational clamping stiffness k_rim along exposed element edges */
             if (k_rim != 0.0) {
                 const bool vert_rim[2] = {
                     (ex == 0)      || !elem_active[ey * NX + (ex - 1)],
@@ -929,8 +942,8 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                 };
                 for (int side = 0; side < 2; ++side) {
                     if (vert_rim[side]) {
-                        for (int gy = 0; gy < 4; ++gy) {
-                            const double ds_y = GL4_W[gy] * ay;
+                        for (int gy = 0; gy < 5; ++gy) {
+                            const double ds_y = GL5_W[gy] * ay;
                             double N_wx[16];
                             for (int c = 0; c < 4; ++c) {
                                 const int hx0 = ix_map[c], hy0 = iy_map[c], b = c * 4;
@@ -954,8 +967,8 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
                         }
                     }
                     if (horiz_rim[side]) {
-                        for (int gx = 0; gx < 4; ++gx) {
-                            const double ds_x = GL4_W[gx] * ax;
+                        for (int gx = 0; gx < 5; ++gx) {
+                            const double ds_x = GL5_W[gx] * ax;
                             double N_wy[16];
                             for (int c = 0; c < 4; ++c) {
                                 const int hx0 = ix_map[c], hy0 = iy_map[c], b = c * 4;
