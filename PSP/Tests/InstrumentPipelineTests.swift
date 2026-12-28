@@ -852,4 +852,76 @@ struct InstrumentPipelineTestCases {
         let mag6k = continuumAccelMag(pin: 0, freqHz: 6000.0)
         #expect(magC8 > 0.35 * min(mag3k, mag6k), "High-treble C8 (4186 Hz) radiation must remain smooth without 1D sinc notch")
     }
+
+    @Test
+    func kspHookRegistrationAndNavierOrthotropicPlateParityViaMUSELinAlgEigs() throws {
+        // Verify both `dlsym` fallback (after clearing atomic hook) and explicit `FEM.installKSPHooks()`
+        var params = PSPPlateParamsSI()
+        let lx = 0.64, ly = 0.52, h = 0.006, rho = 440.0
+        let ex = 11.0e9, ey = 1.1e9, gxy = 0.75e9, nuXY = 0.32
+        params.width_x_m = lx
+        params.length_y_m = ly
+        params.center_thickness_m = h
+        params.edge_thickness_m = h
+        params.density_kg_m3 = rho
+        params.Ex_Pa = ex
+        params.Ey_Pa = ey
+        params.Gxy_Pa = gxy
+        params.poisson_xy = nuXY
+        params.wood_loss_factor = 0.01
+
+        psp_general_plate_register_eigs_hook(nil)
+        var cCfg = PSPGeneralPlateConfig()
+        cCfg.base = params
+        cCfg.nx = 8
+        cCfg.ny = 8
+        cCfg.max_modes = 6
+        cCfg.max_modal_freq_hz = 4000.0
+        cCfg.air_density_kg_m3 = 0.0
+        cCfg.speed_of_sound_m_s = 343.0
+        cCfg.sample_rate_hz = 48_000.0
+        var cPin = PSPPlatePinSpec(x_m: 0.25, y_m: 0.21, dir_x: 0.0, dir_y: 1.0)
+        var dlsymStatus = PSP_EIGS_INVALID_ARGUMENT
+        let dlsymPtr = psp_general_plate_create(&cCfg, nil, 0, &cPin, 1, nil, 2, 0.80, &dlsymStatus)
+        #expect(dlsymPtr != nil && dlsymStatus == PSP_EIGS_OK)
+        if let dlsymPtr { psp_general_plate_destroy(dlsymPtr) }
+
+        FEM.installKSPHooks()
+        let plate = try #require(FEM.GeneralPlate2D(
+            params: params,
+            nx: 14,
+            ny: 14,
+            pins: [FEM.PlatePin2D(position: SIMD2(0.25, 0.21))],
+            zoneCount: 2,
+            maxModes: 8,
+            maxModalFreqHz: 4000.0,
+            airDensity: 0.0,
+            sampleRate: 48_000.0
+        ))
+        #expect(plate.solveStatus == .ok)
+        #expect(plate.modeCount >= 6)
+        #expect(plate.maxCertificateResidual < 1e-9)
+
+        let nuYX = nuXY * (ey / ex)
+        let denom = 1.0 - nuXY * nuYX
+        let ih = (h * h * h) / 12.0
+        let d11 = ih * ex / denom
+        let d22 = ih * ey / denom
+        let d12 = ih * nuXY * ey / denom
+        let d66 = ih * gxy
+        var navierHz: [Float64] = []
+        for m in 1...8 {
+            for n in 1...8 {
+                let kx = Float64(m) * .pi / lx
+                let ky = Float64(n) * .pi / ly
+                let om2 = (d11 * pow(kx, 4) + 2.0 * (d12 + 2.0 * d66) * kx * kx * ky * ky + d22 * pow(ky, 4)) / (rho * h)
+                navierHz.append(om2.squareRoot() / (2.0 * .pi))
+            }
+        }
+        navierHz.sort()
+        for idx in 0..<6 {
+            let relErr = abs(plate.eigenfrequenciesHz[idx] - navierHz[idx]) / navierHz[idx]
+            #expect(relErr < 1e-3, "Navier orthotropic plate mode \(idx) mismatch: got \(plate.eigenfrequenciesHz[idx]) vs \(navierHz[idx])")
+        }
+    }
 }

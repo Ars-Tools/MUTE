@@ -36,7 +36,6 @@ module Acoustica {
     header "bem.h"
     header "psp_direct_bem.h"
     header "psp_fem_helmholtz.h"
-    header "psp_sparse_eigs.h"
     header "psp_stiff_string.h"
     textual header "psp_stiff_string_contact.h"
     header "psp_plate_fem.h"

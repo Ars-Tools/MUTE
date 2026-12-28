@@ -52,7 +52,7 @@ let package = Package(
     ],
 	dependencies: [
 		.package(url: "https://github.com/ars-tools/muce", branch: "release"),
-        .package(url: "https://github.com/ars-tools/muse", branch: "release"),
+        .package(url: "https://github.com/ars-tools/muse", branch: "experimental"),
     ],
     targets: [
 		.target(
@@ -287,6 +287,7 @@ let package = Package(
                 "KSP",
                 .product(name: "MUSE.Primitives", package: "MUSE"),
                 .product(name: "MUSE.Essentials", package: "MUSE"),
+                .product(name: "MUSE.Algorithms", package: "MUSE"),
                 .product(name: "MUSE.Special", package: "MUSE"),
                 .product(name: "MUCE.Auxiliary", package: "MUCE"),
             ],

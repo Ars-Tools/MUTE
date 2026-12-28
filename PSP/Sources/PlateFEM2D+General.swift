@@ -223,6 +223,7 @@ extension FEM {
             thickness: (@Sendable (SIMD2<Float64>) -> Float64)? = nil,
             zoneFunction: (@Sendable (SIMD2<Float64>) -> Int)? = nil
         ) {
+            FEM.installKSPHooks()
             guard !pins.isEmpty else { return nil }
             var si = params
             if let planform {

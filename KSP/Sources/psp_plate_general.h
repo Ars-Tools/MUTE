@@ -9,7 +9,6 @@
 #define MUTE_PSP_PLATE_GENERAL_H
 
 #include "psp_plate_fem.h"
-#include "psp_sparse_eigs.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +18,32 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/// Diagnostic status returned by `psp_general_plate_create`.
+typedef enum {
+    PSP_EIGS_OK                   = 0, ///< Converged and passed residual certificate
+    PSP_EIGS_INVALID_ARGUMENT     = 1, ///< Null pointers, non-positive dimension/count, or invalid parameters
+    PSP_EIGS_FACTORIZATION_FAILED = 2, ///< Stiffness/mass pencil is not symmetric positive definite
+    PSP_EIGS_NOT_CONVERGED        = 3, ///< Eigensolver did not reach Ritz tolerance
+    PSP_EIGS_VERIFICATION_FAILED  = 4  ///< Residual certificate exceeded tolerance
+} PSPSparseEigsStatus;
+
+/// External sparse generalized eigensolver hook (`K x = lambda M x` for lower-triangle symmetric CSC).
+/// Returns solved mode count `>= 0` on `PSP_EIGS_OK`, or negative `-PSPSparseEigsStatus` on failure.
+typedef int32_t (*PSPSparseEigsLowestHook)(
+    int32_t n,
+    const long *column_starts,
+    const int *row_indices,
+    const double *stiffness,
+    const double *mass,
+    int32_t max_count,
+    double max_eigenvalue,
+    double *out_eigenvalues,
+    double *out_eigenvectors
+);
+
+/// Register the sparse generalized eigensolver hook (`MUSE.LinAlg.eigs` installed by `MUTE.PSP.FEM.installKSPHooks()`).
+void psp_general_plate_register_eigs_hook(PSPSparseEigsLowestHook _Nullable hook);
 
 /// Domain membership callback for arbitrary 2D plate planforms (returns true inside Ω).
 typedef bool (*PSPPlateDomainFn)(double x_m, double y_m, void * _Nullable ctx);
@@ -76,7 +101,7 @@ typedef struct {
 /// Opaque dynamically allocated generalized 2-port C1 Hermite plate modal resonator.
 typedef struct PSPGeneralPlate PSPGeneralPlate;
 
-/// Assemble & solve an arbitrary-planform 2D orthotropic plate via Sparse Block Lanczos (`psp_sparse_eigs_lowest`).
+/// Assemble & solve an arbitrary-planform 2D orthotropic plate via the registered sparse eigensolver hook (`MUSE.LinAlg.eigs`).
 PSPGeneralPlate * _Nullable psp_general_plate_create(
     const PSPGeneralPlateConfig *config,
     const PSPPlateStiffener1D * _Nullable stiffeners,
