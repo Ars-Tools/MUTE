@@ -83,6 +83,27 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_plan_create(
     const double * _Nullable rim_detour_m
 );
 
+/// Build a receiver-independent BEM operator plan (`receivers` / `rad_quad` omitted) for Stage 1 panel density solving.
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_operator_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPanel3D * _Nullable panels,
+    int32_t panel_count,
+    const simd_double3 *sources,
+    int32_t source_count
+);
+
+/// Build a lightweight radiation-only plan (`O(N^2)` panel operator tables omitted) for Stage 2 field evaluation from cached `mu_tilde`.
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_radiation_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPanel3D * _Nullable panels,
+    int32_t panel_count,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m
+);
+
 void psp_open_screen_cq_plan_destroy(PSPOpenScreenCQPlan *plan);
 
 int32_t psp_open_screen_cq_plan_fir_length(const PSPOpenScreenCQPlan *plan);
@@ -121,6 +142,12 @@ bool psp_open_screen_cq_plan_solve_bin_cpu(
     const PSPOpenScreenCQPlan *plan,
     int32_t active_index,
     DSPDoubleComplex *out_mu_tilde
+);
+
+/// Solve all active frequency bins (`[active_bin_count * source_count * panel_count]` `mu_tilde` densities) in parallel on CPU via LAPACK `zgesv_`.
+bool psp_open_screen_cq_plan_solve_all_cpu(
+    const PSPOpenScreenCQPlan *plan,
+    DSPDoubleComplex *out_all_mu_tilde
 );
 
 double psp_open_screen_cq_plan_verify_bin_residual(

@@ -403,7 +403,8 @@ extension BEM {
 
     /// Synthesize full-band (`0 .. fs/2`) causal separated `(H_dir, H_refl)` FIRs from oriented 3D panels
     /// via Phase-Extracted 3D Panel CQ-BEM (using Metal 4 Batched GMRES when `solver.gpuTolerance > 0`,
-    /// or parallel Accelerate LAPACK `zgesv_` when `solver` is `.cpu` / `.lu`).
+    /// or parallel Accelerate LAPACK `zgesv_` when `solver` is `.cpu` / `.lu`), optionally reusing cached
+    /// receiver-independent panel jump densities `μ̃` from `cache` on receiver/detour/enclosure updates.
     public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
         panels: Array<OpenScreenPanel3D>,
         sources: Array<BaffledVolumeSource3D>,
@@ -418,181 +419,41 @@ extension BEM {
         baffleCutoffRadPerSec: Float64? = nil,
         rimDetours: Array<Float64>? = nil,
         enclosure: OpenScreenEnclosureTransfer? = nil,
-        solver: Solver
+        solver: Solver,
+        cache: OpenScreenCQCache? = nil
     ) throws -> OpenScreenCQResult {
         precondition(!sources.isEmpty && !receivers.isEmpty)
-        let resolvedFIR = firLength ?? recommendedOpenScreenFIRLength(sampleRate: sampleRate)
-        precondition(resolvedFIR >= MIMOConvolver.minFIRLength
-                     && resolvedFIR <= MIMOConvolver.maxSupportedFIRLength
-                     && (resolvedFIR & (resolvedFIR - 1)) == 0)
-
-        let zCount = sources.count
-        let mCount = receivers.count
-        let c0 = max(1.0, speedOfSound)
-        let rho0 = max(1e-6, airDensity ?? sources.first?.airDensity ?? 1.204)
-
-        let resolvedBaffleCutoff: Float64
-        if let baffleCutoffRadPerSec {
-            resolvedBaffleCutoff = max(0.0, baffleCutoffRadPerSec)
-        } else if let rBaf = sources.first?.baffleRadius, rBaf > 1e-5 {
-            resolvedBaffleCutoff = c0 / (0.40 * rBaf)
-        } else {
-            resolvedBaffleCutoff = 0.0
-        }
-
-        var cfg = PSPOpenScreenCQConfig(
-            sample_rate_hz: sampleRate,
-            fir_length: Int32(resolvedFIR),
-            speed_of_sound_m_s: c0,
-            air_density_kg_m3: rho0,
-            advance_seconds: advanceSeconds.map { max(0.0, $0) } ?? -1.0,
-            laplace_damping_s_inv: laplaceDamping ?? 0.0,
-            max_frequency_hz: maxFrequencyHz ?? 0.0,
-            baffle_cutoff_rad_s: resolvedBaffleCutoff,
-            enclosure_closed_weight: enclosure?.closedWeight ?? 0.0,
-            enclosure_cutoff_rad_s: enclosure.map { 2.0 * .pi * $0.cutoffHz } ?? 0.0,
-            enclosure_lp_scale: enclosure?.lowPassScale ?? 0.52
+        let key = OpenScreenSolvedDensities.makeKey(
+            panels: panels,
+            sources: sources,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            speedOfSound: speedOfSound,
+            airDensity: airDensity
         )
 
-        let cPanels = panels.map(\.cPanel)
-        let cSources = sources.map(\.position)
-        let validDetours: Array<Float64>? = (rimDetours?.count == zCount * mCount) ? rimDetours : nil
-
-        let totalSamples = zCount * mCount * resolvedFIR
-        var hDirOut = Array<Float64>(repeating: 0.0, count: totalSamples)
-        var hReflOut = Array<Float64>(repeating: 0.0, count: totalSamples)
-
-        // Metal 4 Batched Phase-Extracted GMRES path when `gpuTolerance > 0` and panels are non-empty
-        if solver.gpuTolerance > 0.0 && !cPanels.isEmpty {
-            let planOpt: OpaquePointer? = cPanels.withUnsafeBufferPointer { panBuf in
-                cSources.withUnsafeBufferPointer { srcBuf in
-                    receivers.withUnsafeBufferPointer { recBuf in
-                        if let validDetours {
-                            return validDetours.withUnsafeBufferPointer { detBuf in
-                                psp_open_screen_cq_plan_create(
-                                    &cfg,
-                                    panBuf.baseAddress, Int32(cPanels.count),
-                                    srcBuf.baseAddress.unsafelyUnwrapped, Int32(zCount),
-                                    recBuf.baseAddress.unsafelyUnwrapped, Int32(mCount),
-                                    detBuf.baseAddress
-                                )
-                            }
-                        } else {
-                            return psp_open_screen_cq_plan_create(
-                                &cfg,
-                                panBuf.baseAddress, Int32(cPanels.count),
-                                srcBuf.baseAddress.unsafelyUnwrapped, Int32(zCount),
-                                recBuf.baseAddress.unsafelyUnwrapped, Int32(mCount),
-                                nil
-                            )
-                        }
-                    }
-                }
+        let solved: OpenScreenSolvedDensities
+        if let cache {
+            if let hit = cache.lookup(key) {
+                solved = hit
+            } else {
+                let computed = try solveOpenScreenCQDensities(key: key, solver: solver)
+                cache.store(computed)
+                solved = computed
             }
-
-            if let plan = planOpt {
-                defer { psp_open_screen_cq_plan_destroy(plan) }
-                let adv = psp_open_screen_cq_plan_advance_seconds(plan)
-                let sigma = psp_open_screen_cq_plan_laplace_damping(plan)
-
-                let gmresCfg = (solver as? BEM.GMRES) ?? BEM.GMRES(
-                    tolerance: solver.gpuTolerance,
-                    on: solver.metalCommandQueue,
-                    serializer: solver.metalQueueSerializer,
-                    with: solver.metalCompiler
-                )
-                if let engine = MetalOpenScreenCQEngine(
-                    plan: plan,
-                    on: solver.metalCommandQueue,
-                    serializer: solver.metalQueueSerializer,
-                    with: solver.metalCompiler
-                ), let allMu = engine.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg) {
-                    let synthOK = allMu.withUnsafeBufferPointer { muBuf in
-                        hDirOut.withUnsafeMutableBufferPointer { dirBuf in
-                            hReflOut.withUnsafeMutableBufferPointer { reflBuf in
-                                psp_open_screen_cq_synthesize_from_densities(
-                                    plan,
-                                    muBuf.baseAddress,
-                                    dirBuf.baseAddress.unsafelyUnwrapped,
-                                    reflBuf.baseAddress.unsafelyUnwrapped
-                                )
-                            }
-                        }
-                    }
-                    if synthOK {
-                        return OpenScreenCQResult(
-                            zoneCount: zCount,
-                            micCount: mCount,
-                            firLength: resolvedFIR,
-                            sampleRate: sampleRate,
-                            advanceSeconds: adv,
-                            laplaceDamping: sigma,
-                            hDirect: hDirOut,
-                            hReflect: hReflOut
-                        )
-                    }
-                }
-            }
+        } else {
+            solved = try solveOpenScreenCQDensities(key: key, solver: solver)
         }
 
-        // Pure CPU parallel fp64 LAPACK `zgesv_` path (also serves as fallback when Metal is unavailable / panelCount == 0)
-        var resolvedAdv = 0.0
-        let cpuOK: Bool = cSources.withUnsafeBufferPointer { srcBuf in
-            let srcPtr = srcBuf.baseAddress.unsafelyUnwrapped
-            return receivers.withUnsafeBufferPointer { recBuf in
-                let recPtr = recBuf.baseAddress.unsafelyUnwrapped
-                return hDirOut.withUnsafeMutableBufferPointer { dirBuf in
-                    let dirPtr = dirBuf.baseAddress.unsafelyUnwrapped
-                    return hReflOut.withUnsafeMutableBufferPointer { reflBuf in
-                        let reflPtr = reflBuf.baseAddress.unsafelyUnwrapped
-                        func runWithPanels(_ panPtr: UnsafePointer<PSPOpenScreenPanel3D>?, _ panCnt: Int32) -> Bool {
-                            if let validDetours {
-                                return validDetours.withUnsafeBufferPointer { detBuf in
-                                    psp_open_screen_cq_solve(
-                                        &cfg, panPtr, panCnt,
-                                        srcPtr, Int32(zCount),
-                                        recPtr, Int32(mCount),
-                                        detBuf.baseAddress,
-                                        dirPtr, reflPtr,
-                                        &resolvedAdv
-                                    )
-                                }
-                            } else {
-                                return psp_open_screen_cq_solve(
-                                    &cfg, panPtr, panCnt,
-                                    srcPtr, Int32(zCount),
-                                    recPtr, Int32(mCount),
-                                    nil,
-                                    dirPtr, reflPtr,
-                                    &resolvedAdv
-                                )
-                            }
-                        }
-                        if cPanels.isEmpty {
-                            return runWithPanels(nil, 0)
-                        } else {
-                            return cPanels.withUnsafeBufferPointer { panBuf in
-                                runWithPanels(panBuf.baseAddress, Int32(cPanels.count))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        guard cpuOK else {
-            throw BEM.Error.internalError
-        }
-        let sigmaOut = laplaceDamping ?? (1.5 * sampleRate / Float64(resolvedFIR))
-        return OpenScreenCQResult(
-            zoneCount: zCount,
-            micCount: mCount,
-            firLength: resolvedFIR,
-            sampleRate: sampleRate,
-            advanceSeconds: resolvedAdv,
-            laplaceDamping: sigmaOut,
-            hDirect: hDirOut,
-            hReflect: hReflOut
+        return try synthesizeOpenScreenCQ(
+            solved: solved,
+            receivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure
         )
     }
 
@@ -610,7 +471,8 @@ extension BEM {
         laplaceDamping: Float64? = nil,
         maxFrequencyHz: Float64? = nil,
         options: BEM.IndirectOptions = .init(formulation: .doubleLayer, normalOrientation: .outwardFromDomain),
-        solver: Solver
+        solver: Solver,
+        cache: OpenScreenCQCache? = nil
     ) throws -> OpenScreenCQResult {
         var panels = extractPanels(from: screen)
         if options.normalOrientation == .intoDomain {
@@ -629,7 +491,8 @@ extension BEM {
             advanceSeconds: advanceSeconds,
             laplaceDamping: laplaceDamping,
             maxFrequencyHz: maxFrequencyHz,
-            solver: solver
+            solver: solver,
+            cache: cache
         )
     }
 

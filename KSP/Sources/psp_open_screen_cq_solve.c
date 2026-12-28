@@ -365,81 +365,76 @@ bool psp_open_screen_cq_synthesize_from_densities(
     }
 
     if (act_cnt > 0) {
-        long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        long const usable = ncpu - 2L;
-        size_t const workers = (size_t)(usable < 1L ? 1L : (usable > OSCQ_MAX_WORKERS ? OSCQ_MAX_WORKERS : usable));
+        dispatch_apply((size_t)act_cnt, DISPATCH_APPLY_AUTO, ^(size_t a_idx_u) {
+            int32_t const a_idx = (int32_t)a_idx_u;
+            int32_t const bin = p->active_bins[a_idx];
+            double const k_real = p->active_k_real[a_idx];
+            double const aa_win = p->active_aa_win[a_idx];
+            double const omega = k_real * c0;
+            double _Complex const s_lap = sigma_lap + I * omega;
+            double _Complex const k_c = k_real - I * k_imag_neg;
+            double _Complex const baffle_tf = (p->baffle_cutoff_rad_s > 0.0)
+                ? (s_lap / (s_lap + p->baffle_cutoff_rad_s))
+                : 1.0;
+            double _Complex const enc_tf = (p->enclosure_closed_w > 1.0e-5)
+                ? ((1.0 - p->enclosure_closed_w) +
+                   p->enclosure_closed_w * (p->enclosure_lp_scale * p->enclosure_cutoff_rad_s / (s_lap + p->enclosure_cutoff_rad_s)))
+                : 1.0;
+            double _Complex const phase_advance = aa_win * baffle_tf * enc_tf * cexp(s_lap * t_pre_offset);
 
-        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t worker) {
-            for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
-                int32_t const bin = p->active_bins[a_idx];
-                double const k_real = p->active_k_real[a_idx];
-                double const aa_win = p->active_aa_win[a_idx];
-                double const omega = k_real * c0;
-                double _Complex const s_lap = sigma_lap + I * omega;
-                double _Complex const k_c = k_real - I * k_imag_neg;
-                double _Complex const baffle_tf = (p->baffle_cutoff_rad_s > 0.0)
-                    ? (s_lap / (s_lap + p->baffle_cutoff_rad_s))
-                    : 1.0;
-                double _Complex const enc_tf = (p->enclosure_closed_w > 1.0e-5)
-                    ? ((1.0 - p->enclosure_closed_w) +
-                       p->enclosure_closed_w * (p->enclosure_lp_scale * p->enclosure_cutoff_rad_s / (s_lap + p->enclosure_cutoff_rad_s)))
-                    : 1.0;
-                double _Complex const phase_advance = aa_win * baffle_tf * enc_tf * cexp(s_lap * t_pre_offset);
+            simd_double4 const kr_v  = (simd_double4)k_real;
+            simd_double4 const nkr_v = (simd_double4)(-k_real);
 
-                simd_double4 const kr_v  = (simd_double4)k_real;
-                simd_double4 const nkr_v = (simd_double4)(-k_real);
+            for (int32_t z = 0; z < Z; ++z) {
+                const double _Complex *mu_z = (N > 0)
+                    ? (const double _Complex *)(all_mu_tilde + ((size_t)a_idx * (size_t)Z + (size_t)z) * (size_t)N)
+                    : NULL;
 
-                for (int32_t z = 0; z < Z; ++z) {
-                    const double _Complex *mu_z = (N > 0)
-                        ? (const double _Complex *)(all_mu_tilde + ((size_t)a_idx * (size_t)Z + (size_t)z) * (size_t)N)
-                        : NULL;
+                for (int32_t ch = 0; ch < M; ++ch) {
+                    size_t const zm_idx = (size_t)z * (size_t)M + (size_t)ch;
+                    double _Complex p_scat_dir = 0.0;
+                    double _Complex p_scat_refl = 0.0;
 
-                    for (int32_t ch = 0; ch < M; ++ch) {
-                        size_t const zm_idx = (size_t)z * (size_t)M + (size_t)ch;
-                        double _Complex p_scat_dir = 0.0;
-                        double _Complex p_scat_refl = 0.0;
-
-                        if (N > 0 && mu_z != NULL) {
-                            const OSCQRadQuad *rq_base = p->rad_quad + zm_idx * (size_t)N;
-                            for (int32_t e = 0; e < N; ++e) {
-                                double _Complex const mu_tilde = mu_z[e];
-                                const OSCQRadQuad *rq = &rq_base[e];
-                                simd_double4 acc_re = 0.0, acc_im = 0.0;
-                                for (int b = 0; b < OSCQ_GL2D_VEC4; ++b) {
-                                    simd_double4 const sinc_2d = oscq_sinc2_d4(kr_v * rq->gx_sub_v[b], kr_v * rq->gy_sub_v[b]);
-                                    simd_double4 const sc = sinc_2d * rq->base_damped_v[b];
-                                    simd_double4 sin_v, cos_v;
-                                    oscq_sincos_d4(nkr_v * rq->r_tot_v[b], &sin_v, &cos_v);
-                                    simd_double4 const ikrm_re = rq->rm_re_v[b];
-                                    simd_double4 const ikrm_im = kr_v * rq->r_mic_v[b];
-                                    acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
-                                    acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
-                                }
-                                double _Complex const panel_int = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
-                                double _Complex const p_pan = mu_tilde * panel_int;
-                                double const w_in = rq->inner_weight;
-                                p_scat_dir  += (1.0 - w_in) * p_pan;
-                                p_scat_refl += w_in * p_pan;
+                    if (N > 0 && mu_z != NULL) {
+                        const OSCQRadQuad *rq_base = p->rad_quad + zm_idx * (size_t)N;
+                        for (int32_t e = 0; e < N; ++e) {
+                            double _Complex const mu_tilde = mu_z[e];
+                            const OSCQRadQuad *rq = &rq_base[e];
+                            simd_double4 acc_re = 0.0, acc_im = 0.0;
+                            for (int b = 0; b < OSCQ_GL2D_VEC4; ++b) {
+                                simd_double4 const sinc_2d = oscq_sinc2_d4(kr_v * rq->gx_sub_v[b], kr_v * rq->gy_sub_v[b]);
+                                simd_double4 const sc = sinc_2d * rq->base_damped_v[b];
+                                simd_double4 sin_v, cos_v;
+                                oscq_sincos_d4(nkr_v * rq->r_tot_v[b], &sin_v, &cos_v);
+                                simd_double4 const ikrm_re = rq->rm_re_v[b];
+                                simd_double4 const ikrm_im = kr_v * rq->r_mic_v[b];
+                                acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
+                                acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
                             }
+                            double _Complex const panel_int = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
+                            double _Complex const p_pan = mu_tilde * panel_int;
+                            double const w_in = rq->inner_weight;
+                            p_scat_dir  += (1.0 - w_in) * p_pan;
+                            p_scat_refl += w_in * p_pan;
                         }
-
-                        double const R_dir = p->R_dir_zm[zm_idx];
-                        double const detour = p->dR_rim[zm_idx];
-                        double s_dir, c_dir;
-                        sincos(-k_real * R_dir, &s_dir, &c_dir);
-                        double _Complex rim_diff = 1.0;
-                        if (detour > 1.0e-5) {
-                            double s_rim, c_rim;
-                            sincos(-k_real * detour, &s_rim, &c_rim);
-                            rim_diff = (p->rim_damp_zm[zm_idx] * (c_rim + I * s_rim))
-                                     / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
-                        }
-                        double _Complex const p_free = (p->p_free_amp_zm[zm_idx] * (c_dir + I * s_dir)) * rim_diff;
-
-                        size_t const out_idx = zm_idx * (size_t)N_BINS + (size_t)bin;
-                        H_dir[out_idx]  = (p_free + p_scat_dir) * phase_advance;
-                        H_refl[out_idx] = p_scat_refl * phase_advance;
                     }
+
+                    double const R_dir = p->R_dir_zm[zm_idx];
+                    double const detour = p->dR_rim[zm_idx];
+                    double s_dir, c_dir;
+                    sincos(-k_real * R_dir, &s_dir, &c_dir);
+                    double _Complex rim_diff = 1.0;
+                    if (detour > 1.0e-5) {
+                        double s_rim, c_rim;
+                        sincos(-k_real * detour, &s_rim, &c_rim);
+                        rim_diff = (p->rim_damp_zm[zm_idx] * (c_rim + I * s_rim))
+                                 / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
+                    }
+                    double _Complex const p_free = (p->p_free_amp_zm[zm_idx] * (c_dir + I * s_dir)) * rim_diff;
+
+                    size_t const out_idx = zm_idx * (size_t)N_BINS + (size_t)bin;
+                    H_dir[out_idx]  = (p_free + p_scat_dir) * phase_advance;
+                    H_refl[out_idx] = p_scat_refl * phase_advance;
                 }
             }
         });
@@ -537,6 +532,65 @@ bool psp_open_screen_cq_synthesize_from_densities(
     return true;
 }
 
+bool psp_open_screen_cq_plan_solve_all_cpu(
+    const PSPOpenScreenCQPlan *plan,
+    DSPDoubleComplex *out_all_mu_tilde
+) {
+    if (!plan || !out_all_mu_tilde) return false;
+    int32_t const N = plan->panel_count;
+    int32_t const Z = plan->source_count;
+    int32_t const act_cnt = plan->active_bin_count;
+    if (N <= 0 || act_cnt <= 0) return true;
+
+    size_t const mu_elems = (size_t)act_cnt * (size_t)Z * (size_t)N;
+    memset(out_all_mu_tilde, 0, mu_elems * sizeof(DSPDoubleComplex));
+
+    long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long const usable = ncpu - 2L;
+    size_t const workers = (size_t)(usable < 1L ? 1L : (usable > OSCQ_MAX_WORKERS ? OSCQ_MAX_WORKERS : usable));
+    OSCQWorkerScratch *scratches = (OSCQWorkerScratch *)calloc(workers, sizeof(OSCQWorkerScratch));
+    bool scratch_ok = (scratches != NULL);
+    for (size_t w = 0; w < workers && scratch_ok; ++w) {
+        scratch_ok = oscq_scratch_init(&scratches[w], N, plan->panel_pad, plan->total_near);
+    }
+    if (!scratch_ok) {
+        if (scratches) {
+            for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);
+            free(scratches);
+        }
+        return false;
+    }
+
+    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t worker) {
+        OSCQWorkerScratch *wk = &scratches[worker];
+        __LAPACK_int n_lp = (__LAPACK_int)N;
+        __LAPACK_int nrhs = 1;
+        for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
+            double const k_real = plan->active_k_real[a_idx];
+            oscq_assemble_bin_base(plan, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
+                                   wk->A_base, wk->near_k_re, wk->near_k_im, wk->a_re_s, wk->a_im_s);
+            for (int32_t z = 0; z < Z; ++z) {
+                oscq_assemble_bin_zone(plan, z, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
+                                       wk->A_base, wk->near_k_re, wk->near_k_im,
+                                       wk->sin_pz, wk->cos_pz, wk->ws_far,
+                                       wk->epos_pz, wk->eneg_pz, wk->A_zone, wk->rhs);
+                __LAPACK_int info = 0;
+                zgesv_(&n_lp, &nrhs,
+                       (__LAPACK_double_complex *)wk->A_zone, &n_lp, wk->ipiv,
+                       (__LAPACK_double_complex *)wk->rhs, &n_lp, &info);
+                if (info == 0) {
+                    DSPDoubleComplex *dst = out_all_mu_tilde + ((size_t)a_idx * (size_t)Z + (size_t)z) * (size_t)N;
+                    memcpy(dst, wk->rhs, (size_t)N * sizeof(DSPDoubleComplex));
+                }
+            }
+        }
+    });
+
+    for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);
+    free(scratches);
+    return true;
+}
+
 bool psp_open_screen_cq_solve(
     const PSPOpenScreenCQConfig *config,
     const PSPOpenScreenPanel3D * _Nullable panels,
@@ -564,56 +618,11 @@ bool psp_open_screen_cq_solve(
     if (N > 0 && act_cnt > 0) {
         size_t const mu_elems = (size_t)act_cnt * (size_t)Z * (size_t)N;
         all_mu = (DSPDoubleComplex *)calloc(mu_elems, sizeof(DSPDoubleComplex));
-        if (!all_mu) {
-            psp_open_screen_cq_plan_destroy(plan);
-            return false;
-        }
-
-        long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        long const usable = ncpu - 2L;
-        size_t const workers = (size_t)(usable < 1L ? 1L : (usable > OSCQ_MAX_WORKERS ? OSCQ_MAX_WORKERS : usable));
-        OSCQWorkerScratch *scratches = (OSCQWorkerScratch *)calloc(workers, sizeof(OSCQWorkerScratch));
-        bool scratch_ok = (scratches != NULL);
-        for (size_t w = 0; w < workers && scratch_ok; ++w) {
-            scratch_ok = oscq_scratch_init(&scratches[w], N, plan->panel_pad, plan->total_near);
-        }
-        if (!scratch_ok) {
-            if (scratches) {
-                for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);
-                free(scratches);
-            }
+        if (!all_mu || !psp_open_screen_cq_plan_solve_all_cpu(plan, all_mu)) {
             free(all_mu);
             psp_open_screen_cq_plan_destroy(plan);
             return false;
         }
-
-        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t worker) {
-            OSCQWorkerScratch *wk = &scratches[worker];
-            __LAPACK_int n_lp = (__LAPACK_int)N;
-            __LAPACK_int nrhs = 1;
-            for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
-                double const k_real = plan->active_k_real[a_idx];
-                oscq_assemble_bin_base(plan, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
-                                       wk->A_base, wk->near_k_re, wk->near_k_im, wk->a_re_s, wk->a_im_s);
-                for (int32_t z = 0; z < Z; ++z) {
-                    oscq_assemble_bin_zone(plan, z, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
-                                           wk->A_base, wk->near_k_re, wk->near_k_im,
-                                           wk->sin_pz, wk->cos_pz, wk->ws_far,
-                                           wk->epos_pz, wk->eneg_pz, wk->A_zone, wk->rhs);
-                    __LAPACK_int info = 0;
-                    zgesv_(&n_lp, &nrhs,
-                           (__LAPACK_double_complex *)wk->A_zone, &n_lp, wk->ipiv,
-                           (__LAPACK_double_complex *)wk->rhs, &n_lp, &info);
-                    if (info == 0) {
-                        DSPDoubleComplex *dst = all_mu + ((size_t)a_idx * (size_t)Z + (size_t)z) * (size_t)N;
-                        memcpy(dst, wk->rhs, (size_t)N * sizeof(DSPDoubleComplex));
-                    }
-                }
-            }
-        });
-
-        for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);
-        free(scratches);
     }
 
     bool const ok = psp_open_screen_cq_synthesize_from_densities(plan, all_mu, out_h_direct, out_h_reflect);

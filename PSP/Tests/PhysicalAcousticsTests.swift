@@ -466,4 +466,192 @@ struct PhysicalAcousticsTests {
             #expect(rel < 1e-11, "PreparedBoundary3D 2-slot vs 1-slot bin \(idx) relErr=\(rel) >= 1e-11")
         }
     }
+
+    @Test("Open-Screen CQ Panel Jump-Density μ̃ Cache: 0.0 Bit-Exact Parity, Invalidation/2-Slot LRU & Receiver-Move Speedup")
+    func openScreenCQDensityCacheBitExactParityLRUAndReceiverMoveSpeedup() throws {
+        let fs = 48_000.0
+        let firLen = 1024 // 513 FFT bins (512 active wavenumbers)
+        let c0 = 343.0
+        let rho0 = 1.204
+
+        func makePanels(angleDeg: Double, nx: Int = 6, ny: Int = 5) -> [BEM.OpenScreenPanel3D] {
+            let wx = 1.48, ly = 1.18, hingeZ = 0.98
+            let rad = angleDeg * .pi / 180.0
+            let sinT = sin(rad), cosT = cos(rad)
+            let tx = SIMD3<Double>(cosT, 0.0, sinT)
+            let ty = SIMD3<Double>(0.0, 1.0, 0.0)
+            let n  = SIMD3<Double>(-sinT, 0.0, cosT)
+            let ax = wx / Double(nx)
+            let ay = ly / Double(ny)
+            var out: [BEM.OpenScreenPanel3D] = []
+            out.reserveCapacity(nx * ny)
+            for iy in 0..<ny {
+                let v = (Double(iy) + 0.5) * ay
+                for ix in 0..<nx {
+                    let u = (Double(ix) + 0.5) * ax
+                    out.append(BEM.OpenScreenPanel3D(
+                        center: SIMD3(u * cosT, v, hingeZ + u * sinT),
+                        tangentX: tx, tangentY: ty, normal: n,
+                        spanX: ax, spanY: ay,
+                        compliance: rho0 / 18.0, innerGate: 1.0
+                    ))
+                }
+            }
+            return out
+        }
+
+        // 8 soundboard radiation zones × 30 panels × 513 FFT bins (512 active) × 2 mics
+        let sources8: [BEM.BaffledVolumeSource3D] = (0..<8).map { z in
+            let ux = 0.25 + 0.14 * Double(z % 4)
+            let uy = (z < 4) ? 0.35 : 0.78
+            return BEM.BaffledVolumeSource3D(position: SIMD3(ux, uy, 0.80), baffleRadius: 0.36, airDensity: rho0)
+        }
+        let micsInitial: [SIMD3<Double>] = [SIMD3(1.75, 0.55, 1.28), SIMD3(1.92, 0.86, 1.34)]
+        let micsMoved:   [SIMD3<Double>] = [SIMD3(2.47, -0.766, 1.18), SIMD3(2.60, -0.30, 1.14)]
+        let detoursMoved = Array<Double>(repeating: 0.14, count: sources8.count * micsMoved.count)
+        let encMoved     = BEM.OpenScreenEnclosureTransfer(closedWeight: 0.32, cutoffHz: 540.0, lowPassScale: 0.50)
+
+        let panels42 = makePanels(angleDeg: 42.0)
+        let panels18 = makePanels(angleDeg: 18.0)
+        let cache = BEM.OpenScreenCQCache(capacity: 2)
+        #expect(cache.capacity == 2 && cache.count == 0 && cache.hits == 0 && cache.misses == 0)
+
+        // 1) Initial solve populates cache (miss = 1, hit = 0)
+        _ = try BEM.synthesizeOpenScreenCQ(
+            panels: panels42,
+            sources: sources8,
+            receivers: micsInitial,
+            sampleRate: fs,
+            firLength: firLen,
+            speedOfSound: c0,
+            airDensity: rho0,
+            solver: .metal(rtol: 1e-6),
+            cache: cache
+        )
+        #expect(cache.count == 1 && cache.misses == 1 && cache.hits == 0)
+        #expect(cache.totalBytes == 512 * 8 * 30 * 16)
+
+        // 2) Move receivers + change rimDetours + change enclosure: cache HIT (`hits == 1, misses == 1`)
+        //    and MUST match fresh uncached `synthesizeOpenScreenCQ` AND explicit two-stage API with 0.0 L2 error!
+        let cachedMoved = try BEM.synthesizeOpenScreenCQ(
+            panels: panels42,
+            sources: sources8,
+            receivers: micsMoved,
+            sampleRate: fs,
+            firLength: firLen,
+            speedOfSound: c0,
+            airDensity: rho0,
+            rimDetours: detoursMoved,
+            enclosure: encMoved,
+            solver: .metal(rtol: 1e-6),
+            cache: cache
+        )
+        #expect(cache.count == 1 && cache.misses == 1 && cache.hits == 1)
+
+        let uncachedMoved = try BEM.synthesizeOpenScreenCQ(
+            panels: panels42,
+            sources: sources8,
+            receivers: micsMoved,
+            sampleRate: fs,
+            firLength: firLen,
+            speedOfSound: c0,
+            airDensity: rho0,
+            rimDetours: detoursMoved,
+            enclosure: encMoved,
+            solver: .metal(rtol: 1e-6),
+            cache: nil
+        )
+
+        let solvedExplicit = try BEM.solveOpenScreenCQDensities(
+            panels: panels42,
+            sources: sources8,
+            sampleRate: fs,
+            firLength: firLen,
+            laplaceDamping: nil,
+            maxFrequencyHz: nil,
+            speedOfSound: c0,
+            airDensity: rho0,
+            solver: .metal(rtol: 1e-6)
+        )
+        #expect(solvedExplicit.numActiveWavenumbers == 512 && solvedExplicit.numSources == 8 && solvedExplicit.numPanels == 30)
+        let twoStageMoved = try BEM.synthesizeOpenScreenCQ(
+            solved: solvedExplicit,
+            receivers: micsMoved,
+            baffleCutoffRadPerSec: nil,
+            rimDetours: detoursMoved,
+            enclosure: encMoved
+        )
+
+        func l2Diff(_ a: [Double], _ b: [Double]) -> Double {
+            zip(a, b).reduce(0.0) { acc, pair in
+                let d = pair.0 - pair.1
+                return acc + d * d
+            }.squareRoot()
+        }
+
+        #expect(cachedMoved.advanceSeconds == uncachedMoved.advanceSeconds)
+        #expect(twoStageMoved.advanceSeconds == uncachedMoved.advanceSeconds)
+        #expect(l2Diff(cachedMoved.hDirect, uncachedMoved.hDirect) == 0.0)
+        #expect(l2Diff(cachedMoved.hReflect, uncachedMoved.hReflect) == 0.0)
+        #expect(l2Diff(twoStageMoved.hDirect, uncachedMoved.hDirect) == 0.0)
+        #expect(l2Diff(twoStageMoved.hReflect, uncachedMoved.hReflect) == 0.0)
+
+        // 3) Verify 2-slot A/B LRU behavior (42° <-> 18° alternation without thrashing) & key invalidations
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels18, sources: sources8, receivers: micsInitial,
+                                           sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        #expect(cache.count == 2 && cache.misses == 2 && cache.hits == 1)
+
+        // Alternate A (42°) and B (18°) 4 times with varying receiver positions -> 0 misses, +4 hits!
+        for step in 0..<4 {
+            let p = (step % 2 == 0) ? panels42 : panels18
+            let rec = [SIMD3<Double>(1.6 + 0.1 * Double(step), 0.5, 1.25)]
+            _ = try BEM.synthesizeOpenScreenCQ(panels: p, sources: sources8, receivers: rec,
+                                               sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        }
+        #expect(cache.count == 2 && cache.misses == 2 && cache.hits == 5)
+
+        // Changing `firLength` -> miss (evicts LRU `panels42`, retains MRU `panels18`)
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels42, sources: sources8, receivers: micsInitial,
+                                           sampleRate: fs, firLength: 512, solver: .metal(rtol: 1e-6), cache: cache)
+        #expect(cache.count == 2 && cache.misses == 3 && cache.hits == 5)
+        // `panels18` @ 1024 was MRU before the eviction, so it is STILL in cache -> hit!
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels18, sources: sources8, receivers: micsMoved,
+                                           sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        #expect(cache.misses == 3 && cache.hits == 6)
+
+        // Changing `sources` or `sampleRate` -> misses!
+        var shiftedSources = sources8
+        shiftedSources[0].position.x += 0.05
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels18, sources: shiftedSources, receivers: micsMoved,
+                                           sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        #expect(cache.misses == 4)
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels18, sources: sources8, receivers: micsMoved,
+                                           sampleRate: 96_000.0, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        #expect(cache.misses == 5)
+
+        cache.clear()
+        #expect(cache.count == 0 && cache.hits == 0 && cache.misses == 0)
+
+        // 4) Benchmark Release wall-clock time: cached receiver move vs full GMRES solve (`513` bins × `30` panels × `8` zones × `2` mics)
+        _ = try BEM.synthesizeOpenScreenCQ(panels: panels42, sources: sources8, receivers: micsInitial,
+                                           sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        let benchTrials = 10
+        let tUncached0 = ContinuousClock.now
+        for i in 0..<benchTrials {
+            let r = [micsMoved[0] + SIMD3(0.01 * Double(i), 0, 0), micsMoved[1]]
+            _ = try BEM.synthesizeOpenScreenCQ(panels: panels42, sources: sources8, receivers: r,
+                                               sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: nil)
+        }
+        let dtFullGMRES = (ContinuousClock.now - tUncached0) / benchTrials
+
+        let tCached0 = ContinuousClock.now
+        for i in 0..<benchTrials {
+            let r = [micsMoved[0] + SIMD3(0.01 * Double(i), 0, 0), micsMoved[1]]
+            _ = try BEM.synthesizeOpenScreenCQ(panels: panels42, sources: sources8, receivers: r,
+                                               sampleRate: fs, firLength: firLen, solver: .metal(rtol: 1e-6), cache: cache)
+        }
+        let dtCachedMove = (ContinuousClock.now - tCached0) / benchTrials
+        #expect(cache.hits == benchTrials && cache.misses == 1)
+        print("OpenScreenCQ 513-bin × 30-panel × 8 zones × 2 mics: fullGMRES=\(dtFullGMRES) -> cachedMicMove=\(dtCachedMove)")
+    }
 }
