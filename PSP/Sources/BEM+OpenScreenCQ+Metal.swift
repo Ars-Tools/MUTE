@@ -1,10 +1,9 @@
 //
 //  BEM+OpenScreenCQ+Metal.swift
-//  MUTE — Metal 4 2-Slot Asynchronously Pipelined Batched Phase-Extracted 3D Panel CQ-BEM Krylov Solver
-//         Uses precompiled `bem_open_screen_cq_batch_matvec` in `BEM3D.metal` (`Bundle.module` `default.metallib`),
-//         double-buffered `MTL4CommandAllocator` / `MTL4CommandBuffer` / `MTL4ArgumentTable` + `MTLSharedEvent`
-//         so CPU GMRES (`fp32 <-> fp64` NEON `AltVec`, DGKS Arnoldi, Givens QR, residual check) on slot `s`
-//         overlaps concurrently with GPU matvec execution on independent wavenumber-batch slot `1 - s`.
+//  MUTE — Metal 4 2-Slot Asynchronously Pipelined Hybrid 3D Patch CQ-BEM Krylov Solver
+//         Combines GPU `bem_open_screen_cq_batch_matvec` (tolerance-driven 3/4-vertex bilinear GL
+//         far/mid-field matvec) with concurrent CPU `fp64` Hadamard+Duffy+Sinh diagonals and
+//         `JohnstonSinh` CSR near-singular couplings across double-buffered wavenumber chunks.
 //
 import Accelerate
 import Acoustica
@@ -21,10 +20,10 @@ private struct OpenScreenCQHeaderGPU {
     var sourceCount: UInt32
     var batchBinCount: UInt32
     var tileSize: UInt32
+    var maskWords: UInt32
     var k_im_neg: Float32
+    var neg_ln_tol: Float32
     var _pad0: Float32 = 0
-    var _pad1: Float32 = 0
-    var _pad2: Float32 = 0
 }
 
 private struct OpenScreenCQBinGPU {
@@ -64,8 +63,8 @@ private final class Metal4OpenScreenCQPipelineCache: Sendable {
                 pipeDesc.label = "MUTE.PSP.BEM.OpenScreenCQ.BatchMatvec"
                 let pipe = try comp.makeComputePipelineState(descriptor: pipeDesc)
 
-                // `TileOpenScreenGPU` is 5 * float4 = 80 bytes per panel tile slot.
-                let tileElemBytes = 80
+                // `TileOpenScreenGPU` is 7 * float4 = 112 bytes per patch tile slot.
+                let tileElemBytes = 112
                 let simdW = max(1, pipe.threadExecutionWidth)
                 let maxThreads = min(128, max(simdW, pipe.maxTotalThreadsPerThreadgroup))
                 let maxByMem = max(simdW, (runtime.device.maxThreadgroupMemoryLength / 2) / tileElemBytes)
@@ -90,11 +89,11 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         let allocator: any MTL4CommandAllocator
         let commandBuffer: any MTL4CommandBuffer
         let argumentTable: any MTL4ArgumentTable
-        let diagBuffer: any MTLBuffer
         let xBuffer: any MTLBuffer
         let yBuffer: any MTLBuffer
         let headerBuffer: any MTLBuffer
         let binsBuffer: any MTLBuffer
+        let batchWorkspace: OpaquePointer
     }
 
     private let runtime: Metal4Runtime
@@ -102,10 +101,15 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
     private let tileSize: Int
     private let panelCount: Int
     private let sourceCount: Int
+    private let maskWords: Int
+    private let farPairCount: Int
     private let kImagNegF32: Float32
+    private let negLnTolF32: Float32
 
-    private let panelBuffer: any MTLBuffer
+    private let patchBuffer: any MTLBuffer
     private let sourceIncBuffer: any MTLBuffer
+    private let nearMaskBuffer: any MTLBuffer
+    private let glTableBuffer: any MTLBuffer
     private let sharedEvent: any MTLSharedEvent
     private var eventValue: UInt64 = 0
     private let slots: Array<PipelineSlot>
@@ -123,6 +127,7 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         let nPan = Int(psp_open_screen_cq_plan_panel_count(plan))
         let nSrc = Int(psp_open_screen_cq_plan_source_count(plan))
         let nAct = Int(psp_open_screen_cq_plan_active_bin_count(plan))
+        let mWords = max(1, Int(psp_open_screen_cq_plan_mask_words_per_row(plan)))
         guard nPan > 0, nSrc > 0, nAct > 0,
               let rt = Metal4Runtime.resolve(on: queue, serializer: serializer),
               let entry = Metal4OpenScreenCQPipelineCache.shared.entry(on: rt, with: compiler) else {
@@ -141,62 +146,72 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         let actualSlots = min(requestedSlots, numChunks)
 
         let dev = rt.device
-        let panelBytes = nPan * 16 * MemoryLayout<Float32>.stride
-        let srcIncBytes = nSrc * nPan * 2 * MemoryLayout<Float32>.stride
+        let patchBytes   = nPan * 24 * MemoryLayout<Float32>.stride
+        let srcIncBytes  = nSrc * nPan * 2 * MemoryLayout<Float32>.stride
+        let maskBytes    = max(16, nPan * mWords * MemoryLayout<UInt32>.stride)
+        let glTableBytes = 512 // >= 55 * 2 * sizeof(Float32) = 440 B
         let vecBatchBytes = batchCap * nSrc * nPan * MemoryLayout<SIMD2<Float32>>.stride
-        let hdrBytes = MemoryLayout<OpenScreenCQHeaderGPU>.stride
-        let binsBytes = batchCap * MemoryLayout<OpenScreenCQBinGPU>.stride
+        let hdrBytes     = MemoryLayout<OpenScreenCQHeaderGPU>.stride
+        let binsBytes    = batchCap * MemoryLayout<OpenScreenCQBinGPU>.stride
 
-        guard let pBuf = dev.makeBuffer(length: panelBytes, options: .storageModeShared),
-              let sBuf = dev.makeBuffer(length: srcIncBytes, options: .storageModeShared),
-              let evt = dev.makeSharedEvent() else {
+        guard let pBuf  = dev.makeBuffer(length: patchBytes, options: .storageModeShared),
+              let sBuf  = dev.makeBuffer(length: srcIncBytes, options: .storageModeShared),
+              let mBuf  = dev.makeBuffer(length: maskBytes, options: .storageModeShared),
+              let glBuf = dev.makeBuffer(length: glTableBytes, options: .storageModeShared),
+              let evt   = dev.makeSharedEvent() else {
             return nil
         }
 
-        psp_open_screen_cq_plan_export_gpu_geometry(
+        psp_open_screen_cq_plan_export_gpu_tables(
             plan,
             pBuf.contents().assumingMemoryBound(to: Float32.self),
-            sBuf.contents().assumingMemoryBound(to: Float32.self)
+            sBuf.contents().assumingMemoryBound(to: Float32.self),
+            mBuf.contents().assumingMemoryBound(to: UInt32.self),
+            glBuf.contents().assumingMemoryBound(to: Float32.self)
         )
 
         let argDesc = MTL4ArgumentTableDescriptor()
-        argDesc.maxBufferBindCount = 7
+        argDesc.maxBufferBindCount = 8
 
         var builtSlots = Array<PipelineSlot>()
         builtSlots.reserveCapacity(actualSlots)
-        var allAllocations: Array<any MTLAllocation> = [pBuf, sBuf]
-        allAllocations.reserveCapacity(2 + 5 * actualSlots)
+        var allAllocations: Array<any MTLAllocation> = [pBuf, sBuf, mBuf, glBuf]
+        allAllocations.reserveCapacity(4 + 4 * actualSlots)
 
         for _ in 0..<actualSlots {
             guard let alloc = dev.makeCommandAllocator(),
-                  let cmd = dev.makeCommandBuffer(),
-                  let dBuf = dev.makeBuffer(length: vecBatchBytes, options: .storageModeShared),
-                  let xBuf = dev.makeBuffer(length: vecBatchBytes, options: .storageModeShared),
-                  let yBuf = dev.makeBuffer(length: vecBatchBytes, options: .storageModeShared),
-                  let hBuf = dev.makeBuffer(length: hdrBytes, options: .storageModeShared),
-                  let bBuf = dev.makeBuffer(length: binsBytes, options: .storageModeShared),
-                  let table = try? dev.makeArgumentTable(descriptor: argDesc) else {
+                  let cmd   = dev.makeCommandBuffer(),
+                  let xBuf  = dev.makeBuffer(length: vecBatchBytes, options: .storageModeShared),
+                  let yBuf  = dev.makeBuffer(length: vecBatchBytes, options: .storageModeShared),
+                  let hBuf  = dev.makeBuffer(length: hdrBytes, options: .storageModeShared),
+                  let bBuf  = dev.makeBuffer(length: binsBytes, options: .storageModeShared),
+                  let table = try? dev.makeArgumentTable(descriptor: argDesc),
+                  let cWS   = psp_open_screen_cq_batch_workspace_create(plan, Int32(batchCap)) else {
+                for existing in builtSlots {
+                    psp_open_screen_cq_batch_workspace_destroy(existing.batchWorkspace)
+                }
                 return nil
             }
-            table.setAddress(pBuf.gpuAddress, index: 0)
-            table.setAddress(sBuf.gpuAddress, index: 1)
-            table.setAddress(dBuf.gpuAddress, index: 2)
-            table.setAddress(xBuf.gpuAddress, index: 3)
-            table.setAddress(yBuf.gpuAddress, index: 4)
-            table.setAddress(hBuf.gpuAddress, index: 5)
-            table.setAddress(bBuf.gpuAddress, index: 6)
+            table.setAddress(pBuf.gpuAddress,  index: 0)
+            table.setAddress(sBuf.gpuAddress,  index: 1)
+            table.setAddress(mBuf.gpuAddress,  index: 2)
+            table.setAddress(glBuf.gpuAddress, index: 3)
+            table.setAddress(xBuf.gpuAddress,  index: 4)
+            table.setAddress(yBuf.gpuAddress,  index: 5)
+            table.setAddress(hBuf.gpuAddress,  index: 6)
+            table.setAddress(bBuf.gpuAddress,  index: 7)
 
             builtSlots.append(PipelineSlot(
                 allocator: alloc,
                 commandBuffer: cmd,
                 argumentTable: table,
-                diagBuffer: dBuf,
                 xBuffer: xBuf,
                 yBuffer: yBuf,
                 headerBuffer: hBuf,
-                binsBuffer: bBuf
+                binsBuffer: bBuf,
+                batchWorkspace: cWS
             ))
-            allAllocations.append(contentsOf: [dBuf, xBuf, yBuf, hBuf, bBuf])
+            allAllocations.append(contentsOf: [xBuf, yBuf, hBuf, bBuf])
         }
 
         guard let res = try? rt.makeResidencySet(
@@ -204,22 +219,37 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             label: "MUTE.PSP.BEM.OpenScreenCQ.Residency",
             attachToQueue: false
         ) else {
+            for existing in builtSlots {
+                psp_open_screen_cq_batch_workspace_destroy(existing.batchWorkspace)
+            }
             return nil
         }
 
-        self.runtime = rt
-        self.pipeline = entry.pipeline
-        self.tileSize = entry.tileSize
-        self.panelCount = nPan
-        self.sourceCount = nSrc
-        self.kImagNegF32 = Float32(psp_open_screen_cq_plan_k_imag_neg(plan))
-        self.panelBuffer = pBuf
+        let qTol = max(1e-12, psp_open_screen_cq_plan_quadrature_tolerance(plan))
+        self.runtime         = rt
+        self.pipeline        = entry.pipeline
+        self.tileSize        = entry.tileSize
+        self.panelCount      = nPan
+        self.sourceCount     = nSrc
+        self.maskWords       = mWords
+        self.farPairCount    = Int(psp_open_screen_cq_plan_far_pair_count(plan))
+        self.kImagNegF32     = Float32(psp_open_screen_cq_plan_k_imag_neg(plan))
+        self.negLnTolF32     = Float32(-log(qTol))
+        self.patchBuffer     = pBuf
         self.sourceIncBuffer = sBuf
-        self.sharedEvent = evt
-        self.slots = builtSlots
-        self.residencySet = res
-        self.maxBatchBins = batchCap
-        self.slotCount = actualSlots
+        self.nearMaskBuffer  = mBuf
+        self.glTableBuffer   = glBuf
+        self.sharedEvent     = evt
+        self.slots           = builtSlots
+        self.residencySet    = res
+        self.maxBatchBins    = batchCap
+        self.slotCount       = actualSlots
+    }
+
+    deinit {
+        for sl in slots {
+            psp_open_screen_cq_batch_workspace_destroy(sl.batchWorkspace)
+        }
     }
 
     func solveAllActiveBins(plan: OpaquePointer, gmresConfig: BEM.GMRES) -> Array<DSPDoubleComplex>? {
@@ -232,7 +262,6 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         let kRealPtr = psp_open_screen_cq_plan_active_k_real(plan)
         var allMu = Array<DSPDoubleComplex>(repeating: DSPDoubleComplex(real: 0, imag: 0), count: totalElems)
 
-        // Enforce at least 1e-6 Krylov tolerance so fp32 GMRES easily satisfies the 1e-5 fp64 certificate.
         var batchCfg = gmresConfig
         batchCfg.rtol = min(batchCfg.rtol, 1e-6)
         batchCfg.restart = min(max(16, batchCfg.restart), nPan)
@@ -240,6 +269,7 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         let numSlots = slots.count
         let maxSys = maxBatchBins * nSrc
         let maxVecElems = maxSys * nPan
+        let hasFarGPU = (farPairCount > 0)
 
         var diagF64 = Array<Array<Complex128>>(
             repeating: Array<Complex128>(repeating: .zero, count: maxVecElems),
@@ -257,11 +287,12 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             repeating: Array<Complex128>(repeating: .zero, count: maxVecElems),
             count: numSlots
         )
+        var yFarScratchF64 = Array<Float64>(repeating: 0.0, count: 2 * maxVecElems)
         let workspaces = (0..<numSlots).map { _ in BatchedGMRES3D.Workspace() }
 
         let twoPi = 2.0 * Float64.pi
         let groupsX = (nPan + tileSize - 1) / tileSize
-        let tgMemBytes = tileSize * 80
+        let tgMemBytes = tileSize * 112
 
         var nextOffset = 0
         var chunkOffset = Array<Int>(repeating: 0, count: numSlots)
@@ -302,17 +333,26 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                 }
             }
 
-            let sentinels: Set<Int> = [0, batchBins / 2, batchBins - 1]
             var needsFallback = false
-            for sLoc in sentinels {
-                let aIdx = offset + sLoc
-                let binBase = aIdx * nSrc * nPan
-                let relRes = allMu.withUnsafeBufferPointer { muBuf in
-                    psp_open_screen_cq_plan_verify_bin_residual(plan, Int32(aIdx), muBuf.baseAddress!.advanced(by: binBase))
-                }
-                if !(relRes.isFinite && relRes <= 1e-5) {
+            for i in 0..<vecElems {
+                let v = allMu[dstBase + i]
+                if !(v.real.isFinite && v.imag.isFinite) {
                     needsFallback = true
                     break
+                }
+            }
+            if !needsFallback {
+                let sentinels: Set<Int> = [0, batchBins / 2, batchBins - 1]
+                for sLoc in sentinels {
+                    let aIdx = offset + sLoc
+                    let binBase = aIdx * nSrc * nPan
+                    let relRes = allMu.withUnsafeBufferPointer { muBuf in
+                        psp_open_screen_cq_plan_verify_bin_residual(plan, Int32(aIdx), muBuf.baseAddress!.advanced(by: binBase))
+                    }
+                    if !(relRes.isFinite && relRes <= 1e-5) {
+                        needsFallback = true
+                        break
+                    }
                 }
             }
             if needsFallback {
@@ -320,10 +360,40 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             }
         }
 
+        func evalDiagAndNearCPU(slot s: Int, batchBins: Int, vecElems: Int, req: BatchedGMRES3D.MatvecRequest) {
+            let sl = slots[s]
+            req.activeBatchMask.withUnsafeBufferPointer { maskBuf in
+                diagF64[s].withUnsafeBufferPointer { dBuf in
+                    dBuf.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { dC in
+                        req.input.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { xC in
+                            req.output.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { yC in
+                                psp_open_screen_cq_batch_workspace_eval_diag_and_near(
+                                    plan,
+                                    sl.batchWorkspace,
+                                    Int32(batchBins),
+                                    maskBuf.baseAddress!,
+                                    dC,
+                                    xC,
+                                    yC
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         func submitSlotMatvec(slot s: Int,
                               batchBins: Int,
                               vecElems: Int,
                               req: BatchedGMRES3D.MatvecRequest) -> Bool {
+            if !hasFarGPU {
+                evalDiagAndNearCPU(slot: s, batchBins: batchBins, vecElems: vecElems, req: req)
+                inFlightTicket[s] = 0
+                currentOutputPtr[s] = req.output
+                return true
+            }
+
             let sl = slots[s]
             let binsPtr = sl.binsBuffer.contents().assumingMemoryBound(to: OpenScreenCQBinGPU.self)
             let xDstF32 = sl.xBuffer.contents().assumingMemoryBound(to: Float32.self)
@@ -369,6 +439,10 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             }
             inFlightTicket[s] = ticket
             currentOutputPtr[s] = req.output
+
+            // Concurrently evaluate `fp64` exact diagonal + `JohnstonSinh` CSR near-singular couplings on CPU
+            // while GPU executes smooth far/mid-field GL matvecs!
+            evalDiagAndNearCPU(slot: s, batchBins: batchBins, vecElems: vecElems, req: req)
             return true
         }
 
@@ -382,7 +456,8 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                 let vecElems = sysCount * nPan
                 let sl = slots[s]
 
-                // 1) Precompute exact fp64 Hadamard diagonals, Jacobi inverse diagonals, scaled `hat_rhs`, and `epos`
+                // 1) Precompute exact fp64 Hadamard+Duffy+Sinh diagonals, Jacobi inverse, patch-averaged `hat_rhs`,
+                //    `epos`, and `fp64` CSR near-singular entries into `sl.batchWorkspace`
                 diagF64[s].withUnsafeMutableBufferPointer { dBuf in
                     invDiagF64[s].withUnsafeMutableBufferPointer { invBuf in
                         hatRhsF64[s].withUnsafeMutableBufferPointer { rhsBuf in
@@ -391,8 +466,9 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                                     invBuf.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { invC in
                                         rhsBuf.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { rhsC in
                                             epBuf.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: vecElems) { epC in
-                                                psp_open_screen_cq_plan_prepare_scaled_batch(
-                                                    plan, Int32(offset), Int32(batchBins), dC, invC, rhsC, epC
+                                                psp_open_screen_cq_plan_prepare_scaled_batch_ws(
+                                                    plan, sl.batchWorkspace, Int32(offset), Int32(batchBins),
+                                                    dC, invC, rhsC, epC
                                                 )
                                             }
                                         }
@@ -403,28 +479,25 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                     }
                 }
 
-                let dDstF32 = sl.diagBuffer.contents().assumingMemoryBound(to: Float32.self)
-                diagF64[s].withUnsafeBufferPointer { dBuf in
-                    dBuf.baseAddress!.withMemoryRebound(to: Float64.self, capacity: 2 * vecElems) { dF64 in
-                        Float32.Copy(x: dF64, inc: 1, y: dDstF32, inc: 1, length: 2 * vecElems)
+                if hasFarGPU {
+                    let hdrPtr = sl.headerBuffer.contents().assumingMemoryBound(to: OpenScreenCQHeaderGPU.self)
+                    let binsPtr = sl.binsBuffer.contents().assumingMemoryBound(to: OpenScreenCQBinGPU.self)
+                    hdrPtr.pointee = OpenScreenCQHeaderGPU(
+                        panelCount: UInt32(nPan),
+                        sourceCount: UInt32(nSrc),
+                        batchBinCount: UInt32(batchBins),
+                        tileSize: UInt32(tileSize),
+                        maskWords: UInt32(maskWords),
+                        k_im_neg: kImagNegF32,
+                        neg_ln_tol: negLnTolF32
+                    )
+                    for bLoc in 0..<batchBins {
+                        let kr = kRealPtr[offset + bLoc]
+                        let k2pi = kr / twoPi
+                        let hi = Float32(k2pi)
+                        let lo = Float32(k2pi - Float64(hi))
+                        binsPtr[bLoc] = OpenScreenCQBinGPU(k_re: Float32(kr), k_over_2pi_hi: hi, k_over_2pi_lo: lo, active: 1)
                     }
-                }
-
-                let hdrPtr = sl.headerBuffer.contents().assumingMemoryBound(to: OpenScreenCQHeaderGPU.self)
-                let binsPtr = sl.binsBuffer.contents().assumingMemoryBound(to: OpenScreenCQBinGPU.self)
-                hdrPtr.pointee = OpenScreenCQHeaderGPU(
-                    panelCount: UInt32(nPan),
-                    sourceCount: UInt32(nSrc),
-                    batchBinCount: UInt32(batchBins),
-                    tileSize: UInt32(tileSize),
-                    k_im_neg: kImagNegF32
-                )
-                for bLoc in 0..<batchBins {
-                    let kr = kRealPtr[offset + bLoc]
-                    let k2pi = kr / twoPi
-                    let hi = Float32(k2pi)
-                    let lo = Float32(k2pi - Float64(hi))
-                    binsPtr[bLoc] = OpenScreenCQBinGPU(k_re: Float32(kr), k_over_2pi_hi: hi, k_over_2pi_lo: lo, active: 1)
                 }
 
                 let firstReq: BatchedGMRES3D.MatvecRequest? = invDiagF64[s].withUnsafeBufferPointer { invAll in
@@ -479,18 +552,32 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             let vecElems = sysCount * nPan
             let ticket = inFlightTicket[s]
 
-            let waitedOK = sharedEvent.wait(untilSignaledValue: ticket, timeoutMS: 30_000)
-            inFlightTicket[s] = 0
-            guard waitedOK, let outPtr = currentOutputPtr[s] else {
+            guard let outPtr = currentOutputPtr[s] else {
                 runCPUFallback(offset: offset, batchBins: batchBins)
                 launchNextChunk(onSlot: s)
                 cur = (cur + 1) % numSlots
                 continue
             }
 
-            let ySrcF32 = slots[s].yBuffer.contents().assumingMemoryBound(to: Float32.self)
-            outPtr.withMemoryRebound(to: Float64.self, capacity: 2 * vecElems) { yF64 in
-                Float64.Copy(x: ySrcF32, inc: 1, y: yF64, inc: 1, length: 2 * vecElems)
+            if ticket > 0 {
+                let waitedOK = sharedEvent.wait(untilSignaledValue: ticket, timeoutMS: 30_000)
+                inFlightTicket[s] = 0
+                guard waitedOK else {
+                    runCPUFallback(offset: offset, batchBins: batchBins)
+                    launchNextChunk(onSlot: s)
+                    cur = (cur + 1) % numSlots
+                    continue
+                }
+
+                let ySrcF32 = slots[s].yBuffer.contents().assumingMemoryBound(to: Float32.self)
+                let scalarCount = 2 * vecElems
+                yFarScratchF64.withUnsafeMutableBufferPointer { farBuf in
+                    let farPtr = farBuf.baseAddress.unsafelyUnwrapped
+                    Float64.Copy(x: ySrcF32, inc: 1, y: farPtr, inc: 1, length: scalarCount)
+                    outPtr.withMemoryRebound(to: Float64.self, capacity: scalarCount) { yDstF64 in
+                        vDSP_vaddD(yDstF64, 1, farPtr, 1, yDstF64, 1, vDSP_Length(scalarCount))
+                    }
+                }
             }
 
             let stepResult: Result<BatchedGMRES3D.MatvecRequest?, any Swift.Error> = invDiagF64[s].withUnsafeBufferPointer { invAll in

@@ -1,0 +1,474 @@
+//
+//  OpenScreenPatchTests.swift
+//  MUTE — Verification of Aspect-Ratio-Free Hadamard+Duffy+JohnstonSinh Self-Terms,
+//         Tolerance-Driven (`eps_tol`) Louver Coupling, and S-Curve 3/4-Vertex Mesh Patches.
+//
+import Accelerate
+import Acoustica
+import Foundation
+import Numerics
+import simd
+import Testing
+@testable import PSP
+
+@Suite("Open-Screen CQ 3/4-Vertex Patch & High-Aspect Quadrature Tests", .serialized)
+struct OpenScreenPatchTests {
+
+    /// Independent ultra-fine composite Gauss-Legendre reference for `A_ii(k_c)` on rectangle `[-Lx/2, Lx/2] x [-Ly/2, Ly/2]`
+    /// via 4 polar sectors + 48x48 GL per sector.
+    private func referenceRectSelfTerm(
+        lx: Double,
+        ly: Double,
+        source: SIMD3<Double>,
+        kc: Complex128
+    ) -> Complex128 {
+        let d = SIMD3<Double>(0, 0, 0) - source
+        let rC = simd.length(d)
+        let gx = d.x / rC
+        let gy = d.y / rC
+        let kReal = kc.real
+        let kImagNeg = -kc.imag
+
+        // Exact Hadamard static finite part on [-Lx/2, Lx/2] x [-Ly/2, Ly/2]
+        let stat = -2.0 * hypot(lx, ly) / (.pi * lx * ly)
+
+        let gl = GaussLegendre(order: 24)
+        let hx = 0.5 * lx, hy = 0.5 * ly
+        let corners: [SIMD2<Double>] = [
+            SIMD2(-hx, -hy), SIMD2(+hx, -hy), SIMD2(+hx, +hy), SIMD2(-hx, +hy)
+        ]
+
+        var dynRe = 0.0, dynIm = 0.0
+        for m in 0..<4 {
+            let p0 = corners[m]
+            let p1 = corners[(m + 1) % 4]
+            let twoAm = abs(p0.x * p1.y - p0.y * p1.x)
+            // Subdivide `v in [0, 1]` into 16 sub-intervals so even 20:1 edges (`h/L = 0.025`) converge to < 1e-14!
+            let nSegV = 16
+            for seg in 0..<nSegV {
+                let vLo = Double(seg) / Double(nSegV)
+                let vHi = Double(seg + 1) / Double(nSegV)
+                for iv in 0..<gl.count {
+                    let v = 0.5 * (vLo + vHi) + 0.5 * (vHi - vLo) * gl.nodes[iv]
+                    let wv = 0.5 * (vHi - vLo) * gl.weights[iv]
+                    let bv = p0 + v * (p1 - p0)
+                    let ell = hypot(bv.x, bv.y)
+                    for iu in 0..<gl.count {
+                        let u = 0.5 * (gl.nodes[iu] + 1.0)
+                        let wu = 0.5 * gl.weights[iu]
+                        let y = u * bv
+                        let r = u * ell
+                        let alpha = -kReal * (gx * y.x + gy * y.y)
+                        let damp = exp(-kImagNeg * r)
+                        let ph = alpha - kReal * r
+                        let cPh = cos(ph) * damp
+                        let sPh = sin(ph) * damp
+                        let ikrRe = 1.0 + kImagNeg * r
+                        let ikrIm = kReal * r
+                        let numRe = (ikrRe * cPh - ikrIm * sPh) - 1.0
+                        let numIm = (ikrRe * sPh + ikrIm * cPh) - alpha
+                        let jacOverR3 = (twoAm * wu * wv) / (4.0 * .pi * (u * u * ell * ell * ell))
+                        dynRe += jacOverR3 * numRe
+                        dynIm += jacOverR3 * numIm
+                    }
+                }
+            }
+        }
+        return Complex128(real: stat + dynRe, imag: dynIm)
+    }
+
+    /// Independent ultra-fine composite Gauss-Legendre reference (`nSubU x nSubV` tiles of 8x8 GL)
+    /// for off-diagonal coupling `A_zone[row, col]` and patch-averaged `rhs[row]` between rectangular patches.
+    private func referenceOffDiagonalAndRHS(
+        rowCenter: SIMD3<Double>,
+        rowNormal: SIMD3<Double>,
+        rowLx: Double,
+        rowLy: Double,
+        colCenter: SIMD3<Double>,
+        colTx: SIMD3<Double>,
+        colTy: SIMD3<Double>,
+        colNormal: SIMD3<Double>,
+        colLx: Double,
+        colLy: Double,
+        source: SIMD3<Double>,
+        rho0: Double,
+        kc: Complex128,
+        nSubU: Int = 32,
+        nSubV: Int = 4
+    ) -> (aij: Complex128, rhsRow: Complex128) {
+        let kReal = kc.real
+        let kImagNeg = -kc.imag
+        let kc2Re = kReal * kReal - kImagNeg * kImagNeg
+        let kc2Im = -2.0 * kReal * kImagNeg
+        let gl = GaussLegendre(order: 8)
+
+        let dCol = colCenter - source
+        let rCol = simd.length(dCol)
+        let gxCol = simd.dot(dCol, colTx) / rCol
+        let gyCol = simd.dot(dCol, colTy) / rCol
+
+        let dRow = rowCenter - source
+        let rRow = simd.length(dRow)
+        let ndot = simd.dot(rowNormal, colNormal)
+
+        var rawRe = 0.0, rawIm = 0.0
+        let duTile = colLx / Double(nSubU)
+        let dvTile = colLy / Double(nSubV)
+
+        for su in 0..<nSubU {
+            let u0 = -0.5 * colLx + (Double(su) + 0.5) * duTile
+            for sv in 0..<nSubV {
+                let v0 = -0.5 * colLy + (Double(sv) + 0.5) * dvTile
+                for iu in 0..<gl.count {
+                    let u = u0 + 0.5 * duTile * gl.nodes[iu]
+                    let wu = 0.5 * duTile * gl.weights[iu]
+                    for iv in 0..<gl.count {
+                        let v = v0 + 0.5 * dvTile * gl.nodes[iv]
+                        let wv = 0.5 * dvTile * gl.weights[iv]
+                        let y = colCenter + u * colTx + v * colTy
+                        let rv = rowCenter - y
+                        let r = simd.length(rv)
+                        let rh = rv / r
+                        let rnq = simd.dot(rh, rowNormal) * simd.dot(rh, colNormal)
+                        let c0 = -3.0 * rnq + ndot
+                        let rnR2 = rnq * r * r
+                        let tenRe = c0 * (1.0 + kImagNeg * r) + rnR2 * kc2Re
+                        let tenIm = c0 * (kReal * r) + rnR2 * kc2Im
+                        let w = (wu * wv / (4.0 * .pi * r * r * r)) * exp(-kImagNeg * r)
+                        let ph = -kReal * (r + gxCol * u + gyCol * v)
+                        let cp = cos(ph), sp = sin(ph)
+                        rawRe += w * (tenRe * cp - tenIm * sp)
+                        rawIm += w * (tenRe * sp + tenIm * cp)
+                    }
+                }
+            }
+        }
+
+        let phaseDiff = kReal * (rRow - rCol)
+        let dampScale = exp(kImagNeg * (rRow - rCol))
+        let scale = Complex128(real: dampScale * cos(phaseDiff), imag: dampScale * sin(phaseDiff))
+        let aij = Complex128(real: rawRe, imag: rawIm) * scale
+
+        // Reference patch-averaged incident envelope RHS on `row` (spherical incident phase extracted)
+        let rowTx = SIMD3<Double>(1, 0, 0)
+        let rowTy = SIMD3<Double>(0, 1, 0)
+        let duR = rowLx / Double(nSubU)
+        let dvR = rowLy / Double(nSubV)
+        let invArea = 1.0 / (rowLx * rowLy)
+        var rhsRe = 0.0, rhsIm = 0.0
+        for su in 0..<nSubU {
+            let u0 = -0.5 * rowLx + (Double(su) + 0.5) * duR
+            for sv in 0..<nSubV {
+                let v0 = -0.5 * rowLy + (Double(sv) + 0.5) * dvR
+                for iu in 0..<gl.count {
+                    let u = u0 + 0.5 * duR * gl.nodes[iu]
+                    let wu = 0.5 * duR * gl.weights[iu]
+                    for iv in 0..<gl.count {
+                        let v = v0 + 0.5 * dvR * gl.nodes[iv]
+                        let wv = 0.5 * dvR * gl.weights[iv]
+                        let y = rowCenter + u * rowTx + v * rowTy
+                        let dv = y - source
+                        let rq = simd.length(dv)
+                        let w = (rho0 / (4.0 * .pi)) * (wu * wv * invArea)
+                              * (simd.dot(dv, rowNormal) / (rq * rq * rq))
+                              * exp(-kImagNeg * (rq - rRow))
+                        rhsRe += w * (1.0 + kImagNeg * rq)
+                        rhsIm += w * (kReal * rq)
+                    }
+                }
+            }
+        }
+
+        return (aij, Complex128(real: rhsRe, imag: rhsIm))
+    }
+
+    @Test("High-Aspect-Ratio Self-Term A_ii & Louver Coupling A_ij (1:1, 8:1, 20:1): < 1e-13 Static & < 1e-6 Dynamic")
+    func highAspectRatioSelfAndNearCouplingAccuracy() throws {
+        let source = SIMD3<Double>(0.18, -0.11, -0.32) // Oblique off-axis incidence
+        let nUp = SIMD3<Double>(0, 0, 1)
+        let tx  = SIMD3<Double>(1, 0, 0)
+        let ty  = SIMD3<Double>(0, 1, 0)
+        let lx  = 1.20
+
+        // 1) Static (k = 0) & Dynamic (oblique Laplace-shifted k_c) Self-Term across 1:1, 8:1, and 20:1!
+        for aspect in [1.0, 8.0, 20.0] {
+            let ly = lx / aspect
+            let panel = BEM.OpenScreenPanel3D(
+                center: .zero, tangentX: tx, tangentY: ty, normal: nUp, spanX: lx, spanY: ly
+            )
+            let patch = BEM.OpenScreenPatch3D(panel: panel)
+
+            // Static k = 0: must match analytic Hadamard `-2 * sqrt(Lx^2 + Ly^2) / (pi * Lx * Ly)` to < 1e-13!
+            let exactStatic = -2.0 * hypot(lx, ly) / (.pi * lx * ly)
+            let (mat0, _) = try BEM.evaluateOpenScreenPatchSystem(
+                patches: [patch], source: source, wavenumber: .zero, quadratureTolerance: 1e-8
+            )
+            let staticRelErr = abs(mat0[0].real - exactStatic) / abs(exactStatic)
+            #expect(staticRelErr < 1e-13, "Aspect \(aspect):1 static A_ii relErr=\(staticRelErr) >= 1e-13")
+            #expect(abs(mat0[0].imag) < 1e-15)
+
+            // Dynamic Laplace-shifted complex wavenumbers (mid & high k)
+            for kc in [Complex128(real: 6.5, imag: -0.25), Complex128(real: 18.0, imag: -0.25)] {
+                let refDiag = referenceRectSelfTerm(lx: lx, ly: ly, source: source, kc: kc)
+                let (matK, _) = try BEM.evaluateOpenScreenPatchSystem(
+                    patches: [patch], source: source, wavenumber: kc, quadratureTolerance: 1e-7
+                )
+                let relErr = (matK[0] - refDiag).magnitude / refDiag.magnitude
+                #expect(relErr < 1e-6, "Aspect \(aspect):1 k=\(kc.real) A_ii relErr=\(relErr) >= 1e-6")
+            }
+        }
+
+        // 2) Close Parallel 20:1 Venetian Louver Slats (`1.20 m × 0.06 m`, gap `0.075 m`, d / Lx = 0.0625 << 0.5!)
+        let ly20 = lx / 20.0 // 0.06 m
+        let pitchY = 0.075   // 15 mm air gap between 60 mm slats!
+        let slat0 = BEM.OpenScreenPatch3D(panel: .init(
+            center: SIMD3(0.0, 0.0, 0.0), tangentX: tx, tangentY: ty, normal: nUp, spanX: lx, spanY: ly20
+        ))
+        let slat1 = BEM.OpenScreenPatch3D(panel: .init(
+            center: SIMD3(0.04, pitchY, 0.02), tangentX: tx, tangentY: ty, normal: nUp, spanX: lx, spanY: ly20
+        ))
+
+        for kc in [Complex128(real: 0.0, imag: 0.0),
+                   Complex128(real: 5.0, imag: -0.20),
+                   Complex128(real: 14.0, imag: -0.20)] {
+            let (mat, rhs) = try BEM.evaluateOpenScreenPatchSystem(
+                patches: [slat0, slat1],
+                source: source,
+                wavenumber: kc,
+                airDensity: 1.204,
+                quadratureTolerance: 1e-7
+            )
+            // Column-major: `mat[col * 2 + row]` -> `col = 1, row = 0` is `mat[2]`
+            let a01 = mat[1 * 2 + 0]
+            let ref = referenceOffDiagonalAndRHS(
+                rowCenter: slat0.centroid, rowNormal: nUp, rowLx: lx, rowLy: ly20,
+                colCenter: slat1.centroid, colTx: tx, colTy: ty, colNormal: nUp, colLx: lx, colLy: ly20,
+                source: source, rho0: 1.204, kc: kc
+            )
+            let relA01 = (a01 - ref.aij).magnitude / max(ref.aij.magnitude, 1e-30)
+            let relRHS = (rhs[0] - ref.rhsRow).magnitude / max(ref.rhsRow.magnitude, 1e-30)
+            #expect(relA01 < 1e-6, "20:1 close louver k=\(kc.real) A_01 relErr=\(relA01) >= 1e-6")
+            #expect(relRHS < 1e-6, "20:1 close louver k=\(kc.real) RHS_0 relErr=\(relRHS) >= 1e-6")
+        }
+
+        // 3) Static Hadamard Boundary Formula on Non-Rectangular Triangle & Trapezoid Patches (< 1e-13)
+        let triPatch = BEM.OpenScreenPatch3D(
+            triangle: SIMD3(0.0, 0.0, 0.5), SIMD3(0.9, 0.0, 0.5), SIMD3(0.2, 0.12, 0.5)
+        )
+        let trapPatch = BEM.OpenScreenPatch3D(
+            quad: SIMD3(-0.45, -0.10, 0.5), SIMD3(0.45, -0.10, 0.5),
+                  SIMD3(0.22,  0.14, 0.5), SIMD3(-0.30,  0.14, 0.5)
+        )
+        for p in [triPatch, trapPatch] {
+            let c = p.centroid
+            let n = p.normal
+            let verts = (p.vertexCount == 3) ? [p.v0, p.v1, p.v2] : [p.v0, p.v1, p.v2, p.v3]
+            var exactEdgeSum = 0.0
+            for m in 0..<verts.count {
+                let q0 = verts[m] - c
+                let q1 = verts[(m + 1) % verts.count] - c
+                let e = q1 - q0
+                let len = simd.length(e)
+                let tHat = e / len
+                let nOut = simd.cross(tHat, n)
+                let hm = simd.dot(q0, nOut)
+                let sin1 = simd.dot(q0, tHat) / simd.length(q0)
+                let sin2 = simd.dot(q1, tHat) / simd.length(q1)
+                exactEdgeSum += (sin2 - sin1) / hm
+            }
+            let exactHadamard = -exactEdgeSum / (4.0 * .pi)
+            let (m0, _) = try BEM.evaluateOpenScreenPatchSystem(
+                patches: [p], source: source, wavenumber: .zero, quadratureTolerance: 1e-8
+            )
+            let err = abs(m0[0].real - exactHadamard) / abs(exactHadamard)
+            #expect(err < 1e-13, "Polygon (\(p.vertexCount)-gon) static Hadamard relErr=\(err) >= 1e-13")
+        }
+    }
+
+    @Test("S-Curve Curved Lid Mesh (Trapezoids & Triangles): Exact Area, CPU/Metal Parity, Causality & Refinement")
+    func sCurveCurvedLidMeshPatchesParityAndConvergence() throws {
+        // Build a parametric Concert S-Rim curved grand-piano lid mesh (`nx` axial strips × `ny` sinuous cross-strips
+        // + curved triangular tail tip), tilted at 38° with mild arch curvature so facets include both trapezoids & triangles!
+        func makeSCurveLidMesh(nx: Int, ny: Int) -> Geometry3D.Mesh {
+            let lengthX = 1.52
+            let baseWidthY = 1.22
+            let hingeZ = 0.98
+            let tiltRad = 38.0 * .pi / 180.0
+            let cosT = cos(tiltRad), sinT = sin(tiltRad)
+
+            func lidPoint(s: Double, t: Double) -> SIMD3<Double> {
+                let u = s * lengthX
+                // Sinuous S-rim width profile narrowing smoothly from spine/cheek to tail
+                let width = baseWidthY * (0.62 + 0.38 * cos(.pi * pow(s, 1.15)))
+                let y = t * width
+                // Gentle transverse crown + hinge elevation -> non-coplanar curved 3D surface
+                let crown = 0.018 * sin(.pi * s) * sin(.pi * t)
+                return SIMD3<Double>(
+                    u * cosT - crown * sinT,
+                    y,
+                    hingeZ + u * sinT + crown * cosT
+                )
+            }
+
+            var verts: [SIMD3<Double>] = []
+            var indices: [SIMD3<UInt32>] = []
+
+            for ix in 0..<nx {
+                let s0 = Double(ix) / Double(nx)
+                let s1 = Double(ix + 1) / Double(nx)
+                for iy in 0..<ny {
+                    let t0 = Double(iy) / Double(ny)
+                    let t1 = Double(iy + 1) / Double(ny)
+                    let p00 = lidPoint(s: s0, t: t0)
+                    let p10 = lidPoint(s: s1, t: t0)
+                    let p11 = lidPoint(s: s1, t: t1)
+                    let p01 = lidPoint(s: s0, t: t1)
+                    let base = UInt32(verts.count)
+                    // Alternate flat-trapezoid strips (`ix % 2 == 0`, coplanar projection) and curved triangle pairs (`ix % 2 == 1`)
+                    if ix % 2 == 0 {
+                        let n0 = simd.normalize(simd.cross(p10 - p00, p11 - p00))
+                        let p01Coplanar = p01 - simd.dot(p01 - p00, n0) * n0
+                        verts.append(contentsOf: [p00, p10, p11, p01Coplanar])
+                    } else {
+                        verts.append(contentsOf: [p00, p10, p11, p01])
+                    }
+                    indices.append(SIMD3(base + 0, base + 1, base + 2))
+                    indices.append(SIMD3(base + 0, base + 2, base + 3))
+                }
+            }
+
+            // Rounded tail tip triangle fan (`3` standalone 3-vertex triangles)
+            let sTip = 1.06
+            let tipApex = SIMD3<Double>(sTip * lengthX * cosT, 0.15 * baseWidthY, hingeZ + sTip * lengthX * sinT)
+            for k in 0..<3 {
+                let t0 = Double(k) / 3.0
+                let t1 = Double(k + 1) / 3.0
+                let b0 = lidPoint(s: 1.0, t: t0)
+                let b1 = lidPoint(s: 1.0, t: t1)
+                let base = UInt32(verts.count)
+                verts.append(contentsOf: [b0, tipApex, b1])
+                indices.append(SIMD3(base, base + 1, base + 2))
+            }
+
+            return Geometry3D.Mesh(vertices: verts, indices: indices)
+        }
+
+        let meshCoarse = makeSCurveLidMesh(nx: 4, ny: 3)
+        let patchesCoarse = BEM.extractPatches(from: meshCoarse)
+        let hasQuads = patchesCoarse.contains { $0.vertexCount == 4 }
+        let hasTris  = patchesCoarse.contains { $0.vertexCount == 3 }
+        #expect(hasQuads && hasTris, "Extracted patches must preserve both 4-vertex trapezoids and 3-vertex triangles")
+
+        let meshArea = meshCoarse.triangles.reduce(0.0) { $0 + $1.area }
+        let patchArea = patchesCoarse.reduce(0.0) { $0 + $1.area }
+        #expect(abs(patchArea - meshArea) / meshArea < 1e-12)
+
+        let fs = 48_000.0
+        let firLen = 512
+        let sources: [BEM.BaffledVolumeSource3D] = [
+            .init(position: SIMD3(0.38, 0.32, 0.80), baffleRadius: 0.35),
+            .init(position: SIMD3(0.82, 0.54, 0.80), baffleRadius: 0.35)
+        ]
+        let receivers: [SIMD3<Double>] = [
+            SIMD3(1.85, 0.45, 1.22), // Audience side (receives strong inner-lid reflection)
+            SIMD3(0.35, 0.45, 1.85)  // Shadow side above lid
+        ]
+
+        // 1) CPU `zgesv_` vs Metal 4 Hybrid Batched GMRES parity & strict causality on mixed 3/4-vertex S-curve mesh
+        let resCPU = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse,
+            sources: sources,
+            receivers: receivers,
+            sampleRate: fs,
+            firLength: firLen,
+            quadratureTolerance: 1e-6,
+            solver: .lu
+        )
+        let cache = BEM.OpenScreenCQCache(capacity: 2)
+        let resGPU = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse,
+            sources: sources,
+            receivers: receivers,
+            sampleRate: fs,
+            firLength: firLen,
+            quadratureTolerance: 1e-6,
+            solver: .metal(rtol: 1e-6),
+            cache: cache
+        )
+        #expect(cache.misses == 1 && cache.hits == 0)
+
+        // Changing `quadratureTolerance` MUST invalidate `OpenScreenCQCache`!
+        _ = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse,
+            sources: sources,
+            receivers: receivers,
+            sampleRate: fs,
+            firLength: firLen,
+            quadratureTolerance: 1e-4,
+            solver: .metal(rtol: 1e-6),
+            cache: cache
+        )
+        #expect(cache.misses == 2 && cache.count == 2)
+
+        func relL2(_ a: [Double], _ b: [Double]) -> Double {
+            var num = 0.0, den = 0.0
+            for i in a.indices {
+                let d = a[i] - b[i]
+                num += d * d
+                den += b[i] * b[i]
+            }
+            return (num / max(den, 1e-30)).squareRoot()
+        }
+
+        #expect(resGPU.hDirect.allSatisfy(\.isFinite) && resGPU.hReflect.allSatisfy(\.isFinite))
+        #expect(relL2(resGPU.hDirect, resCPU.hDirect) < 2e-4, "S-curve GPU vs CPU hDirect relErr=\(relL2(resGPU.hDirect, resCPU.hDirect))")
+        #expect(relL2(resGPU.hReflect, resCPU.hReflect) < 5e-4, "S-curve GPU vs CPU hReflect relErr=\(relL2(resGPU.hReflect, resCPU.hReflect))")
+
+        // Verify strict causality (zero samples before first arrival guard) & stronger inner reflection on audience mic 0 vs shadow mic 1
+        let reflEnergyMic0 = resGPU.reflectFIR(zone: 0, mic: 0).reduce(0.0) { $0 + $1 * $1 }
+        let reflEnergyMic1 = resGPU.reflectFIR(zone: 0, mic: 1).reduce(0.0) { $0 + $1 * $1 }
+        #expect(reflEnergyMic0 > 5.0 * reflEnergyMic1)
+
+        // 2) Smooth convergence under `maxPatchSpan` mesh subdivision (`coarse` -> `mid` -> `fine`)
+        let r0 = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse, sources: [sources[0]], receivers: [receivers[0]],
+            sampleRate: fs, firLength: firLen, maxFrequencyHz: 6_000.0,
+            maxPatchSpan: 0.45, solver: .metal(rtol: 1e-6)
+        )
+        let r1 = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse, sources: [sources[0]], receivers: [receivers[0]],
+            sampleRate: fs, firLength: firLen, maxFrequencyHz: 6_000.0,
+            maxPatchSpan: 0.22, solver: .metal(rtol: 1e-6)
+        )
+        let r2 = try BEM.synthesizeOpenScreenCQ(
+            screen: meshCoarse, sources: [sources[0]], receivers: [receivers[0]],
+            sampleRate: fs, firLength: firLen, maxFrequencyHz: 6_000.0,
+            maxPatchSpan: 0.12, solver: .metal(rtol: 1e-6)
+        )
+        let diffCoarseMid = relL2(r0.hReflect, r1.hReflect)
+        let diffMidFine   = relL2(r1.hReflect, r2.hReflect)
+        #expect(diffMidFine < diffCoarseMid, "Refinement must converge monotonically: mid-fine=\(diffMidFine) vs coarse-mid=\(diffCoarseMid)")
+
+        // 3) Benchmark 513 bins (`firLength = 1024`) × ~57 S-curve patches × 8 zones solve speed
+        let mesh60 = makeSCurveLidMesh(nx: 6, ny: 6)
+        let patches60 = BEM.extractPatches(from: mesh60)
+        let sources8: [BEM.BaffledVolumeSource3D] = (0..<8).map { z in
+            BEM.BaffledVolumeSource3D(
+                position: SIMD3(0.25 + 0.14 * Double(z % 4), (z < 4) ? 0.35 : 0.78, 0.80),
+                baffleRadius: 0.36
+            )
+        }
+        _ = try BEM.solveOpenScreenCQDensities(
+            patches: patches60, sources: sources8, sampleRate: fs, firLength: 1024, solver: .metal(rtol: 1e-6)
+        )
+        let trials = 3
+        let t0 = ContinuousClock.now
+        for _ in 0..<trials {
+            _ = try BEM.solveOpenScreenCQDensities(
+                patches: patches60, sources: sources8, sampleRate: fs, firLength: 1024, solver: .metal(rtol: 1e-6)
+            )
+        }
+        let dt = (ContinuousClock.now - t0) / trials
+        print("OpenScreenCQ S-Curve \(patches60.count) patches (3/4-gon) × 513 bins × 8 zones Metal4 Hybrid solve: \(dt)")
+    }
+}

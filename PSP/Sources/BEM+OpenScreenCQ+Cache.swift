@@ -1,6 +1,6 @@
 //
 //  BEM+OpenScreenCQ+Cache.swift
-//  MUTE — Receiver-Independent Open-Screen CQ-BEM Panel Jump-Density (`μ̃`) Two-Stage API
+//  MUTE — Receiver-Independent Open-Screen CQ-BEM Patch Jump-Density (`μ̃`) Two-Stage API
 //         & Thread-Safe Exact-Key `Synchronization.Mutex` LRU Cache (`BEM.OpenScreenCQCache`).
 //
 import Accelerate
@@ -12,15 +12,12 @@ import Synchronization
 import simd
 
 extension BEM {
-    /// Immutable solved `fp64` panel jump-density tensor `μ̃(s_q, zone, panel)` across all active CQ frequency bins,
-    /// paired with the exact receiver-independent physical problem key.
-    ///
-    /// Moving microphones (or changing `rimDetours`, `advanceSeconds`, `baffleCutoffRadPerSec`, or `enclosure`)
-    /// leaves `μ̃` 100% invariant, allowing `BEM.synthesizeOpenScreenCQ(solved:receivers:...)` to evaluate the
-    /// Johnston `5×5` `sinh` radiation quadrature + CQ-IFFT directly with zero GMRES iterations and zero GPU dispatches.
+    /// Immutable solved `fp64` patch jump-density tensor `μ̃(s_q, zone, patch)` across all active CQ frequency bins,
+    /// paired with the exact receiver-independent physical & quadrature problem key.
     public struct OpenScreenSolvedDensities: Sendable, Equatable {
         /// Exact problem key uniquely determining `μ̃` (compared via exact `Equatable`, never lossy hash-only matching).
-        public struct Key: Sendable, Equatable {
+        public struct Key: Sendable, Hashable {
+            public let patches: Array<OpenScreenPatch3D>
             public let panels: Array<OpenScreenPanel3D>
             public let sources: Array<BaffledVolumeSource3D>
             public let sampleRate: Float64
@@ -29,15 +26,19 @@ extension BEM {
             public let maxFrequencyHz: Float64
             public let speedOfSound: Float64
             public let airDensity: Float64
+            public let quadratureTolerance: Float64
 
-            public init(panels: Array<OpenScreenPanel3D>,
+            public init(patches: Array<OpenScreenPatch3D>,
+                        panels: Array<OpenScreenPanel3D> = [],
                         sources: Array<BaffledVolumeSource3D>,
                         sampleRate: Float64,
                         firLength: Int,
                         laplaceDamping: Float64,
                         maxFrequencyHz: Float64,
                         speedOfSound: Float64,
-                        airDensity: Float64) {
+                        airDensity: Float64,
+                        quadratureTolerance: Float64 = 1e-6) {
+                self.patches = patches
                 self.panels = panels
                 self.sources = sources
                 self.sampleRate = sampleRate
@@ -46,6 +47,54 @@ extension BEM {
                 self.maxFrequencyHz = maxFrequencyHz
                 self.speedOfSound = speedOfSound
                 self.airDensity = airDensity
+                self.quadratureTolerance = quadratureTolerance
+            }
+
+            public init(panels: Array<OpenScreenPanel3D>,
+                        sources: Array<BaffledVolumeSource3D>,
+                        sampleRate: Float64,
+                        firLength: Int,
+                        laplaceDamping: Float64,
+                        maxFrequencyHz: Float64,
+                        speedOfSound: Float64,
+                        airDensity: Float64,
+                        quadratureTolerance: Float64 = 1e-6) {
+                self.init(
+                    patches: panels.map(OpenScreenPatch3D.init(panel:)),
+                    panels: panels,
+                    sources: sources,
+                    sampleRate: sampleRate,
+                    firLength: firLength,
+                    laplaceDamping: laplaceDamping,
+                    maxFrequencyHz: maxFrequencyHz,
+                    speedOfSound: speedOfSound,
+                    airDensity: airDensity,
+                    quadratureTolerance: quadratureTolerance
+                )
+            }
+
+            public static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.patches == rhs.patches
+                    && lhs.quadratureTolerance == rhs.quadratureTolerance
+                    && lhs.sources == rhs.sources
+                    && lhs.sampleRate == rhs.sampleRate
+                    && lhs.firLength == rhs.firLength
+                    && lhs.laplaceDamping == rhs.laplaceDamping
+                    && lhs.maxFrequencyHz == rhs.maxFrequencyHz
+                    && lhs.speedOfSound == rhs.speedOfSound
+                    && lhs.airDensity == rhs.airDensity
+            }
+
+            public func hash(into hasher: inout Hasher) {
+                hasher.combine(patches)
+                hasher.combine(quadratureTolerance)
+                hasher.combine(sources)
+                hasher.combine(sampleRate)
+                hasher.combine(firLength)
+                hasher.combine(laplaceDamping)
+                hasher.combine(maxFrequencyHz)
+                hasher.combine(speedOfSound)
+                hasher.combine(airDensity)
             }
         }
 
@@ -53,8 +102,7 @@ extension BEM {
         public let numActiveWavenumbers: Int
         public let numSources: Int
         public let numPanels: Int
-        /// Flattened row-major complex `fp64` panel jump densities `μ̃[activeBin, source, panel]`
-        /// of length `numActiveWavenumbers * numSources * numPanels` (`16` bytes per entry).
+        /// Flattened row-major complex `fp64` patch jump densities `μ̃[activeBin, source, patch]`.
         public let densities: Array<Complex128>
 
         public init(key: Key,
@@ -69,6 +117,7 @@ extension BEM {
             self.densities = densities
         }
 
+        @inlinable public var patches: Array<OpenScreenPatch3D> { key.patches }
         @inlinable public var panels: Array<OpenScreenPanel3D> { key.panels }
         @inlinable public var sources: Array<BaffledVolumeSource3D> { key.sources }
         @inlinable public var sampleRate: Float64 { key.sampleRate }
@@ -77,8 +126,8 @@ extension BEM {
         @inlinable public var maxFrequencyHz: Float64 { key.maxFrequencyHz }
         @inlinable public var speedOfSound: Float64 { key.speedOfSound }
         @inlinable public var airDensity: Float64 { key.airDensity }
+        @inlinable public var quadratureTolerance: Float64 { key.quadratureTolerance }
 
-        /// Exact byte footprint of the cached `fp64` `densities` buffer (`numActiveWavenumbers * numSources * numPanels * 16`).
         @inlinable
         public var byteCount: Int {
             densities.count * MemoryLayout<Complex128>.stride
@@ -86,6 +135,7 @@ extension BEM {
 
         @usableFromInline
         internal static func makeKey(
+            patches: Array<OpenScreenPatch3D>,
             panels: Array<OpenScreenPanel3D>,
             sources: Array<BaffledVolumeSource3D>,
             sampleRate: Float64,
@@ -93,7 +143,8 @@ extension BEM {
             laplaceDamping: Float64?,
             maxFrequencyHz: Float64?,
             speedOfSound: Float64,
-            airDensity: Float64?
+            airDensity: Float64?,
+            quadratureTolerance: Float64
         ) -> Key {
             precondition(!sources.isEmpty)
             let fs = (sampleRate.isFinite && sampleRate > 0.0) ? sampleRate : 48_000.0
@@ -118,7 +169,11 @@ extension BEM {
             } else {
                 fMax = fNyq
             }
+            let qTol = (quadratureTolerance.isFinite && quadratureTolerance > 0.0)
+                ? min(max(quadratureTolerance, 1e-12), 1e-1)
+                : 1e-6
             return Key(
+                patches: patches,
                 panels: panels,
                 sources: sources,
                 sampleRate: fs,
@@ -126,13 +181,13 @@ extension BEM {
                 laplaceDamping: sigma,
                 maxFrequencyHz: fMax,
                 speedOfSound: c0,
-                airDensity: rho0
+                airDensity: rho0,
+                quadratureTolerance: qTol
             )
         }
     }
 
     /// Thread-safe, exact-key LRU cache for `OpenScreenSolvedDensities` backed by `Synchronization.Mutex`.
-    /// Defaults to `capacity = 2` entries so A/B preset or lid-angle comparisons never thrash.
     public final class OpenScreenCQCache: Sendable {
         private struct State: Sendable {
             var entries: Array<OpenScreenSolvedDensities> = []
@@ -147,27 +202,22 @@ extension BEM {
             self.capacity = max(1, capacity)
         }
 
-        /// Current number of cached `OpenScreenSolvedDensities` entries (`0 ... capacity`).
         public var count: Int {
             state.withLock(\.entries.count)
         }
 
-        /// Total number of exact-key cache hits since initialization or last `clear(resetStats: true)`.
         public var hits: Int {
             state.withLock(\.hits)
         }
 
-        /// Total number of cache misses since initialization or last `clear(resetStats: true)`.
         public var misses: Int {
             state.withLock(\.misses)
         }
 
-        /// Total byte footprint of all currently cached `densities` buffers.
         public var totalBytes: Int {
             state.withLock { $0.entries.reduce(0) { $0 + $1.byteCount } }
         }
 
-        /// Remove all cached entries (and reset hit/miss counters when `resetStats` is `true`).
         public func clear(resetStats: Bool = true) {
             state.withLock { s in
                 s.entries.removeAll(keepingCapacity: true)
@@ -178,7 +228,6 @@ extension BEM {
             }
         }
 
-        /// Look up `key` using exact `Equatable` matching (`entry.key == key`), promoting a hit to MRU.
         public func lookup(_ key: OpenScreenSolvedDensities.Key) -> OpenScreenSolvedDensities? {
             state.withLock { s in
                 if let idx = s.entries.firstIndex(where: { $0.key == key }) {
@@ -195,7 +244,6 @@ extension BEM {
             }
         }
 
-        /// Insert or refresh `solved` as the most-recently-used entry, evicting the least-recently-used entry if full.
         public func store(_ solved: OpenScreenSolvedDensities) {
             state.withLock { s in
                 if let idx = s.entries.firstIndex(where: { $0.key == solved.key }) {
@@ -211,8 +259,35 @@ extension BEM {
 
     // MARK: - Two-Stage Open-Screen CQ-BEM API
 
-    /// Stage 1 (Receiver-Independent): Solve the boundary jump densities `μ̃(s_q, zone, panel)` across all active
-    /// Laplace-shifted CQ wavenumbers (`0 .. maxFrequencyHz`) via Metal 4 2-slot pipelined Batched GMRES or CPU LAPACK `zgesv_`.
+    /// Stage 1 (Receiver-Independent, General 3/4-Vertex Patches): Solve boundary jump densities `μ̃(s_q, zone, patch)`.
+    public static func solveOpenScreenCQDensities<Solver: BEM.SolverStrategy>(
+        patches: Array<OpenScreenPatch3D>,
+        sources: Array<BaffledVolumeSource3D>,
+        sampleRate: Float64 = 48_000.0,
+        firLength: Int? = nil,
+        laplaceDamping: Float64? = nil,
+        maxFrequencyHz: Float64? = nil,
+        speedOfSound: Float64 = 343.0,
+        airDensity: Float64? = nil,
+        quadratureTolerance: Float64 = 1e-6,
+        solver: Solver
+    ) throws -> OpenScreenSolvedDensities {
+        let key = OpenScreenSolvedDensities.makeKey(
+            patches: patches,
+            panels: [],
+            sources: sources,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            speedOfSound: speedOfSound,
+            airDensity: airDensity,
+            quadratureTolerance: quadratureTolerance
+        )
+        return try solveOpenScreenCQDensities(key: key, solver: solver)
+    }
+
+    /// Stage 1 (Receiver-Independent, Rectangular Panels): Solve boundary jump densities `μ̃(s_q, zone, panel)`.
     public static func solveOpenScreenCQDensities<Solver: BEM.SolverStrategy>(
         panels: Array<OpenScreenPanel3D>,
         sources: Array<BaffledVolumeSource3D>,
@@ -222,9 +297,11 @@ extension BEM {
         maxFrequencyHz: Float64? = nil,
         speedOfSound: Float64 = 343.0,
         airDensity: Float64? = nil,
+        quadratureTolerance: Float64 = 1e-6,
         solver: Solver
     ) throws -> OpenScreenSolvedDensities {
         let key = OpenScreenSolvedDensities.makeKey(
+            patches: panels.map(OpenScreenPatch3D.init(panel:)),
             panels: panels,
             sources: sources,
             sampleRate: sampleRate,
@@ -232,9 +309,42 @@ extension BEM {
             laplaceDamping: laplaceDamping,
             maxFrequencyHz: maxFrequencyHz,
             speedOfSound: speedOfSound,
-            airDensity: airDensity
+            airDensity: airDensity,
+            quadratureTolerance: quadratureTolerance
         )
         return try solveOpenScreenCQDensities(key: key, solver: solver)
+    }
+
+    internal static func synthesizeWithKey<Solver: BEM.SolverStrategy>(
+        key: OpenScreenSolvedDensities.Key,
+        receivers: Array<SIMD3<Float64>>,
+        advanceSeconds: Float64?,
+        baffleCutoffRadPerSec: Float64?,
+        rimDetours: Array<Float64>?,
+        enclosure: OpenScreenEnclosureTransfer?,
+        solver: Solver,
+        cache: OpenScreenCQCache?
+    ) throws -> OpenScreenCQResult {
+        let solved: OpenScreenSolvedDensities
+        if let cache {
+            if let hit = cache.lookup(key) {
+                solved = hit
+            } else {
+                let computed = try solveOpenScreenCQDensities(key: key, solver: solver)
+                cache.store(computed)
+                solved = computed
+            }
+        } else {
+            solved = try solveOpenScreenCQDensities(key: key, solver: solver)
+        }
+        return try synthesizeOpenScreenCQ(
+            solved: solved,
+            receivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure
+        )
     }
 
     internal static func solveOpenScreenCQDensities<Solver: BEM.SolverStrategy>(
@@ -243,10 +353,10 @@ extension BEM {
     ) throws -> OpenScreenSolvedDensities {
         BEM.installKSPHooks()
         assert(MemoryLayout<Complex128>.stride == MemoryLayout<DSPDoubleComplex>.stride)
-        let cPanels = key.panels.map(\.cPanel)
+        let cPatches = key.patches.map(\.cPatch)
         let cSources = key.sources.map(\.position)
         let zCount = cSources.count
-        let nPan = cPanels.count
+        let nPan = cPatches.count
 
         var cfg = PSPOpenScreenCQConfig(
             sample_rate_hz: key.sampleRate,
@@ -264,11 +374,15 @@ extension BEM {
 
         let planOpt: OpaquePointer? = cSources.withUnsafeBufferPointer { srcBuf in
             let srcPtr = srcBuf.baseAddress.unsafelyUnwrapped
-            if cPanels.isEmpty {
-                return psp_open_screen_cq_operator_plan_create(&cfg, nil, 0, srcPtr, Int32(zCount))
+            if cPatches.isEmpty {
+                return psp_open_screen_cq_patch_operator_plan_create(
+                    &cfg, nil, 0, key.quadratureTolerance, srcPtr, Int32(zCount)
+                )
             } else {
-                return cPanels.withUnsafeBufferPointer { panBuf in
-                    psp_open_screen_cq_operator_plan_create(&cfg, panBuf.baseAddress, Int32(nPan), srcPtr, Int32(zCount))
+                return cPatches.withUnsafeBufferPointer { patBuf in
+                    psp_open_screen_cq_patch_operator_plan_create(
+                        &cfg, patBuf.baseAddress, Int32(nPan), key.quadratureTolerance, srcPtr, Int32(zCount)
+                    )
                 }
             }
         }
@@ -380,7 +494,7 @@ extension BEM {
             enclosure_lp_scale: enclosure?.lowPassScale ?? 0.52
         )
 
-        let cPanels = key.panels.map(\.cPanel)
+        let cPatches = key.patches.map(\.cPatch)
         let cSources = key.sources.map(\.position)
         let validDetours: Array<Float64>? = (rimDetours?.count == zCount * mCount) ? rimDetours : nil
 
@@ -388,30 +502,30 @@ extension BEM {
             let srcPtr = srcBuf.baseAddress.unsafelyUnwrapped
             return receivers.withUnsafeBufferPointer { recBuf in
                 let recPtr = recBuf.baseAddress.unsafelyUnwrapped
-                func createWithPanels(_ panPtr: UnsafePointer<PSPOpenScreenPanel3D>?, _ panCnt: Int32) -> OpaquePointer? {
+                func createWithPatches(_ patPtr: UnsafePointer<PSPOpenScreenPatch3D>?, _ patCnt: Int32) -> OpaquePointer? {
                     if let validDetours {
                         return validDetours.withUnsafeBufferPointer { detBuf in
-                            psp_open_screen_cq_radiation_plan_create(
-                                &cfg, panPtr, panCnt,
+                            psp_open_screen_cq_patch_radiation_plan_create(
+                                &cfg, patPtr, patCnt, key.quadratureTolerance,
                                 srcPtr, Int32(zCount),
                                 recPtr, Int32(mCount),
                                 detBuf.baseAddress
                             )
                         }
                     } else {
-                        return psp_open_screen_cq_radiation_plan_create(
-                            &cfg, panPtr, panCnt,
+                        return psp_open_screen_cq_patch_radiation_plan_create(
+                            &cfg, patPtr, patCnt, key.quadratureTolerance,
                             srcPtr, Int32(zCount),
                             recPtr, Int32(mCount),
                             nil
                         )
                     }
                 }
-                if cPanels.isEmpty {
-                    return createWithPanels(nil, 0)
+                if cPatches.isEmpty {
+                    return createWithPatches(nil, 0)
                 } else {
-                    return cPanels.withUnsafeBufferPointer { panBuf in
-                        createWithPanels(panBuf.baseAddress, Int32(nPan))
+                    return cPatches.withUnsafeBufferPointer { patBuf in
+                        createWithPatches(patBuf.baseAddress, Int32(nPan))
                     }
                 }
             }

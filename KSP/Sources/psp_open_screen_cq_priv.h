@@ -1,6 +1,6 @@
 //
 //  psp_open_screen_cq_priv.h
-//  MUTE — Internal SIMD & Precomputed Geometry Structures for Phase-Extracted 3D Panel CQ-BEM
+//  MUTE — Internal SIMD & Tolerance-Driven Quadrature Structures for 3D Patch CQ-BEM
 //
 #ifndef MUTE_PSP_OPEN_SCREEN_CQ_PRIV_H
 #define MUTE_PSP_OPEN_SCREEN_CQ_PRIV_H
@@ -12,20 +12,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#pragma clang assume_nonnull begin
+
 #ifndef M_PI
-#define M_PI 3.14159265358979323846
+#define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define OSCQ_MAX_WORKERS   4L
-#define OSCQ_GL2D_ORDER    5
-#define OSCQ_GL2D_PTS      (OSCQ_GL2D_ORDER * OSCQ_GL2D_ORDER)
-#define OSCQ_GL2D_VEC4     ((OSCQ_GL2D_PTS + 3) / 4)
-#define OSCQ_DIAG_GL_ORDER 12
-#define OSCQ_DIAG_VEC4     (OSCQ_DIAG_GL_ORDER / 4)
-#define OSCQ_SUB_NX        3
-#define OSCQ_SUB_NY        3
-#define OSCQ_SUB_PTS       (OSCQ_SUB_NX * OSCQ_SUB_NY)
-#define OSCQ_SUB_VEC4      ((OSCQ_SUB_PTS + 3) / 4)
+#define OSCQ_MAX_WORKERS     8L
+#define OSCQ_MAX_GL_ORDER    10
+#define OSCQ_GL_TABLE_LEN    ((OSCQ_MAX_GL_ORDER * (OSCQ_MAX_GL_ORDER + 1)) / 2)
+#define OSCQ_MAX_SINH_ORDER  16
+#define OSCQ_MAX_DIAG_ORDER  24
+#define OSCQ_MAX_1D_PTS      64
+#define OSCQ_NEAR_RATIO_GATE 0.55
 
 static inline void * _Nullable oscq_aligned_calloc32(size_t count, size_t elem_size) {
     size_t const total = count * elem_size;
@@ -69,16 +68,16 @@ static SIMD_CFUNC simd_double4 oscq_sin_cw_d4(simd_double4 x) {
     return simd_select(sr, -sr, ((ki & 1L) != 0L));
 }
 
-static SIMD_CFUNC __attribute__((__unused__)) simd_double4 oscq_sinc2_d4(simd_double4 x, simd_double4 y) {
+static SIMD_CFUNC simd_double4 oscq_sinc1_d4(simd_double4 x) {
     simd_double4 const sx = oscq_sin_cw_d4(x);
-    simd_double4 const sy = oscq_sin_cw_d4(y);
     simd_long4 const nzx = (simd_abs(x) > 1.0e-8);
-    simd_long4 const nzy = (simd_abs(y) > 1.0e-8);
     simd_double4 const num_x = simd_select(fma(x * x, -1.0 / 6.0, 1.0), sx, nzx);
     simd_double4 const den_x = simd_select((simd_double4)1.0, x, nzx);
-    simd_double4 const num_y = simd_select(fma(y * y, -1.0 / 6.0, 1.0), sy, nzy);
-    simd_double4 const den_y = simd_select((simd_double4)1.0, y, nzy);
-    return (num_x * num_y) / (den_x * den_y);
+    return num_x / den_x;
+}
+
+static SIMD_CFUNC simd_double4 oscq_sinc2_d4(simd_double4 x, simd_double4 y) {
+    return oscq_sinc1_d4(x) * oscq_sinc1_d4(y);
 }
 
 static inline __attribute__((__always_inline__)) void oscq_sincos_d4(
@@ -117,76 +116,46 @@ static inline __attribute__((__always_inline__)) void oscq_sincos_d4(
     *out_cos = simd_select(cs0, -cs0, (((ki + 1L) & 2L) != 0L));
 }
 
-static inline double _Complex oscq_exact_oblique_disk_diag(
-    double _Complex k_c,
-    double k_real,
-    double s_inc,
-    double a_eq,
-    double _Complex exp_neg_ikc_a,
-    const double r_pts[_Nonnull OSCQ_DIAG_GL_ORDER],
-    const simd_double4 w_exp_re_v[_Nonnull OSCQ_DIAG_VEC4],
-    const simd_double4 w_exp_im_v[_Nonnull OSCQ_DIAG_VEC4]
-) {
-    double const s_w = k_real * s_inc;
-    double _Complex const term_bdy =
-        -j0(s_w * a_eq) * exp_neg_ikc_a / (2.0 * a_eq) - 0.5 * I * k_c;
-
-    if (s_w * a_eq < 1.0e-9) {
-        return term_bdy;
-    }
-
-    double kern_s[OSCQ_DIAG_GL_ORDER] __attribute__((aligned(32)));
-    for (int q = 0; q < OSCQ_DIAG_GL_ORDER; q++) {
-        double const r = r_pts[q];
-        double const sr = s_w * r;
-        kern_s[q] = (sr > 1.0e-8) ? (s_w * j1(sr) / r) : (0.5 * s_w * s_w);
-    }
-
-    const simd_double4 *kern_v = (const simd_double4 *)kern_s;
-    simd_double4 acc_re = 0.0;
-    simd_double4 acc_im = 0.0;
-    for (int b = 0; b < OSCQ_DIAG_VEC4; b++) {
-        acc_re += kern_v[b] * w_exp_re_v[b];
-        acc_im += kern_v[b] * w_exp_im_v[b];
-    }
-    double _Complex const integ = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
-    return term_bdy - 0.5 * integ;
-}
-
+/// Planar 3- or 4-vertex patch in canonical tangent frame & bilinear coordinates.
 typedef struct {
-    simd_double3 pos;
-    simd_double3 tx;
-    simd_double3 ty;
-    simd_double3 n;
-    double ax;
-    double ay;
-    double area;
-    double a_eq;
-    double compliance;
-    double inner_gate;
-    double near_thresh;
-} OSCQPanel3D;
+    simd_double3 pos;         ///< Exact area-weighted planar centroid
+    simd_double3 tx;          ///< Principal unit tangent axis u
+    simd_double3 ty;          ///< Principal unit tangent axis v (`n x tx`)
+    simd_double3 n;           ///< Unit normal (+n shadow, -n inner reflective)
+    simd_double3 poly_v[4];   ///< CCW 3D planar vertices (`0..vertex_count-1`)
+    double bx[4];             ///< Bilinear corner u-coordinates relative to `pos` (`bx[3]=bx[2]` for triangle)
+    double by[4];             ///< Bilinear corner v-coordinates relative to `pos` (`by[3]=by[2]` for triangle)
+    double lu;                ///< Principal span along u [m]
+    double lv;                ///< Principal span along v [m]
+    double area;              ///< Exact polygon area [m^2]
+    double compliance;        ///< Mass-law compliance [1/m]
+    double inner_gate;        ///< [0..1] gate for `H_refl`
+    double stat_diag;         ///< Exact Hadamard boundary finite-part `A_ii^stat`
+    double lin_cx;            ///< Non-centrosymmetric linear-phase CPV integral coeff along tx
+    double lin_cy;            ///< Non-centrosymmetric linear-phase CPV integral coeff along ty
+    int32_t vertex_count;     ///< 3 or 4
+    bool is_rect;             ///< True if exact axis-aligned rectangle `[-lu/2, lu/2] x [-lv/2, lv/2]`
+} OSCQPatch3D;
 
-typedef struct __attribute__((aligned(32))) {
-    simd_double4 r_tot_v[OSCQ_GL2D_VEC4];
-    simd_double4 r_mic_v[OSCQ_GL2D_VEC4];
-    simd_double4 rm_re_v[OSCQ_GL2D_VEC4];
-    simd_double4 gx_sub_v[OSCQ_GL2D_VEC4];
-    simd_double4 gy_sub_v[OSCQ_GL2D_VEC4];
-    simd_double4 base_damped_v[OSCQ_GL2D_VEC4];
-    double inner_weight;
-    double max_r_tot;
-} OSCQRadQuad;
-
-typedef struct __attribute__((aligned(32))) {
+/// CSR near-singular pair metadata (`d < OSCQ_NEAR_RATIO_GATE * max(lu, lv)`).
+typedef struct {
     int32_t row;
-    simd_double4 r_v[OSCQ_SUB_VEC4];
-    simd_double4 w_static_v[OSCQ_SUB_VEC4];
-    simd_double4 c0_v[OSCQ_SUB_VEC4];
-    simd_double4 rn_v[OSCQ_SUB_VEC4];
-    simd_double4 hax_gxr_v[OSCQ_SUB_VEC4];
-    simd_double4 hay_gyr_v[OSCQ_SUB_VEC4];
-} OSCQNearPairSIMD;
+    int32_t col;
+    int32_t offset;           ///< Start index in `near_*_v` `simd_double4` pools
+    int32_t vec4_count;       ///< Number of `simd_double4` vectors for 3-window Sinh+GL rule
+    int32_t filon_offset;     ///< Start index in `near_*_v` for 4x4 contiguous Filon-Midpoint rule (`4` vec4s)
+    double k_res;             ///< True spectral resolution wavenumber `min(1.35*(nu-1)/lu, 1.35*(nv-1)/lv)`
+} OSCQNearPairMeta;
+
+/// Per-(source, receiver, patch) radiation quadrature slice metadata.
+typedef struct {
+    int32_t offset;           ///< Start index in `rad_*_v` `simd_double4` pools
+    int32_t vec4_count;       ///< Number of `simd_double4` vectors
+    double inner_weight;      ///< Specular inner-face reflection split weight in `[0, 1]`
+    double max_r_tot;         ///< Maximum `R_s + R_m` across quadrature points [m]
+    double kcap_u;            ///< Spectral GL/Sinh resolution limit along u
+    double kcap_v;            ///< Spectral GL/Sinh resolution limit along v
+} OSCQRadSlice;
 
 struct PSPOpenScreenCQPlan {
     double fs;
@@ -197,6 +166,9 @@ struct PSPOpenScreenCQPlan {
     double rho0;
     double sigma_lap;
     double k_imag_neg;
+    double k_max_real;
+    double quad_tol;
+    double neg_ln_tol;
     double advance_sec;
     double baffle_cutoff_rad_s;
     double enclosure_closed_w;
@@ -206,12 +178,18 @@ struct PSPOpenScreenCQPlan {
     int32_t panel_count;
     int32_t panel_vec4;
     int32_t panel_pad;
+    int32_t mask_words;
     int32_t source_count;
     int32_t receiver_count;
     int32_t active_bin_count;
     int32_t total_near;
+    int32_t far_pair_count;
 
-    OSCQPanel3D * _Nullable panels;
+    /// Cached 1D `[-1, 1]` Gauss-Legendre tables for orders `1 .. OSCQ_MAX_GL_ORDER` (`offset = n*(n-1)/2`).
+    double gl_nodes[OSCQ_GL_TABLE_LEN];
+    double gl_weights[OSCQ_GL_TABLE_LEN];
+
+    OSCQPatch3D * _Nullable patches;
     simd_double3 * _Nullable sources;
     simd_double3 * _Nullable receivers;
 
@@ -222,10 +200,8 @@ struct PSPOpenScreenCQPlan {
     double * _Nullable R_pz;
     double * _Nullable exp_pos_ki_pz;
     double * _Nullable exp_neg_ki_pz;
-    double * _Nullable rn_pz;
     double * _Nullable g_inc_x;
     double * _Nullable g_inc_y;
-    double * _Nullable sin_inc;
 
     double * _Nullable dR_rim;
     double * _Nullable R_dir_zm;
@@ -233,25 +209,203 @@ struct PSPOpenScreenCQPlan {
     double * _Nullable rim_damp_zm;
     double * _Nullable max_r_lid;
 
-    OSCQRadQuad * _Nullable rad_quad;
+    /// Diagonal Duffy + JohnstonSinh quadrature pool (`diag_total_vec4` elements).
+    int32_t diag_total_vec4;
+    int32_t * _Nullable diag_offset;
+    int32_t * _Nullable diag_vec4;
+    simd_double4 * _Nullable diag_dx_v;
+    simd_double4 * _Nullable diag_dy_v;
+    simd_double4 * _Nullable diag_ux_v;
+    simd_double4 * _Nullable diag_uy_v;
+    simd_double4 * _Nullable diag_r_v;
+    simd_double4 * _Nullable diag_w_v;
+    simd_double4 * _Nullable diag_exp_neg_ki_v;
 
-    double * _Nullable diag_r;
-    simd_double4 * _Nullable diag_w_damp_v;
-    double * _Nullable diag_exp_neg_kia;
+    /// Patch-averaged incident RHS quadrature pool (`rhs_total_vec4` elements, indexed by `z * N + i`).
+    int32_t rhs_total_vec4;
+    int32_t * _Nullable rhs_offset;
+    int32_t * _Nullable rhs_vec4;
+    simd_double4 * _Nullable rhs_r_v;
+    simd_double4 * _Nullable rhs_w_damp_v;
 
-    OSCQNearPairSIMD * _Nullable near_pairs;
-    int32_t * _Nullable near_start;
-    int32_t * _Nullable near_count;
-    int32_t * _Nullable far_count;
-    int32_t * _Nullable far_rows;
-    simd_double4 * _Nullable far_hax_gxr_v;
-    simd_double4 * _Nullable far_hay_gyr_v;
-    simd_double4 * _Nullable col_sub_u_v;
-    simd_double4 * _Nullable col_sub_v_v;
-    simd_double4 * _Nullable base_R_v;
-    simd_double4 * _Nullable base_w_stat_v;
-    simd_double4 * _Nullable base_c0_v;
-    simd_double4 * _Nullable base_rn_v;
+    /// CSR near-singular pair table (`row`-sorted, `near_row_start` of length `N + 1`) + GPU exclusion bitmask.
+    uint32_t * _Nullable near_mask_u32;
+    int32_t * _Nullable near_row_start;
+    OSCQNearPairMeta * _Nullable near_pairs;
+    int32_t near_total_vec4;
+    simd_double4 * _Nullable near_r_v;
+    simd_double4 * _Nullable near_w_stat_v;
+    simd_double4 * _Nullable near_c0_v;
+    simd_double4 * _Nullable near_rn_r2_v;
+    simd_double4 * _Nullable near_du_v;
+    simd_double4 * _Nullable near_dv_v;
+    simd_double4 * _Nullable near_hdu_v;
+    simd_double4 * _Nullable near_hdv_v;
+    simd_double4 * _Nullable near_gxr_v;
+    simd_double4 * _Nullable near_gyr_v;
+
+    /// Radiation 2D JohnstonSinh/GL quadrature pool (`rad_total_vec4` elements, indexed by `(z * M + m) * N + e`).
+    int32_t rad_total_vec4;
+    OSCQRadSlice * _Nullable rad_slices;
+    simd_double4 * _Nullable rad_r_tot_v;
+    simd_double4 * _Nullable rad_r_mic_v;
+    simd_double4 * _Nullable rad_rm_re_v;
+    simd_double4 * _Nullable rad_gx_sub_v;
+    simd_double4 * _Nullable rad_gy_sub_v;
+    simd_double4 * _Nullable rad_base_damped_v;
 };
+
+struct PSPOpenScreenCQBatchWorkspace {
+    int32_t max_batch_bins;
+    int32_t source_count;
+    int32_t panel_count;
+    int32_t total_near;
+    /// Assembled `fp64` scaled near-pair couplings `A_near_hat[sys * total_near + p_idx]`.
+    DSPDoubleComplex * _Nullable near_hat_values;
+};
+
+/* ========================================================================= *
+ *  Internal Geometry & Quadrature Builders (`psp_open_screen_cq_quad.c`)
+ * ========================================================================= */
+
+PSPGaussLegendreRuleHook _Nullable oscq_resolve_gl_hook(void);
+PSPJohnstonSinh1DMapHook _Nullable oscq_resolve_sinh_hook(void);
+
+bool oscq_init_patch(const PSPOpenScreenPatch3D *src, OSCQPatch3D *out_patch);
+
+/// Evaluate bilinear position `y(xi, eta)` (relative to `patch->pos` in 2D `(u, v)` and 3D) and Jacobian `J(xi, eta)`.
+static inline void oscq_patch_eval_bilinear(
+    const OSCQPatch3D *pan,
+    double xi,
+    double eta,
+    double * _Nonnull out_u,
+    double * _Nonnull out_v,
+    double * _Nonnull out_jac,
+    simd_double3 * _Nonnull out_du_xi,
+    simd_double3 * _Nonnull out_dv_eta
+) {
+    double const mx = 0.5 * (1.0 - xi), px = 0.5 * (1.0 + xi);
+    double const my = 0.5 * (1.0 - eta), py = 0.5 * (1.0 + eta);
+    double const n0 = mx * my, n1 = px * my, n2 = px * py, n3 = mx * py;
+
+    double const u = n0 * pan->bx[0] + n1 * pan->bx[1] + n2 * pan->bx[2] + n3 * pan->bx[3];
+    double const v = n0 * pan->by[0] + n1 * pan->by[1] + n2 * pan->by[2] + n3 * pan->by[3];
+
+    double const dux = 0.5 * (my * (pan->bx[1] - pan->bx[0]) + py * (pan->bx[2] - pan->bx[3]));
+    double const dvx = 0.5 * (my * (pan->by[1] - pan->by[0]) + py * (pan->by[2] - pan->by[3]));
+    double const duy = 0.5 * (mx * (pan->bx[3] - pan->bx[0]) + px * (pan->bx[2] - pan->bx[1]));
+    double const dvy = 0.5 * (mx * (pan->by[3] - pan->by[0]) + px * (pan->by[2] - pan->by[1]));
+
+    *out_u = u;
+    *out_v = v;
+    *out_jac = fmax(0.0, dux * dvy - duy * dvx);
+    *out_du_xi = dux * pan->tx + dvx * pan->ty;
+    *out_dv_eta = duy * pan->tx + dvy * pan->ty;
+}
+
+/// Shortest 3D distance `d = dist(pt, patch)` and corresponding bilinear coordinates `(xi0, eta0) in [-1, 1]^2`.
+double oscq_patch_point_distance(
+    const OSCQPatch3D *pan,
+    simd_double3 pt,
+    double * _Nullable out_xi0,
+    double * _Nullable out_eta0
+);
+
+/// Populate cached 1D Gauss-Legendre tables for orders `1 .. OSCQ_MAX_GL_ORDER`.
+bool oscq_populate_gl_cache(double gl_nodes[_Nonnull OSCQ_GL_TABLE_LEN],
+                            double gl_weights[_Nonnull OSCQ_GL_TABLE_LEN]);
+
+/// Build a 3-window `[left GL] + [center JohnstonSinh] + [right GL]` 1D quadrature rule on `[a_lo, a_hi]`
+/// when `phys_dist < 0.5 * phys_span`, or a single polynomial Gauss-Legendre rule otherwise.
+int32_t oscq_build_1d_windowed_rule(
+    PSPJohnstonSinh1DMapHook _Nullable sinh_hook,
+    double a_lo,
+    double a_hi,
+    double phys_dist,
+    double phys_span,
+    double center_ref,
+    double neg_ln_tol,
+    double k_eff,
+    int32_t max_wing_gl,
+    double * _Nullable out_nodes,
+    double * _Nullable out_weights
+);
+
+/// Select polynomial Gauss-Legendre order `n in [1, OSCQ_MAX_GL_ORDER]` on a non-singular axis (`d >= 0.5 * span`).
+static inline int32_t oscq_select_gl_axis_order(
+    double dist,
+    double span,
+    double neg_ln_tol,
+    double k_eff
+) {
+    double const safe_span = fmax(1.0e-9, span);
+    double const ratio2 = (2.0 * fmax(1.0e-9, dist)) / safe_span;
+    double const denom = 2.0 * asinh(ratio2);
+    int32_t const n_bern = (denom > 1.0e-9) ? (int32_t)ceil(neg_ln_tol / denom) : OSCQ_MAX_GL_ORDER;
+    double const kl = fmax(0.0, k_eff) * safe_span;
+    int32_t const n_osc = (kl > 1.0e-9) ? (int32_t)ceil(0.6795704571147613 * kl + 1.0) : 1;
+    int32_t n = (n_bern > n_osc) ? n_bern : n_osc;
+    if (n < 1) n = 1;
+    if (n > OSCQ_MAX_GL_ORDER) n = OSCQ_MAX_GL_ORDER;
+    return n;
+}
+
+bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p);
+bool oscq_build_rhs_and_near_pools(PSPOpenScreenCQPlan *p);
+bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p);
+
+/// Evaluate exact diagonal `A_ii(k_c)` for patch `col` using precomputed `f1_re_v, f1_im_v` (`((1 + i*kc*r)*exp(-i*kc*r) - 1) / r^2 * kc^2` -> `(1 + i*z)*exp(-i*z) - 1` divided by `r^2`) and source incident direction `(gx, gy)`.
+void oscq_prepare_diag_bin_radial(
+    const PSPOpenScreenCQPlan *p,
+    int32_t col,
+    double k_real,
+    simd_double4 *out_f1_re_v,
+    simd_double4 *out_f1_im_v
+);
+
+double _Complex oscq_eval_diag_patch_zone(
+    const PSPOpenScreenCQPlan *p,
+    int32_t col,
+    double k_real,
+    double gx,
+    double gy,
+    const simd_double4 *f1_re_v,
+    const simd_double4 *f1_im_v
+);
+
+/// Evaluate off-diagonal `(row, col)` coupling on smooth GL region (`d >= OSCQ_NEAR_RATIO_GATE * max(lu, lv)`) in `fp64`
+/// using the exact same `(n_u, n_v)` rule as `BEM3D.metal` (returning unscaled `A_raw[row, col]`).
+double _Complex oscq_eval_smooth_pair_raw(
+    const OSCQPatch3D *pr,
+    const OSCQPatch3D *pc,
+    const double gl_nodes[_Nonnull OSCQ_GL_TABLE_LEN],
+    const double gl_weights[_Nonnull OSCQ_GL_TABLE_LEN],
+    double neg_ln_tol,
+    double k_real,
+    double k_imag_neg,
+    double gx_c,
+    double gy_c
+);
+
+/// Evaluate near-singular CSR pair `np` (`A_raw[row, col]`) at `(k_real, k_imag_neg, gx_c, gy_c)` in `fp64`.
+double _Complex oscq_eval_near_pair_raw(
+    const PSPOpenScreenCQPlan *p,
+    const OSCQNearPairMeta *np,
+    double k_real,
+    double k_imag_neg,
+    double gx_c,
+    double gy_c
+);
+
+/// Evaluate patch-averaged incident RHS `rhs_tilde[col]` for source `z` at `(k_real, k_imag_neg)`.
+double _Complex oscq_eval_rhs_patch_zone(
+    const PSPOpenScreenCQPlan *p,
+    int32_t z,
+    int32_t col,
+    double k_real,
+    double k_imag_neg
+);
+
+#pragma clang assume_nonnull end
 
 #endif /* MUTE_PSP_OPEN_SCREEN_CQ_PRIV_H */

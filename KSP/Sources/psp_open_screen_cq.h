@@ -1,9 +1,11 @@
 //
 //  psp_open_screen_cq.h
-//  MUTE — Instrument-Agnostic Full-Band Phase-Extracted 3D Panel Convolution-Quadrature BEM
-//         Separates causal time-domain FIR pairs `(H_direct, H_reflect)` across `0 .. fs/2`
-//         with exact oblique Hadamard disk self-terms, 3x3 sub-tiled high-aspect near pairs,
-//         NEON stationary-phase `_simd_sinc2` form factors, and 5x5 Johnston `sinh` radiation quadrature.
+//  MUTE — Instrument-Agnostic Full-Band Phase-Extracted 3D Patch Convolution-Quadrature BEM
+//         Supports arbitrary 3-vertex triangles, 4-vertex convex quads/trapezoids/S-curve facets,
+//         and high-aspect-ratio louvers with:
+//         - Exact Hadamard boundary finite-part + Duffy/JohnstonSinh self-terms (zero disk approx)
+//         - Tolerance-driven (`eps_tol`) independent-axis Gauss-Legendre & JohnstonSinh quadrature
+//         - Hybrid Metal 4 2-slot pipelined GPU far/mid-field + fp64 CSR near-singular solver
 //
 #ifndef MUTE_PSP_OPEN_SCREEN_CQ_H
 #define MUTE_PSP_OPEN_SCREEN_CQ_H
@@ -20,7 +22,10 @@
 extern "C" {
 #endif
 
-/// One oriented 3D rectangular/equivalent diffraction & reflection panel in SI units.
+/// Default relative quadrature tolerance when `quadrature_tolerance <= 0.0`.
+#define PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL 1.0e-6
+
+/// Oriented 3D rectangular diffraction & reflection panel in SI units (backward-compatible).
 typedef struct {
     simd_double3 center;      ///< 3D panel centroid [m]
     simd_double3 tangent_x;   ///< Unit tangent axis u [1]
@@ -31,6 +36,21 @@ typedef struct {
     double compliance;        ///< Low-bass mass-law compliance `rho_0 / areal_mass` [1/m] (0.0 = rigid)
     double inner_gate;        ///< [0..1] gate multiplying `smoothstep(0.005, 0.08, (-cos_m)*(-cos_s))` for `H_refl`
 } PSPOpenScreenPanel3D;
+
+/// General planar 3-vertex (triangle) or 4-vertex (convex quad / trapezoid / S-curve boundary facet) patch.
+typedef struct {
+    simd_double3 v0;          ///< Corner 0 [m]
+    simd_double3 v1;          ///< Corner 1 [m]
+    simd_double3 v2;          ///< Corner 2 [m]
+    simd_double3 v3;          ///< Corner 3 [m] (ignored / equal to `v2` when `vertex_count == 3`)
+    simd_double3 normal;      ///< Unit normal (+n = outer/shadow side, -n = inner reflective side)
+    int32_t vertex_count;     ///< 3 (triangle) or 4 (convex quad)
+    double compliance;        ///< Low-bass mass-law compliance `rho_0 / areal_mass` [1/m] (0.0 = rigid)
+    double inner_gate;        ///< [0..1] gate multiplying `smoothstep(0.005, 0.08, (-cos_m)*(-cos_s))` for `H_refl`
+} PSPOpenScreenPatch3D;
+
+/// Convert a rectangular `PSPOpenScreenPanel3D` into an exact 4-corner `PSPOpenScreenPatch3D`.
+PSPOpenScreenPatch3D psp_open_screen_patch_from_panel(const PSPOpenScreenPanel3D *panel);
 
 /// Instrument-agnostic configuration for Laplace-shifted 3D open-screen CQ-BEM synthesis.
 typedef struct {
@@ -85,8 +105,24 @@ bool psp_ksp_gauss_legendre_rule(
     double * _Nullable out_weights
 );
 
-/// Solve full-band phase-extracted 3D panel CQ-BEM on CPU (parallel Accelerate LAPACK `zgesv_` + NEON SIMD)
-/// and synthesize causal separated `(out_h_direct, out_h_reflect)` FIRs of shape `[source_count * receiver_count * fir_length]`.
+/// Solve full-band phase-extracted 3D patch CQ-BEM on CPU (parallel Accelerate LAPACK `zgesv_`)
+/// for general 3/4-vertex patches with explicit `quadrature_tolerance` (`<= 0 -> 1e-6`).
+bool psp_open_screen_cq_patch_solve(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m,
+    double *out_h_direct,
+    double *out_h_reflect,
+    double * _Nullable out_advance_seconds
+);
+
+/// Backward-compatible rectangular `PSPOpenScreenPanel3D` CPU solver (`quadrature_tolerance = 1e-6`).
 bool psp_open_screen_cq_solve(
     const PSPOpenScreenCQConfig *config,
     const PSPOpenScreenPanel3D * _Nullable panels,
@@ -101,11 +137,59 @@ bool psp_open_screen_cq_solve(
     double * _Nullable out_advance_seconds
 );
 
+/// Evaluate the exact phase-extracted hypersingular BEM matrix `A(k_c)` (column-major `patch_count * patch_count`)
+/// and patch-averaged incident RHS `b(k_c)` at arbitrary complex wavenumber `k_c = k_real - i * k_imag_neg`
+/// (`k_real >= 0, k_imag_neg >= 0`; outgoing Green's function `exp(-i * k_c * r) / (4 * pi * r)`).
+bool psp_open_screen_cq_evaluate_patch_system(
+    const PSPOpenScreenPatch3D *patches,
+    int32_t patch_count,
+    simd_double3 source_pos,
+    double air_density_kg_m3,
+    DSPDoubleComplex wavenumber_kc,
+    double quadrature_tolerance,
+    DSPDoubleComplex *out_matrix_col_major,
+    DSPDoubleComplex * _Nullable out_rhs
+);
+
 /* ========================================================================= *
  *  Shared Precomputed CQ-BEM Plan API (for Metal 4 Batched GMRES & Hybrid)
  * ========================================================================= */
 
 typedef struct PSPOpenScreenCQPlan PSPOpenScreenCQPlan;
+typedef struct PSPOpenScreenCQBatchWorkspace PSPOpenScreenCQBatchWorkspace;
+
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m
+);
+
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_operator_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count
+);
+
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_radiation_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m
+);
 
 PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_plan_create(
     const PSPOpenScreenCQConfig *config,
@@ -118,7 +202,6 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_plan_create(
     const double * _Nullable rim_detour_m
 );
 
-/// Build a receiver-independent BEM operator plan (`receivers` / `rad_quad` omitted) for Stage 1 panel density solving.
 PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_operator_plan_create(
     const PSPOpenScreenCQConfig *config,
     const PSPOpenScreenPanel3D * _Nullable panels,
@@ -127,7 +210,6 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_operator_plan_create(
     int32_t source_count
 );
 
-/// Build a lightweight radiation-only plan (`O(N^2)` panel operator tables omitted) for Stage 2 field evaluation from cached `mu_tilde`.
 PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_radiation_plan_create(
     const PSPOpenScreenCQConfig *config,
     const PSPOpenScreenPanel3D * _Nullable panels,
@@ -146,21 +228,50 @@ int32_t psp_open_screen_cq_plan_panel_count(const PSPOpenScreenCQPlan *plan);
 int32_t psp_open_screen_cq_plan_source_count(const PSPOpenScreenCQPlan *plan);
 int32_t psp_open_screen_cq_plan_receiver_count(const PSPOpenScreenCQPlan *plan);
 int32_t psp_open_screen_cq_plan_active_bin_count(const PSPOpenScreenCQPlan *plan);
+int32_t psp_open_screen_cq_plan_mask_words_per_row(const PSPOpenScreenCQPlan *plan);
+int32_t psp_open_screen_cq_plan_near_pair_count(const PSPOpenScreenCQPlan *plan);
+int32_t psp_open_screen_cq_plan_far_pair_count(const PSPOpenScreenCQPlan *plan);
+double  psp_open_screen_cq_plan_quadrature_tolerance(const PSPOpenScreenCQPlan *plan);
 double  psp_open_screen_cq_plan_advance_seconds(const PSPOpenScreenCQPlan *plan);
 double  psp_open_screen_cq_plan_laplace_damping(const PSPOpenScreenCQPlan *plan);
 double  psp_open_screen_cq_plan_k_imag_neg(const PSPOpenScreenCQPlan *plan);
 const double *psp_open_screen_cq_plan_active_k_real(const PSPOpenScreenCQPlan *plan);
 
-/// Export static panel descriptors (`panel_count * 16` floats = `4 * float4` per panel)
-/// and per-(source, panel) incident tangent cosines (`source_count * panel_count * 2` floats) for Metal 4.
-void psp_open_screen_cq_plan_export_gpu_geometry(
+/// Export general 3/4-vertex patch descriptors (`panel_count * 24` floats = `6 * float4` per patch),
+/// per-(source, patch) incident tangent cosines (`source_count * panel_count * 2` floats),
+/// per-(row, col) near/diagonal exclusion bitmask (`panel_count * mask_words` `uint32_t`s),
+/// and 1D Gauss-Legendre `[-1, 1]` `(node, weight)` tables for orders `1..10` (`55 * 2 = 110` floats).
+void psp_open_screen_cq_plan_export_gpu_tables(
     const PSPOpenScreenCQPlan *plan,
-    float *out_panels_f32,
-    float *out_source_inc_f32
+    float *out_patches_f32,
+    float *out_source_inc_f32,
+    uint32_t *out_near_mask_u32,
+    float *out_gl_table_f32
 );
 
-/// Prepare exact fp64 Hadamard diagonals, inverse diagonals, diagonally-scaled `hat_rhs`, and `epos` unscaling factors
-/// for a batch of `batch_bin_count` active frequency bins (`batch_bin_count * source_count` systems of length `panel_count`).
+/// Allocate per-slot CPU batch workspace holding pre-assembled `fp64` near-singular CSR matrix entries
+/// for up to `max_batch_bins * source_count` systems.
+PSPOpenScreenCQBatchWorkspace * _Nullable psp_open_screen_cq_batch_workspace_create(
+    const PSPOpenScreenCQPlan *plan,
+    int32_t max_batch_bins
+);
+
+void psp_open_screen_cq_batch_workspace_destroy(PSPOpenScreenCQBatchWorkspace * _Nullable ws);
+
+/// Prepare exact `fp64` Hadamard+Duffy+Sinh diagonals, inverse diagonals, patch-averaged `hat_rhs`, `epos`,
+/// and `fp64` near-singular CSR couplings into `ws` for a batch of `batch_bin_count` active frequency bins.
+void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
+    const PSPOpenScreenCQPlan *plan,
+    PSPOpenScreenCQBatchWorkspace * _Nullable ws,
+    int32_t active_offset,
+    int32_t batch_bin_count,
+    DSPDoubleComplex *out_diag,
+    DSPDoubleComplex *out_inv_diag,
+    DSPDoubleComplex *out_hat_rhs,
+    DSPDoubleComplex *out_epos
+);
+
+/// Legacy wrapper without CSR workspace (computes diagonals, inverse diagonals, `hat_rhs`, and `epos`).
 void psp_open_screen_cq_plan_prepare_scaled_batch(
     const PSPOpenScreenCQPlan *plan,
     int32_t active_offset,
@@ -171,15 +282,24 @@ void psp_open_screen_cq_plan_prepare_scaled_batch(
     DSPDoubleComplex *out_epos
 );
 
-/// Solve a single active frequency bin (`[source_count * panel_count]` `mu_tilde` densities) in fp64 via LAPACK `zgesv_`,
-/// or compute the maximum relative residual of candidate `mu_tilde` densities against the exact fp64 operator.
+/// Evaluate `y_out = (D_f64 + A_near_hat_f64) * x_in` in `fp64` across active systems in a batch
+/// (designed to run on CPU concurrently while Metal 4 computes `y_far` on GPU).
+void psp_open_screen_cq_batch_workspace_eval_diag_and_near(
+    const PSPOpenScreenCQPlan *plan,
+    const PSPOpenScreenCQBatchWorkspace * _Nullable ws,
+    int32_t batch_bin_count,
+    const bool *active_sys_mask,
+    const DSPDoubleComplex *diag_batch,
+    const DSPDoubleComplex *x_in,
+    DSPDoubleComplex *y_out
+);
+
 bool psp_open_screen_cq_plan_solve_bin_cpu(
     const PSPOpenScreenCQPlan *plan,
     int32_t active_index,
     DSPDoubleComplex *out_mu_tilde
 );
 
-/// Solve all active frequency bins (`[active_bin_count * source_count * panel_count]` `mu_tilde` densities) in parallel on CPU via LAPACK `zgesv_`.
 bool psp_open_screen_cq_plan_solve_all_cpu(
     const PSPOpenScreenCQPlan *plan,
     DSPDoubleComplex *out_all_mu_tilde
@@ -191,7 +311,7 @@ double psp_open_screen_cq_plan_verify_bin_residual(
     const DSPDoubleComplex *mu_tilde
 );
 
-/// Evaluate Johnston `5x5` `sinh` radiation integrals across all bins from `all_mu_tilde`
+/// Evaluate tolerance-driven 2D `JohnstonSinh`/GL radiation integrals across all bins from `all_mu_tilde`
 /// (`[active_bin_count * source_count * panel_count]`, or NULL when `panel_count == 0`) and run CQ-IFFT + causal guards.
 bool psp_open_screen_cq_synthesize_from_densities(
     const PSPOpenScreenCQPlan *plan,

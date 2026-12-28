@@ -1,88 +1,68 @@
 //
 //  psp_open_screen_cq_solve.c
-//  MUTE — Parallel CPU `zgesv_` Solver, Residual Verifier, Johnston `sinh` Radiation,
-//         and Causal CQ-IFFT Synthesis for Phase-Extracted 3D Panel CQ-BEM
+//  MUTE — Parallel CPU `zgesv_` Solver, Exact Matrix/Residual Evaluator,
+//         Tolerance-Driven Radiation Quadrature, and Causal CQ-IFFT Synthesis
 //
 #include "psp_open_screen_cq_priv.h"
 #include <dispatch/dispatch.h>
 #include <unistd.h>
 
-static void oscq_assemble_bin_base(
+typedef struct {
+    int32_t max_diag_v4;
+    simd_double4 *f1_re_all;
+    simd_double4 *f1_im_all;
+    double _Complex *A_zone;
+    double _Complex *rhs;
+    double _Complex *epos_pz;
+    double _Complex *eneg_pz;
+    __LAPACK_int *ipiv;
+    double *sin_pz;
+    double *cos_pz;
+} OSCQWorkerScratch;
+
+static bool oscq_scratch_init(const PSPOpenScreenCQPlan *p, OSCQWorkerScratch *s) {
+    memset(s, 0, sizeof(*s));
+    int32_t const N = p->panel_count;
+    int32_t const N_PAD = p->panel_pad;
+    int32_t max_dv4 = 1;
+    for (int32_t col = 0; col < N; ++col) {
+        if (p->diag_vec4 && p->diag_vec4[col] > max_dv4) max_dv4 = p->diag_vec4[col];
+    }
+    s->max_diag_v4 = max_dv4;
+    s->f1_re_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_dv4, sizeof(simd_double4));
+    s->f1_im_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_dv4, sizeof(simd_double4));
+    s->A_zone    = (double _Complex *)calloc((size_t)N * (size_t)N, sizeof(double _Complex));
+    s->rhs       = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->epos_pz   = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->eneg_pz   = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->ipiv      = (__LAPACK_int *)calloc((size_t)N, sizeof(__LAPACK_int));
+    s->sin_pz    = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    s->cos_pz    = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    return (s->f1_re_all && s->f1_im_all && s->A_zone && s->rhs &&
+            s->epos_pz && s->eneg_pz && s->ipiv && s->sin_pz && s->cos_pz);
+}
+
+static void oscq_scratch_free(OSCQWorkerScratch *s) {
+    free(s->f1_re_all); free(s->f1_im_all);
+    free(s->A_zone); free(s->rhs);
+    free(s->epos_pz); free(s->eneg_pz);
+    free(s->ipiv);
+    free(s->sin_pz); free(s->cos_pz);
+}
+
+static void oscq_prepare_bin_shared(
     const PSPOpenScreenCQPlan *p,
     double k_real,
-    simd_double4 *diag_w_re,
-    simd_double4 *diag_w_im,
-    double _Complex *diag_exp_a,
-    double _Complex *A_base,
-    simd_double4 *near_k_re,
-    simd_double4 *near_k_im,
-    double *a_re_s,
-    double *a_im_s
+    OSCQWorkerScratch *wk
 ) {
     int32_t const N = p->panel_count;
-    int32_t const N_VEC4 = p->panel_vec4;
-    double const k_imag_neg = p->k_imag_neg;
-    simd_double4 const kr_v  = (simd_double4)k_real;
-    simd_double4 const nkr_v = (simd_double4)(-k_real);
-    simd_double4 const ki_v  = (simd_double4)k_imag_neg;
-    simd_double4 const kc2_re_v = (simd_double4)(k_real * k_real - k_imag_neg * k_imag_neg);
-    simd_double4 const kc2_im_v = (simd_double4)(-2.0 * k_real * k_imag_neg);
-
+    int32_t const stride = wk->max_diag_v4;
     for (int32_t col = 0; col < N; ++col) {
-        double const a_eq = p->panels[col].a_eq;
-        double sa_a, ca_a;
-        sincos(-k_real * a_eq, &sa_a, &ca_a);
-        diag_exp_a[col] = p->diag_exp_neg_kia[col] * (ca_a + I * sa_a);
-
-        const simd_double4 *dr_v = (const simd_double4 *)(p->diag_r + (size_t)col * OSCQ_DIAG_GL_ORDER);
-        const simd_double4 *dw_v = p->diag_w_damp_v + (size_t)col * OSCQ_DIAG_VEC4;
-        for (int b = 0; b < OSCQ_DIAG_VEC4; ++b) {
-            simd_double4 sv, cv;
-            oscq_sincos_d4(nkr_v * dr_v[b], &sv, &cv);
-            diag_w_re[(size_t)col * OSCQ_DIAG_VEC4 + b] = dw_v[b] * cv;
-            diag_w_im[(size_t)col * OSCQ_DIAG_VEC4 + b] = dw_v[b] * sv;
-        }
-
-        size_t const v_off = (size_t)col * (size_t)N_VEC4;
-        for (int b = 0; b < N_VEC4; ++b) {
-            simd_double4 const R_v = p->base_R_v[v_off + b];
-            simd_double4 const R2_v = R_v * R_v;
-            simd_double4 const ikr_re = 1.0 + ki_v * R_v;
-            simd_double4 const ikr_im = kr_v * R_v;
-            simd_double4 const c0_v = p->base_c0_v[v_off + b];
-            simd_double4 const rn_r2 = p->base_rn_v[v_off + b] * R2_v;
-            simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
-            simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
-
-            simd_double4 sv, cv;
-            oscq_sincos_d4(nkr_v * R_v, &sv, &cv);
-            simd_double4 const ws = p->base_w_stat_v[v_off + b];
-            ((simd_double4 *)a_re_s)[b] = ws * (ten_re * cv - ten_im * sv);
-            ((simd_double4 *)a_im_s)[b] = ws * (ten_re * sv + ten_im * cv);
-        }
-        for (int32_t row = 0; row < N; ++row) {
-            A_base[(size_t)col * (size_t)N + (size_t)row] = (row == col) ? 0.0 : (a_re_s[row] + I * a_im_s[row]);
-        }
-    }
-
-    for (int32_t idx = 0; idx < p->total_near; ++idx) {
-        const OSCQNearPairSIMD *np = &p->near_pairs[idx];
-        for (int b = 0; b < OSCQ_SUB_VEC4; ++b) {
-            simd_double4 const r_v = np->r_v[b];
-            simd_double4 const r2_v = r_v * r_v;
-            simd_double4 const ikr_re = 1.0 + ki_v * r_v;
-            simd_double4 const ikr_im = kr_v * r_v;
-            simd_double4 const c0_v = np->c0_v[b];
-            simd_double4 const rn_r2 = np->rn_v[b] * r2_v;
-            simd_double4 const ten_re = c0_v * ikr_re + rn_r2 * kc2_re_v;
-            simd_double4 const ten_im = c0_v * ikr_im + rn_r2 * kc2_im_v;
-
-            simd_double4 sv, cv;
-            oscq_sincos_d4(nkr_v * r_v, &sv, &cv);
-            simd_double4 const ws = np->w_static_v[b];
-            near_k_re[(size_t)idx * OSCQ_SUB_VEC4 + b] = ws * (ten_re * cv - ten_im * sv);
-            near_k_im[(size_t)idx * OSCQ_SUB_VEC4 + b] = ws * (ten_re * sv + ten_im * cv);
-        }
+        oscq_prepare_diag_bin_radial(
+            p, col, k_real,
+            wk->f1_re_all + (size_t)col * (size_t)stride,
+            wk->f1_im_all + (size_t)col * (size_t)stride
+        );
     }
 }
 
@@ -90,160 +70,155 @@ static void oscq_assemble_bin_zone(
     const PSPOpenScreenCQPlan *p,
     int32_t z,
     double k_real,
-    const simd_double4 *diag_w_re,
-    const simd_double4 *diag_w_im,
-    const double _Complex *diag_exp_a,
-    const double _Complex *A_base,
-    const simd_double4 *near_k_re,
-    const simd_double4 *near_k_im,
-    double *sin_pz,
-    double *cos_pz,
-    double *ws_far,
-    double _Complex *epos_pz,
-    double _Complex *eneg_pz,
-    double _Complex *A_zone,
-    double _Complex *rhs
+    OSCQWorkerScratch *wk
 ) {
     int32_t const N = p->panel_count;
     int32_t const N_VEC4 = p->panel_vec4;
     int32_t const N_PAD  = p->panel_pad;
+    int32_t const mask_words = p->mask_words;
+    int32_t const d_stride = wk->max_diag_v4;
     double const k_imag_neg = p->k_imag_neg;
-    double _Complex const k_c = k_real - I * k_imag_neg;
-    simd_double4 const kr_v  = (simd_double4)k_real;
-    simd_double4 const nkr_v = (simd_double4)(-k_real);
-    double const rho_4pi = p->rho0 * (1.0 / (4.0 * M_PI));
+    simd_double4 const kr_v = (simd_double4)k_real;
 
     size_t const z_pad = (size_t)z * (size_t)N_PAD;
     const simd_double4 *rpz_v = (const simd_double4 *)(p->R_pz + z_pad);
-    for (int b = 0; b < N_VEC4; ++b) {
-        oscq_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)sin_pz + b, (simd_double4 *)cos_pz + b);
+    for (int32_t b = 0; b < N_VEC4; ++b) {
+        oscq_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)wk->sin_pz + b, (simd_double4 *)wk->cos_pz + b);
     }
     for (int32_t e = 0; e < N; ++e) {
-        epos_pz[e] = p->exp_pos_ki_pz[z_pad + e] * (cos_pz[e] + I * sin_pz[e]);
-        eneg_pz[e] = p->exp_neg_ki_pz[z_pad + e] * (cos_pz[e] - I * sin_pz[e]);
+        wk->epos_pz[e] = p->exp_pos_ki_pz[z_pad + e] * (wk->cos_pz[e] + I * wk->sin_pz[e]);
+        wk->eneg_pz[e] = p->exp_neg_ki_pz[z_pad + e] * (wk->cos_pz[e] - I * wk->sin_pz[e]);
     }
 
     for (int32_t col = 0; col < N; ++col) {
-        const OSCQPanel3D *pan_c = &p->panels[col];
-        double const r_col = p->R_pz[z_pad + col];
-        double const gx_c  = p->g_inc_x[z_pad + col];
-        double const gy_c  = p->g_inc_y[z_pad + col];
-        double _Complex const eneg_col = eneg_pz[col];
+        double const gx_c = p->g_inc_x[z_pad + col];
+        double const gy_c = p->g_inc_y[z_pad + col];
+        double _Complex const eneg_col = wk->eneg_pz[col];
 
-        A_zone[(size_t)col * (size_t)N + (size_t)col] =
-            oscq_exact_oblique_disk_diag(
-                k_c, k_real, p->sin_inc[z_pad + col], pan_c->a_eq,
-                diag_exp_a[col], p->diag_r + (size_t)col * OSCQ_DIAG_GL_ORDER,
-                diag_w_re + (size_t)col * OSCQ_DIAG_VEC4,
-                diag_w_im + (size_t)col * OSCQ_DIAG_VEC4
-            ) - pan_c->compliance;
+        wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = oscq_eval_diag_patch_zone(
+            p, col, k_real, gx_c, gy_c,
+            wk->f1_re_all + (size_t)col * (size_t)d_stride,
+            wk->f1_im_all + (size_t)col * (size_t)d_stride
+        );
 
-        int32_t const fcnt = p->far_count[col];
-        if (fcnt > 0) {
-            int32_t const fvec = (fcnt + 3) >> 2;
-            simd_double4 const hax_gxc_v = (simd_double4)(0.5 * pan_c->ax * gx_c);
-            simd_double4 const hay_gyc_v = (simd_double4)(0.5 * pan_c->ay * gy_c);
-            size_t const v_off = (size_t)col * (size_t)N_VEC4;
-            for (int32_t b = 0; b < fvec; ++b) {
-                simd_double4 const sx = kr_v * (hax_gxc_v + p->far_hax_gxr_v[v_off + b]);
-                simd_double4 const sy = kr_v * (hay_gyc_v + p->far_hay_gyr_v[v_off + b]);
-                ((simd_double4 *)ws_far)[b] = oscq_sinc2_d4(sx, sy);
+        const OSCQPatch3D *pc = &p->patches[col];
+        uint32_t const col_word = (uint32_t)col >> 5u;
+        uint32_t const col_bit  = 1u << ((uint32_t)col & 31u);
+        for (int32_t row = 0; row < N; ++row) {
+            if ((p->near_mask_u32[(size_t)row * (size_t)mask_words + col_word] & col_bit) != 0u) {
+                continue;
             }
-            const int32_t *far_row_col = p->far_rows + (size_t)col * (size_t)N_PAD;
-            for (int32_t fi = 0; fi < fcnt; ++fi) {
-                int32_t const row = far_row_col[fi];
-                A_zone[(size_t)col * (size_t)N + (size_t)row] =
-                    A_base[(size_t)col * (size_t)N + (size_t)row] * (epos_pz[row] * eneg_col) * ws_far[fi];
-            }
+            double _Complex const a_raw = oscq_eval_smooth_pair_raw(
+                &p->patches[row], pc, p->gl_nodes, p->gl_weights,
+                p->neg_ln_tol, k_real, k_imag_neg, gx_c, gy_c
+            );
+            wk->A_zone[(size_t)col * (size_t)N + (size_t)row] = a_raw * (wk->epos_pz[row] * eneg_col);
         }
 
-        int32_t const ncnt = p->near_count[col];
-        if (ncnt > 0) {
-            simd_double4 const gxc_v = (simd_double4)gx_c;
-            simd_double4 const gyc_v = (simd_double4)gy_c;
-            simd_double4 const hax_sub_gxc_v = (simd_double4)((0.5 * pan_c->ax / (double)OSCQ_SUB_NX) * gx_c);
-            simd_double4 const hay_sub_gyc_v = (simd_double4)((0.5 * pan_c->ay / (double)OSCQ_SUB_NY) * gy_c);
-            simd_double4 inc_sin_v[OSCQ_SUB_VEC4];
-            simd_double4 inc_cos_v[OSCQ_SUB_VEC4];
-            const simd_double4 *sub_u = p->col_sub_u_v + (size_t)col * OSCQ_SUB_VEC4;
-            const simd_double4 *sub_v = p->col_sub_v_v + (size_t)col * OSCQ_SUB_VEC4;
-            for (int b = 0; b < OSCQ_SUB_VEC4; ++b) {
-                oscq_sincos_d4(nkr_v * (sub_u[b] * gxc_v + sub_v[b] * gyc_v), &inc_sin_v[b], &inc_cos_v[b]);
-            }
+        wk->rhs[col] = oscq_eval_rhs_patch_zone(p, z, col, k_real, k_imag_neg);
+    }
 
-            int32_t const nstart = p->near_start[col];
-            for (int32_t ni = 0; ni < ncnt; ++ni) {
-                int32_t const np_idx = nstart + ni;
-                const OSCQNearPairSIMD *np = &p->near_pairs[np_idx];
-                simd_double4 sum_re = 0.0, sum_im = 0.0;
-                for (int b = 0; b < OSCQ_SUB_VEC4; ++b) {
-                    simd_double4 const sx = kr_v * (hax_sub_gxc_v + np->hax_gxr_v[b]);
-                    simd_double4 const sy = kr_v * (hay_sub_gyc_v + np->hay_gyr_v[b]);
-                    simd_double4 const ws = oscq_sinc2_d4(sx, sy);
-                    simd_double4 const kre = near_k_re[(size_t)np_idx * OSCQ_SUB_VEC4 + b];
-                    simd_double4 const kim = near_k_im[(size_t)np_idx * OSCQ_SUB_VEC4 + b];
-                    sum_re = fma(ws, fma(kre, inc_cos_v[b], -kim * inc_sin_v[b]), sum_re);
-                    sum_im = fma(ws, fma(kre, inc_sin_v[b],  kim * inc_cos_v[b]), sum_im);
-                }
-                double _Complex const sub_sum = simd_reduce_add(sum_re) + I * simd_reduce_add(sum_im);
-                int32_t const row = np->row;
-                A_zone[(size_t)col * (size_t)N + (size_t)row] = sub_sum * (epos_pz[row] * eneg_col);
-            }
-        }
-
-        rhs[col] = rho_4pi * (p->rn_pz[z_pad + col] / (r_col * r_col * r_col)) * (1.0 + I * k_c * r_col);
+    int32_t const tot_near = p->total_near;
+    for (int32_t idx = 0; idx < tot_near; ++idx) {
+        const OSCQNearPairMeta *np = &p->near_pairs[idx];
+        int32_t const row = np->row;
+        int32_t const col = np->col;
+        double _Complex const a_raw = oscq_eval_near_pair_raw(
+            p, np, k_real, k_imag_neg,
+            p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
+        );
+        wk->A_zone[(size_t)col * (size_t)N + (size_t)row] = a_raw * (wk->epos_pz[row] * wk->eneg_pz[col]);
     }
 }
 
-typedef struct {
-    simd_double4 *diag_w_re;
-    simd_double4 *diag_w_im;
-    double _Complex *diag_exp_a;
-    double _Complex *A_base;
-    double _Complex *A_zone;
-    double _Complex *rhs;
-    double _Complex *epos_pz;
-    double _Complex *eneg_pz;
-    __LAPACK_int *ipiv;
-    simd_double4 *near_k_re;
-    simd_double4 *near_k_im;
-    double *a_re_s;
-    double *a_im_s;
-    double *sin_pz;
-    double *cos_pz;
-    double *ws_far;
-} OSCQWorkerScratch;
+bool psp_open_screen_cq_evaluate_patch_system(
+    const PSPOpenScreenPatch3D *patches,
+    int32_t patch_count,
+    simd_double3 source_pos,
+    double air_density_kg_m3,
+    DSPDoubleComplex wavenumber_kc,
+    double quadrature_tolerance,
+    DSPDoubleComplex *out_matrix_col_major,
+    DSPDoubleComplex * _Nullable out_rhs
+) {
+    if (patch_count < 1 || !patches || !out_matrix_col_major) return false;
+    double const k_real     = fmax(0.0, wavenumber_kc.real);
+    double const k_imag_neg = fmax(0.0, -wavenumber_kc.imag);
+    double const quad_tol   = (isfinite(quadrature_tolerance) && quadrature_tolerance > 0.0)
+        ? oscq_clampd(quadrature_tolerance, 1.0e-12, 1.0e-1)
+        : PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL;
 
-static bool oscq_scratch_init(OSCQWorkerScratch *s, int32_t N, int32_t N_PAD, int32_t total_near) {
-    memset(s, 0, sizeof(*s));
-    size_t const n_near = (size_t)(total_near > 0 ? total_near : 1) * OSCQ_SUB_VEC4;
-    s->diag_w_re  = (simd_double4 *)oscq_aligned_calloc32((size_t)N * OSCQ_DIAG_VEC4, sizeof(simd_double4));
-    s->diag_w_im  = (simd_double4 *)oscq_aligned_calloc32((size_t)N * OSCQ_DIAG_VEC4, sizeof(simd_double4));
-    s->diag_exp_a = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->A_base     = (double _Complex *)calloc((size_t)N * (size_t)N, sizeof(double _Complex));
-    s->A_zone     = (double _Complex *)calloc((size_t)N * (size_t)N, sizeof(double _Complex));
-    s->rhs        = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->epos_pz    = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->eneg_pz    = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->ipiv       = (__LAPACK_int *)calloc((size_t)N, sizeof(__LAPACK_int));
-    s->near_k_re  = (simd_double4 *)oscq_aligned_calloc32(n_near, sizeof(simd_double4));
-    s->near_k_im  = (simd_double4 *)oscq_aligned_calloc32(n_near, sizeof(simd_double4));
-    s->a_re_s     = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    s->a_im_s     = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    s->sin_pz     = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    s->cos_pz     = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    s->ws_far     = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    return (s->diag_w_re && s->diag_w_im && s->diag_exp_a && s->A_base && s->A_zone &&
-            s->rhs && s->epos_pz && s->eneg_pz && s->ipiv && s->near_k_re && s->near_k_im &&
-            s->a_re_s && s->a_im_s && s->sin_pz && s->cos_pz && s->ws_far);
-}
+    PSPOpenScreenCQPlan *p = (PSPOpenScreenCQPlan *)calloc(1, sizeof(PSPOpenScreenCQPlan));
+    if (!p) return false;
 
-static void oscq_scratch_free(OSCQWorkerScratch *s) {
-    free(s->diag_w_re); free(s->diag_w_im); free(s->diag_exp_a);
-    free(s->A_base); free(s->A_zone); free(s->rhs);
-    free(s->epos_pz); free(s->eneg_pz); free(s->ipiv);
-    free(s->near_k_re); free(s->near_k_im);
-    free(s->a_re_s); free(s->a_im_s); free(s->sin_pz); free(s->cos_pz); free(s->ws_far);
+    int32_t const N = patch_count;
+    int32_t const N_VEC4 = (N + 3) / 4;
+    int32_t const N_PAD  = N_VEC4 * 4;
+    p->rho0          = (isfinite(air_density_kg_m3) && air_density_kg_m3 > 0.0) ? air_density_kg_m3 : 1.204;
+    p->k_imag_neg    = k_imag_neg;
+    p->k_max_real    = k_real;
+    p->quad_tol      = quad_tol;
+    p->neg_ln_tol    = -log(quad_tol);
+    p->panel_count   = N;
+    p->panel_vec4    = N_VEC4;
+    p->panel_pad     = N_PAD;
+    p->mask_words    = (N + 31) / 32;
+    p->source_count  = 1;
+
+    p->sources        = (simd_double3 *)calloc(1, sizeof(simd_double3));
+    p->patches        = (OSCQPatch3D *)calloc((size_t)N, sizeof(OSCQPatch3D));
+    p->R_pz           = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    p->exp_pos_ki_pz  = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    p->exp_neg_ki_pz  = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    p->g_inc_x        = (double *)calloc((size_t)N_PAD, sizeof(double));
+    p->g_inc_y        = (double *)calloc((size_t)N_PAD, sizeof(double));
+
+    if (!p->sources || !p->patches || !p->R_pz || !p->exp_pos_ki_pz || !p->exp_neg_ki_pz ||
+        !p->g_inc_x || !p->g_inc_y || !oscq_populate_gl_cache(p->gl_nodes, p->gl_weights)) {
+        psp_open_screen_cq_plan_destroy(p);
+        return false;
+    }
+    p->sources[0] = source_pos;
+
+    for (int32_t e = 0; e < N; ++e) {
+        if (!oscq_init_patch(&patches[e], &p->patches[e])) {
+            psp_open_screen_cq_plan_destroy(p);
+            return false;
+        }
+        const OSCQPatch3D *pan = &p->patches[e];
+        simd_double3 const d = pan->pos - source_pos;
+        double const r_c = fmax(1.0e-6, simd_length(d));
+        double const e_pos = exp(k_imag_neg * r_c);
+        p->R_pz[e]          = r_c;
+        p->exp_pos_ki_pz[e] = e_pos;
+        p->exp_neg_ki_pz[e] = 1.0 / e_pos;
+        p->g_inc_x[e]       = simd_dot(d, pan->tx) / r_c;
+        p->g_inc_y[e]       = simd_dot(d, pan->ty) / r_c;
+    }
+
+    if (!oscq_build_diag_pools(p) || !oscq_build_rhs_and_near_pools(p)) {
+        psp_open_screen_cq_plan_destroy(p);
+        return false;
+    }
+
+    OSCQWorkerScratch wk;
+    if (!oscq_scratch_init(p, &wk)) {
+        oscq_scratch_free(&wk);
+        psp_open_screen_cq_plan_destroy(p);
+        return false;
+    }
+
+    oscq_prepare_bin_shared(p, k_real, &wk);
+    oscq_assemble_bin_zone(p, 0, k_real, &wk);
+
+    memcpy(out_matrix_col_major, wk.A_zone, (size_t)N * (size_t)N * sizeof(DSPDoubleComplex));
+    if (out_rhs) {
+        memcpy(out_rhs, wk.rhs, (size_t)N * sizeof(DSPDoubleComplex));
+    }
+
+    oscq_scratch_free(&wk);
+    psp_open_screen_cq_plan_destroy(p);
+    return true;
 }
 
 bool psp_open_screen_cq_plan_solve_bin_cpu(
@@ -257,23 +232,19 @@ bool psp_open_screen_cq_plan_solve_bin_cpu(
     if (N == 0) return true;
 
     OSCQWorkerScratch wk;
-    if (!oscq_scratch_init(&wk, N, p->panel_pad, p->total_near)) {
+    if (!oscq_scratch_init(p, &wk)) {
         oscq_scratch_free(&wk);
         return false;
     }
 
     double const k_real = p->active_k_real[active_index];
-    oscq_assemble_bin_base(p, k_real, wk.diag_w_re, wk.diag_w_im, wk.diag_exp_a,
-                           wk.A_base, wk.near_k_re, wk.near_k_im, wk.a_re_s, wk.a_im_s);
+    oscq_prepare_bin_shared(p, k_real, &wk);
 
     bool ok = true;
     __LAPACK_int n_lp = (__LAPACK_int)N;
     __LAPACK_int nrhs = 1;
     for (int32_t z = 0; z < Z; ++z) {
-        oscq_assemble_bin_zone(p, z, k_real, wk.diag_w_re, wk.diag_w_im, wk.diag_exp_a,
-                               wk.A_base, wk.near_k_re, wk.near_k_im,
-                               wk.sin_pz, wk.cos_pz, wk.ws_far,
-                               wk.epos_pz, wk.eneg_pz, wk.A_zone, wk.rhs);
+        oscq_assemble_bin_zone(p, z, k_real, &wk);
         __LAPACK_int info = 0;
         zgesv_(&n_lp, &nrhs,
                (__LAPACK_double_complex *)wk.A_zone, &n_lp, wk.ipiv,
@@ -300,22 +271,18 @@ double psp_open_screen_cq_plan_verify_bin_residual(
     if (N == 0) return 0.0;
 
     OSCQWorkerScratch wk;
-    if (!oscq_scratch_init(&wk, N, p->panel_pad, p->total_near)) {
+    if (!oscq_scratch_init(p, &wk)) {
         oscq_scratch_free(&wk);
         return INFINITY;
     }
 
     double const k_real = p->active_k_real[active_index];
-    oscq_assemble_bin_base(p, k_real, wk.diag_w_re, wk.diag_w_im, wk.diag_exp_a,
-                           wk.A_base, wk.near_k_re, wk.near_k_im, wk.a_re_s, wk.a_im_s);
+    oscq_prepare_bin_shared(p, k_real, &wk);
 
     double max_rel = 0.0;
     double _Complex const one = 1.0, neg_one = -1.0;
     for (int32_t z = 0; z < Z; ++z) {
-        oscq_assemble_bin_zone(p, z, k_real, wk.diag_w_re, wk.diag_w_im, wk.diag_exp_a,
-                               wk.A_base, wk.near_k_re, wk.near_k_im,
-                               wk.sin_pz, wk.cos_pz, wk.ws_far,
-                               wk.epos_pz, wk.eneg_pz, wk.A_zone, wk.rhs);
+        oscq_assemble_bin_zone(p, z, k_real, &wk);
         double const b_norm = cblas_dznrm2(N, wk.rhs, 1);
         if (b_norm <= 1.0e-30) continue;
         const double _Complex *x_z = (const double _Complex *)(mu_tilde + (size_t)z * (size_t)N);
@@ -395,25 +362,35 @@ bool psp_open_screen_cq_synthesize_from_densities(
                     double _Complex p_scat_dir = 0.0;
                     double _Complex p_scat_refl = 0.0;
 
-                    if (N > 0 && mu_z != NULL) {
-                        const OSCQRadQuad *rq_base = p->rad_quad + zm_idx * (size_t)N;
+                    if (N > 0 && mu_z != NULL && p->rad_slices != NULL) {
+                        const OSCQRadSlice *sl_base = p->rad_slices + zm_idx * (size_t)N;
                         for (int32_t e = 0; e < N; ++e) {
                             double _Complex const mu_tilde = mu_z[e];
-                            const OSCQRadQuad *rq = &rq_base[e];
+                            const OSCQRadSlice *sl = &sl_base[e];
+                            int32_t const off = sl->offset;
+                            int32_t const v4  = sl->vec4_count;
+
+                            const simd_double4 *rt_v = p->rad_r_tot_v       + off;
+                            const simd_double4 *rm_v = p->rad_r_mic_v       + off;
+                            const simd_double4 *re_v = p->rad_rm_re_v       + off;
+                            const simd_double4 *gx_v = p->rad_gx_sub_v      + off;
+                            const simd_double4 *gy_v = p->rad_gy_sub_v      + off;
+                            const simd_double4 *bd_v = p->rad_base_damped_v + off;
+
                             simd_double4 acc_re = 0.0, acc_im = 0.0;
-                            for (int b = 0; b < OSCQ_GL2D_VEC4; ++b) {
-                                simd_double4 const sinc_2d = oscq_sinc2_d4(kr_v * rq->gx_sub_v[b], kr_v * rq->gy_sub_v[b]);
-                                simd_double4 const sc = sinc_2d * rq->base_damped_v[b];
+                            for (int32_t b = 0; b < v4; ++b) {
+                                simd_double4 const sinc_2d = oscq_sinc2_d4(kr_v * gx_v[b], kr_v * gy_v[b]);
+                                simd_double4 const sc = sinc_2d * bd_v[b];
                                 simd_double4 sin_v, cos_v;
-                                oscq_sincos_d4(nkr_v * rq->r_tot_v[b], &sin_v, &cos_v);
-                                simd_double4 const ikrm_re = rq->rm_re_v[b];
-                                simd_double4 const ikrm_im = kr_v * rq->r_mic_v[b];
+                                oscq_sincos_d4(nkr_v * rt_v[b], &sin_v, &cos_v);
+                                simd_double4 const ikrm_re = re_v[b];
+                                simd_double4 const ikrm_im = kr_v * rm_v[b];
                                 acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
                                 acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
                             }
                             double _Complex const panel_int = simd_reduce_add(acc_re) + I * simd_reduce_add(acc_im);
                             double _Complex const p_pan = mu_tilde * panel_int;
-                            double const w_in = rq->inner_weight;
+                            double const w_in = sl->inner_weight;
                             p_scat_dir  += (1.0 - w_in) * p_pan;
                             p_scat_refl += w_in * p_pan;
                         }
@@ -551,7 +528,7 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
     OSCQWorkerScratch *scratches = (OSCQWorkerScratch *)calloc(workers, sizeof(OSCQWorkerScratch));
     bool scratch_ok = (scratches != NULL);
     for (size_t w = 0; w < workers && scratch_ok; ++w) {
-        scratch_ok = oscq_scratch_init(&scratches[w], N, plan->panel_pad, plan->total_near);
+        scratch_ok = oscq_scratch_init(plan, &scratches[w]);
     }
     if (!scratch_ok) {
         if (scratches) {
@@ -561,19 +538,15 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
         return false;
     }
 
-    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t worker) {
+    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t worker) {
         OSCQWorkerScratch *wk = &scratches[worker];
         __LAPACK_int n_lp = (__LAPACK_int)N;
         __LAPACK_int nrhs = 1;
         for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
             double const k_real = plan->active_k_real[a_idx];
-            oscq_assemble_bin_base(plan, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
-                                   wk->A_base, wk->near_k_re, wk->near_k_im, wk->a_re_s, wk->a_im_s);
+            oscq_prepare_bin_shared(plan, k_real, wk);
             for (int32_t z = 0; z < Z; ++z) {
-                oscq_assemble_bin_zone(plan, z, k_real, wk->diag_w_re, wk->diag_w_im, wk->diag_exp_a,
-                                       wk->A_base, wk->near_k_re, wk->near_k_im,
-                                       wk->sin_pz, wk->cos_pz, wk->ws_far,
-                                       wk->epos_pz, wk->eneg_pz, wk->A_zone, wk->rhs);
+                oscq_assemble_bin_zone(plan, z, k_real, wk);
                 __LAPACK_int info = 0;
                 zgesv_(&n_lp, &nrhs,
                        (__LAPACK_double_complex *)wk->A_zone, &n_lp, wk->ipiv,
@@ -589,6 +562,48 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
     for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);
     free(scratches);
     return true;
+}
+
+bool psp_open_screen_cq_patch_solve(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m,
+    double *out_h_direct,
+    double *out_h_reflect,
+    double * _Nullable out_advance_seconds
+) {
+    PSPOpenScreenCQPlan *plan = psp_open_screen_cq_patch_plan_create(
+        config, patches, patch_count, quadrature_tolerance,
+        sources, source_count, receivers, receiver_count, rim_detour_m
+    );
+    if (!plan) return false;
+    if (out_advance_seconds) *out_advance_seconds = plan->advance_sec;
+
+    int32_t const N = plan->panel_count;
+    int32_t const Z = plan->source_count;
+    int32_t const act_cnt = plan->active_bin_count;
+
+    DSPDoubleComplex *all_mu = NULL;
+    if (N > 0 && act_cnt > 0) {
+        size_t const mu_elems = (size_t)act_cnt * (size_t)Z * (size_t)N;
+        all_mu = (DSPDoubleComplex *)calloc(mu_elems, sizeof(DSPDoubleComplex));
+        if (!all_mu || !psp_open_screen_cq_plan_solve_all_cpu(plan, all_mu)) {
+            free(all_mu);
+            psp_open_screen_cq_plan_destroy(plan);
+            return false;
+        }
+    }
+
+    bool const ok = psp_open_screen_cq_synthesize_from_densities(plan, all_mu, out_h_direct, out_h_reflect);
+    free(all_mu);
+    psp_open_screen_cq_plan_destroy(plan);
+    return ok;
 }
 
 bool psp_open_screen_cq_solve(
