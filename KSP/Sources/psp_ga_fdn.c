@@ -1,8 +1,23 @@
 #include "psp_ga_fdn.h"
 #include <math.h>
+#include <simd/simd.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+static inline double fdn_sanitize_finite(double x) {
+    return isfinite(x) ? x : 0.0;
+}
+
+static inline double fdn_clamp_loop_gain(double g) {
+    if (!isfinite(g)) return 0.0;
+    return simd_clamp(g, -0.999999, 0.999999);
+}
+
+static inline double fdn_clamp_pole(double p) {
+    if (!isfinite(p)) return 0.0;
+    return simd_clamp(p, 0.0, 0.9995);
+}
 
 struct PSPGAFDNState {
     int32_t line_count;
@@ -81,7 +96,7 @@ static inline void mix_hadamard(double *v, int32_t n) {
         v[12] = -0.25 * (c4 + c12);
         v[13] =  0.25 * (c7 + c15);
         v[14] = -0.25 * (c2 - c10);
-        v[15] =  0.25 * (c5 - c13);
+        v[15] =  0.25 * (c5 + c13);
         return;
     }
     /* Normalized Walsh-Hadamard transform (unitary: H^T H = I) for n in {4, 8}. */
@@ -107,6 +122,15 @@ static inline void mix_householder(double *v, int32_t n) {
     for (int32_t i = 0; i < n; ++i) v[i] = v[i] - c;
 }
 
+void psp_ga_fdn_mix_vector(double *v, int32_t n, bool use_hadamard) {
+    if (!v || (n != 4 && n != 8 && n != 16)) return;
+    if (use_hadamard) {
+        mix_hadamard(v, n);
+    } else {
+        mix_householder(v, n);
+    }
+}
+
 PSPGAFDNState *psp_ga_fdn_create(const PSPGAFDNConfig *config,
                                  const PSPGAEarlyTap *early_taps,
                                  int32_t early_tap_count) {
@@ -127,16 +151,14 @@ PSPGAFDNState *psp_ga_fdn_create(const PSPGAFDNConfig *config,
         s->delay_buf[i] = (double *)calloc((size_t)len, sizeof(double));
         if (!s->delay_buf[i]) { psp_ga_fdn_destroy(s); return NULL; }
 
-        double p = config->pole[i];
-        if (p < 0.0) p = 0.0;
-        if (p > 0.999) p = 0.999;
-        double gdc = config->g_dc[i];
-        double ghf = config->g_hf[i];
+        double p = fdn_clamp_pole(config->pole[i]);
+        double gdc = fdn_clamp_loop_gain(config->g_dc[i]);
+        double ghf = fdn_clamp_loop_gain(config->g_hf[i]);
         s->pole[i] = p;
         s->a0[i] = 0.5 * (gdc * (1.0 - p) + ghf * (1.0 + p));
         s->a1[i] = 0.5 * (gdc * (1.0 - p) - ghf * (1.0 + p));
-        s->input_gain[i] = config->input_gain[i];
-        s->output_gain[i] = config->output_gain[i];
+        s->input_gain[i] = fdn_sanitize_finite(config->input_gain[i]);
+        s->output_gain[i] = fdn_sanitize_finite(config->output_gain[i]);
     }
 
     if (config->predelay_samples > 0) {
@@ -149,11 +171,16 @@ PSPGAFDNState *psp_ga_fdn_create(const PSPGAFDNConfig *config,
         s->early_count = early_tap_count;
         s->early_taps = (PSPGAEarlyTap *)malloc((size_t)early_tap_count * sizeof(PSPGAEarlyTap));
         if (!s->early_taps) { psp_ga_fdn_destroy(s); return NULL; }
-        memcpy(s->early_taps, early_taps, (size_t)early_tap_count * sizeof(PSPGAEarlyTap));
 
         int32_t max_delay = 4;
         for (int32_t t = 0; t < early_tap_count; ++t) {
-            if (early_taps[t].delay + 3 > max_delay) max_delay = early_taps[t].delay + 3;
+            int32_t d = early_taps[t].delay >= 1 ? early_taps[t].delay : 1;
+            s->early_taps[t].delay = d;
+            s->early_taps[t].w[0] = fdn_sanitize_finite(early_taps[t].w[0]);
+            s->early_taps[t].w[1] = fdn_sanitize_finite(early_taps[t].w[1]);
+            s->early_taps[t].w[2] = fdn_sanitize_finite(early_taps[t].w[2]);
+            s->early_taps[t].w[3] = fdn_sanitize_finite(early_taps[t].w[3]);
+            if (d + 3 > max_delay) max_delay = d + 3;
         }
         s->early_hist_len = max_delay + 4;
         s->early_hist_buf = (double *)calloc((size_t)s->early_hist_len, sizeof(double));
@@ -219,11 +246,12 @@ void psp_ga_fdn_process(PSPGAFDNState *state,
             for (int32_t t = 0; t < e_count; ++t) {
                 int32_t d = state->early_taps[t].delay;
                 const double *w = state->early_taps[t].w;
-                /* Nodes at delay - 1, delay, delay + 1, delay + 2 */
-                int32_t i0 = wp - (d - 1); if (i0 < 0) i0 += e_len; if (i0 >= e_len) i0 -= e_len;
-                int32_t i1 = wp - d;       if (i1 < 0) i1 += e_len;
-                int32_t i2 = wp - (d + 1); if (i2 < 0) i2 += e_len;
-                int32_t i3 = wp - (d + 2); if (i3 < 0) i3 += e_len;
+                /* Nodes at delay - 1, delay, delay + 1, delay + 2 (wrap-safe for any d) */
+                int32_t i0 = (wp - (d - 1)) % e_len;
+                if (i0 < 0) i0 += e_len;
+                int32_t i1 = i0 ? (i0 - 1) : (e_len - 1);
+                int32_t i2 = i1 ? (i1 - 1) : (e_len - 1);
+                int32_t i3 = i2 ? (i2 - 1) : (e_len - 1);
                 y_early += w[0] * state->early_hist_buf[i0]
                          + w[1] * state->early_hist_buf[i1]
                          + w[2] * state->early_hist_buf[i2]
@@ -441,6 +469,11 @@ PSPGAMIMORoom *psp_ga_mimo_create(double sample_rate,
     return room;
 }
 
+int32_t psp_ga_mimo_max_delay_samples(const PSPGAMIMORoom *room) {
+    if (!room || room->capacity <= 8) return 1;
+    return room->capacity - 8;
+}
+
 void psp_ga_mimo_reset(PSPGAMIMORoom *room) {
     if (!room) return;
     mimo_clear_slot_runtime(&room->slots[room->current], room->capacity);
@@ -493,11 +526,9 @@ bool psp_ga_mimo_stage(PSPGAMIMORoom *room,
         if (len >= room->capacity) len = room->capacity - 1;
         s->lengths[i] = len;
 
-        double p = fdn->pole[i];
-        if (p < 0.0) p = 0.0;
-        if (p > 0.999) p = 0.999;
-        double gdc = fdn->g_dc[i];
-        double ghf = fdn->g_hf[i];
+        double p = fdn_clamp_pole(fdn->pole[i]);
+        double gdc = fdn_clamp_loop_gain(fdn->g_dc[i]);
+        double ghf = fdn_clamp_loop_gain(fdn->g_hf[i]);
         s->pole[i] = p;
         s->a0[i] = 0.5 * (gdc * (1.0 - p) + ghf * (1.0 + p));
         s->a1[i] = 0.5 * (gdc * (1.0 - p) - ghf * (1.0 + p));
@@ -509,13 +540,13 @@ bool psp_ga_mimo_stage(PSPGAMIMORoom *room,
             if (d < 0) d = 0;
             if (d > max_delay) d = max_delay;
             s->inject_delay[z][i] = d;
-            s->inject_gain[z][i] = fdn->inject_gain[z][i];
+            s->inject_gain[z][i] = fdn_sanitize_finite(fdn->inject_gain[z][i]);
         }
     }
 
     for (int32_t ch = 0; ch < active_receivers; ++ch) {
         for (int32_t i = 0; i < n; ++i) {
-            s->output_gain[ch][i] = fdn->output_gain[ch][i];
+            s->output_gain[ch][i] = fdn_sanitize_finite(fdn->output_gain[ch][i]);
         }
     }
 
@@ -531,18 +562,16 @@ bool psp_ga_mimo_stage(PSPGAMIMORoom *room,
             if (d < 1) d = 1;
             if (d > max_delay) d = max_delay;
 
-            double p = taps[t].pole;
-            if (p < 0.0) p = 0.0;
-            if (p > 0.999) p = 0.999;
-            double gdc = taps[t].g_dc;
-            double ghf = taps[t].g_hf;
+            double p = fdn_clamp_pole(taps[t].pole);
+            double gdc = fdn_sanitize_finite(taps[t].g_dc);
+            double ghf = fdn_sanitize_finite(taps[t].g_hf);
 
             MIMOShelfTap *dst = s->taps + ((size_t)ch * (size_t)s->emitters + (size_t)z) * PSP_GA_MIMO_MAX_TAPS_PAIR + idx;
             dst->delay = d;
-            dst->w[0] = taps[t].w[0];
-            dst->w[1] = taps[t].w[1];
-            dst->w[2] = taps[t].w[2];
-            dst->w[3] = taps[t].w[3];
+            dst->w[0] = fdn_sanitize_finite(taps[t].w[0]);
+            dst->w[1] = fdn_sanitize_finite(taps[t].w[1]);
+            dst->w[2] = fdn_sanitize_finite(taps[t].w[2]);
+            dst->w[3] = fdn_sanitize_finite(taps[t].w[3]);
             dst->pole = p;
             dst->a0 = 0.5 * (gdc * (1.0 - p) + ghf * (1.0 + p));
             dst->a1 = 0.5 * (gdc * (1.0 - p) - ghf * (1.0 + p));

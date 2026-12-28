@@ -5,6 +5,7 @@
 import Accelerate
 import Foundation
 import Numerics
+import Synchronization
 
 extension FEM {
     /// Explicit boundary condition prescribed on each boundary facet (edge in 2D, face in 3D).
@@ -91,7 +92,7 @@ extension FEM {
 
     /// Process-wide lock around Accelerate's `libSparse` factorization routines
     /// (which parallelize internally via GCD `dispatch_apply` and are not reentrant across threads).
-    private static let sparseFactorLock = NSLock()
+    private static let sparseFactorLock = Mutex<Void>(())
 
     /// RAII wrapper for Accelerate's `SparseOpaqueFactorization_Complex_Double`.
     @usableFromInline
@@ -104,57 +105,58 @@ extension FEM {
              cols: Array<Int32>,
              values: Array<Complex128>) throws {
             self.count = count
-            FEM.sparseFactorLock.lock()
-            defer { FEM.sparseFactorLock.unlock() }
-            let matrix: SparseMatrix_Complex_Double = rows.withUnsafeBufferPointer { rBuf in
-                cols.withUnsafeBufferPointer { cBuf in
-                    values.withUnsafeBufferPointer { vBuf in
-                        SparseConvertFromCoordinate(
-                            Int32(count),
-                            Int32(count),
-                            values.count,
-                            1,
-                            SparseAttributesComplex_t(
-                                transpose: false,
-                                triangle: SparseLowerTriangle,
-                                kind: SparseOrdinary,
-                                conjugate_transpose: false,
-                                _reserved: 0,
-                                _allocatedBySparse: false
-                            ),
-                            rBuf.baseAddress.unsafelyUnwrapped,
-                            cBuf.baseAddress.unsafelyUnwrapped,
-                            OpaquePointer(vBuf.baseAddress.unsafelyUnwrapped)
-                        )
+            self.factor = try FEM.sparseFactorLock.withLock { _ in
+                let matrix: SparseMatrix_Complex_Double = rows.withUnsafeBufferPointer { rBuf in
+                    cols.withUnsafeBufferPointer { cBuf in
+                        values.withUnsafeBufferPointer { vBuf in
+                            SparseConvertFromCoordinate(
+                                Int32(count),
+                                Int32(count),
+                                values.count,
+                                1,
+                                SparseAttributesComplex_t(
+                                    transpose: false,
+                                    triangle: SparseLowerTriangle,
+                                    kind: SparseOrdinary,
+                                    conjugate_transpose: false,
+                                    _reserved: 0,
+                                    _allocatedBySparse: false
+                                ),
+                                rBuf.baseAddress.unsafelyUnwrapped,
+                                cBuf.baseAddress.unsafelyUnwrapped,
+                                OpaquePointer(vBuf.baseAddress.unsafelyUnwrapped)
+                            )
+                        }
                     }
                 }
-            }
-            defer { SparseCleanup(matrix) }
+                defer { SparseCleanup(matrix) }
 
-            let fac = SparseFactor(SparseFactorizationLU, matrix)
-            guard fac.status == SparseStatusOK else {
-                SparseCleanup(fac)
-                throw HelmholtzError.factorizationFailed
+                let fac = SparseFactor(SparseFactorizationLU, matrix)
+                guard fac.status == SparseStatusOK else {
+                    SparseCleanup(fac)
+                    throw HelmholtzError.factorizationFailed
+                }
+                return fac
             }
-            self.factor = fac
         }
 
         deinit {
-            FEM.sparseFactorLock.lock()
-            SparseCleanup(factor)
-            FEM.sparseFactorLock.unlock()
+            let fac = factor
+            FEM.sparseFactorLock.withLock { _ in
+                SparseCleanup(fac)
+            }
         }
 
         func solve(nrhs: Int,
                    rhs: UnsafePointer<Complex128>, ldB: Int,
                    solution: UnsafeMutablePointer<Complex128>, ldX: Int) {
-            FEM.sparseFactorLock.lock()
-            defer { FEM.sparseFactorLock.unlock() }
-            let wsBytes = max(16, factor.solveWorkspaceRequiredStatic + nrhs * factor.solveWorkspaceRequiredPerRHS)
-            withUnsafeTemporaryAllocation(byteCount: wsBytes, alignment: MemoryLayout<Complex128>.alignment) { ws in
-                let B = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: rhs, leading: ldB)
-                let X = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: solution, leading: ldX)
-                SparseSolve(factor, B, X, ws.baseAddress.unsafelyUnwrapped)
+            FEM.sparseFactorLock.withLock { _ in
+                let wsBytes = max(16, factor.solveWorkspaceRequiredStatic + nrhs * factor.solveWorkspaceRequiredPerRHS)
+                withUnsafeTemporaryAllocation(byteCount: wsBytes, alignment: MemoryLayout<Complex128>.alignment) { ws in
+                    let B = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: rhs, leading: ldB)
+                    let X = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: solution, leading: ldX)
+                    SparseSolve(factor, B, X, ws.baseAddress.unsafelyUnwrapped)
+                }
             }
         }
     }
@@ -420,81 +422,80 @@ extension FEM.Helmholtz {
             }
         }
 
-        FEM.sparseFactorLock.lock()
-        defer { FEM.sparseFactorLock.unlock() }
-
-        let Kmat = buildRealSym(kVals)
-        let Mmat = buildRealSym(mVals)
-        let Smat = buildRealSym(sVals)
-        defer {
-            SparseCleanup(Kmat)
-            SparseCleanup(Mmat)
-            SparseCleanup(Smat)
-        }
-
-        let factor = SparseFactor(SparseFactorizationLDLTTPP, Smat)
-        defer { SparseCleanup(factor) }
-        guard factor.status == SparseStatusOK else {
-            throw FEM.HelmholtzError.factorizationFailed
-        }
-
-        func spmv(_ A: SparseMatrix_Double, _ x: Array<Float64>) -> Array<Float64> {
-            Array<Float64>(unsafeUninitializedCapacity: nFree) { out, initialized in
-                x.withUnsafeBufferPointer { xBuf in
-                    SparseMultiply(A,
-                                   DenseVector_Double(count: nFree, data: xBuf.baseAddress.unsafelyUnwrapped),
-                                   DenseVector_Double(count: nFree, data: out.baseAddress.unsafelyUnwrapped))
-                }
-                initialized = nFree
+        return try FEM.sparseFactorLock.withLock { _ in
+            let Kmat = buildRealSym(kVals)
+            let Mmat = buildRealSym(mVals)
+            let Smat = buildRealSym(sVals)
+            defer {
+                SparseCleanup(Kmat)
+                SparseCleanup(Mmat)
+                SparseCleanup(Smat)
             }
-        }
 
-        func spSolve(_ b: Array<Float64>) -> Array<Float64> {
-            Array<Float64>(unsafeUninitializedCapacity: nFree) { out, initialized in
-                b.withUnsafeBufferPointer { bBuf in
-                    SparseSolve(factor,
-                                DenseVector_Double(count: nFree, data: bBuf.baseAddress.unsafelyUnwrapped),
-                                DenseVector_Double(count: nFree, data: out.baseAddress.unsafelyUnwrapped))
-                }
-                initialized = nFree
+            let factor = SparseFactor(SparseFactorizationLDLTTPP, Smat)
+            defer { SparseCleanup(factor) }
+            guard factor.status == SparseStatusOK else {
+                throw FEM.HelmholtzError.factorizationFailed
             }
+
+            func spmv(_ A: SparseMatrix_Double, _ x: Array<Float64>) -> Array<Float64> {
+                Array<Float64>(unsafeUninitializedCapacity: nFree) { out, initialized in
+                    x.withUnsafeBufferPointer { xBuf in
+                        SparseMultiply(A,
+                                       DenseVector_Double(count: nFree, data: xBuf.baseAddress.unsafelyUnwrapped),
+                                       DenseVector_Double(count: nFree, data: out.baseAddress.unsafelyUnwrapped))
+                    }
+                    initialized = nFree
+                }
+            }
+
+            func spSolve(_ b: Array<Float64>) -> Array<Float64> {
+                Array<Float64>(unsafeUninitializedCapacity: nFree) { out, initialized in
+                    b.withUnsafeBufferPointer { bBuf in
+                        SparseSolve(factor,
+                                    DenseVector_Double(count: nFree, data: bBuf.baseAddress.unsafelyUnwrapped),
+                                    DenseVector_Double(count: nFree, data: out.baseAddress.unsafelyUnwrapped))
+                    }
+                    initialized = nFree
+                }
+            }
+
+            func vecDot(_ a: Array<Float64>, _ b: Array<Float64>) -> Float64 {
+                var s = 0.0
+                vDSP_dotprD(a, 1, b, 1, &s, vDSP_Length(nFree))
+                return s
+            }
+
+            // Deterministic initial vector (avoids accidental orthogonality to symmetric modes)
+            var q = (0..<nFree).map { sin(Float64($0 + 1) * 1.61803398875) + 0.5 * cos(Float64($0 + 1) * 0.7320508) }
+            var Mq = spmv(Mmat, q)
+            var nrm = sqrt(max(vecDot(q, Mq), 1e-30))
+            q = vDSP.multiply(1.0 / nrm, q)
+            Mq = vDSP.multiply(1.0 / nrm, Mq)
+
+            var lambda = sigma
+            var relErr = Float64.infinity
+            for _ in 0..<maxIterations {
+                let z = spSolve(Mq)
+                let Mz = spmv(Mmat, z)
+                nrm = sqrt(max(vecDot(z, Mz), 1e-30))
+                q = vDSP.multiply(1.0 / nrm, z)
+                Mq = vDSP.multiply(1.0 / nrm, Mz)
+
+                let Kq = spmv(Kmat, q)
+                lambda = vecDot(q, Kq) / max(vecDot(q, Mq), 1e-30)
+                let diff = vDSP.subtract(Kq, vDSP.multiply(lambda, Mq))
+                let rNorm = sqrt(vecDot(diff, diff))
+                let denom = max(sqrt(vecDot(Kq, Kq)) + abs(lambda) * sqrt(vecDot(Mq, Mq)), 1e-30)
+                relErr = rNorm / denom
+                if relErr <= tolerance { break }
+            }
+
+            var fullMode = Array<Float64>(repeating: 0.0, count: n)
+            for (fi, nodeIdx) in freeNodes.enumerated() {
+                fullMode[nodeIdx] = q[fi]
+            }
+            return (wavenumber: sqrt(max(lambda, 0.0)), mode: fullMode, residual: relErr)
         }
-
-        func vecDot(_ a: Array<Float64>, _ b: Array<Float64>) -> Float64 {
-            var s = 0.0
-            vDSP_dotprD(a, 1, b, 1, &s, vDSP_Length(nFree))
-            return s
-        }
-
-        // Deterministic initial vector (avoids accidental orthogonality to symmetric modes)
-        var q = (0..<nFree).map { sin(Float64($0 + 1) * 1.61803398875) + 0.5 * cos(Float64($0 + 1) * 0.7320508) }
-        var Mq = spmv(Mmat, q)
-        var nrm = sqrt(max(vecDot(q, Mq), 1e-30))
-        q = vDSP.multiply(1.0 / nrm, q)
-        Mq = vDSP.multiply(1.0 / nrm, Mq)
-
-        var lambda = sigma
-        var relErr = Float64.infinity
-        for _ in 0..<maxIterations {
-            let z = spSolve(Mq)
-            let Mz = spmv(Mmat, z)
-            nrm = sqrt(max(vecDot(z, Mz), 1e-30))
-            q = vDSP.multiply(1.0 / nrm, z)
-            Mq = vDSP.multiply(1.0 / nrm, Mz)
-
-            let Kq = spmv(Kmat, q)
-            lambda = vecDot(q, Kq) / max(vecDot(q, Mq), 1e-30)
-            let diff = vDSP.subtract(Kq, vDSP.multiply(lambda, Mq))
-            let rNorm = sqrt(vecDot(diff, diff))
-            let denom = max(sqrt(vecDot(Kq, Kq)) + abs(lambda) * sqrt(vecDot(Mq, Mq)), 1e-30)
-            relErr = rNorm / denom
-            if relErr <= tolerance { break }
-        }
-
-        var fullMode = Array<Float64>(repeating: 0.0, count: n)
-        for (fi, nodeIdx) in freeNodes.enumerated() {
-            fullMode[nodeIdx] = q[fi]
-        }
-        return (wavenumber: sqrt(max(lambda, 0.0)), mode: fullMode, residual: relErr)
     }
 }

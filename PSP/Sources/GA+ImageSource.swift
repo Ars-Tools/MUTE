@@ -559,8 +559,12 @@ extension GA.ImageSource where Space == Geometry3D {
                             mats: Array<GA.Material>,
                             source: SIMD3<Float64>,
                             receiver: SIMD3<Float64>) -> Array<GA.ReflectionPath<Geometry3D>> {
-        let s = source - origin
-        let r = receiver - origin
+        let boxLo = pointwiseMin(origin, origin + size)
+        let boxHi = pointwiseMax(origin, origin + size)
+        let boxSpan = boxHi - boxLo
+        let margin = pointwiseMin(SIMD3<Float64>(repeating: 1e-3), 0.25 * boxSpan)
+        let s = simd_clamp(source, boxLo + margin, boxHi - margin) - boxLo
+        let r = simd_clamp(receiver, boxLo + margin, boxHi - margin) - boxLo
         let c = medium.speedOfSound
         let mAir = medium.airAbsorption.energyNpPerMeter
         let maxOrd = options.maxOrder
@@ -571,13 +575,13 @@ extension GA.ImageSource where Space == Geometry3D {
 
         for ix in -maxOrd...maxOrd {
             let remY = maxOrd - abs(ix)
-            let imgX = (ix & 1 == 0) ? (Float64(ix) * size.x + s.x) : (Float64(ix + 1) * size.x - s.x)
+            let imgX = (ix & 1 == 0) ? (Float64(ix) * boxSpan.x + s.x) : (Float64(ix + 1) * boxSpan.x - s.x)
             let hitMinX = ix < 0 ? ((-ix + 1) / 2) : (ix / 2)
             let hitMaxX = ix > 0 ? ((ix + 1) / 2)  : ((-ix) / 2)
 
             for iy in -remY...remY {
                 let remZ = remY - abs(iy)
-                let imgY = (iy & 1 == 0) ? (Float64(iy) * size.y + s.y) : (Float64(iy + 1) * size.y - s.y)
+                let imgY = (iy & 1 == 0) ? (Float64(iy) * boxSpan.y + s.y) : (Float64(iy + 1) * boxSpan.y - s.y)
                 let hitMinY = iy < 0 ? ((-iy + 1) / 2) : (iy / 2)
                 let hitMaxY = iy > 0 ? ((iy + 1) / 2)  : ((-iy) / 2)
 
@@ -585,7 +589,7 @@ extension GA.ImageSource where Space == Geometry3D {
                     let order = abs(ix) + abs(iy) + abs(iz)
                     if order == 0 && !options.includeDirect { continue }
 
-                    let imgZ = (iz & 1 == 0) ? (Float64(iz) * size.z + s.z) : (Float64(iz + 1) * size.z - s.z)
+                    let imgZ = (iz & 1 == 0) ? (Float64(iz) * boxSpan.z + s.z) : (Float64(iz + 1) * boxSpan.z - s.z)
                     let img = SIMD3(imgX, imgY, imgZ)
                     let diff = img - r
                     let dist = simd.length(diff)
@@ -594,7 +598,8 @@ extension GA.ImageSource where Space == Geometry3D {
                     let hitMinZ = iz < 0 ? ((-iz + 1) / 2) : (iz / 2)
                     let hitMaxZ = iz > 0 ? ((iz + 1) / 2)  : ((-iz) / 2)
 
-                    let spread = 1.0 / (4.0 * .pi * dist)
+                    let spreadDist = (order == 0) ? dist : max(dist, 2e-3)
+                    let spread = 1.0 / (4.0 * .pi * spreadDist)
                     var bandGains = SIMD8<Float64>(repeating: spread)
                     for b in 0..<8 {
                         let refl = pow(rMats[0][b], Float64(hitMinX))
@@ -625,7 +630,7 @@ extension GA.ImageSource where Space == Geometry3D {
                         (iz & 1) == 0 ? -arrDir.z : arrDir.z
                     )
 
-                    paths.append(GA.ReflectionPath(imagePosition: origin + img,
+                    paths.append(GA.ReflectionPath(imagePosition: boxLo + img,
                                                    distance: dist,
                                                    delaySeconds: dist / c,
                                                    order: order,

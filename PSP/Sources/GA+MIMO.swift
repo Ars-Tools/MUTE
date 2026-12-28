@@ -149,7 +149,7 @@ extension GA {
         public init?(sampleRate: Float64 = 48_000.0,
                      emitterCount: Int,
                      maxReceiverCount: Int = 16,
-                     maxDelaySeconds: Float64 = 0.35,
+                     maxDelaySeconds: Float64 = 1.0,
                      crossfadeSeconds: Float64 = 0.05) {
             guard (1...Self.maxEmitters).contains(emitterCount),
                   (1...Self.maxReceivers).contains(maxReceiverCount),
@@ -509,7 +509,7 @@ extension GA {
             )
             let mAirMid = mAir[3]
             let fallbackDist = (4.0 * imageSource.volume) / max(imageSource.surfaceArea, 1.0)
-            let maxDelaySamples = max(1, Int(floor(0.34 * sampleRate)))
+            let maxDelaySamples = max(1, Int(psp_ga_mimo_max_delay_samples(roomHandle)))
 
             withUnsafeMutableBytes(of: &cFDN.lengths) { lBytes in
                 withUnsafeMutableBytes(of: &cFDN.g_dc) { dcBytes in

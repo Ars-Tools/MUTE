@@ -6,6 +6,7 @@
 import Darwin
 import Foundation
 import Signal
+import Synchronization
 
 /// Protocol conformed to by any instrument or effect preset stored in `AUUserPresetStore`.
 public protocol AUIdentifiablePreset: Codable, Equatable, Sendable {
@@ -55,11 +56,11 @@ public struct AUStoredUserPreset<Preset: AUIdentifiablePreset>: Codable, Equatab
 }
 
 /// Generic thread-safe user preset store backing `AUAudioUnit.supportsUserPresets` across standalone & AUv3 targets.
-public final class AUUserPresetStore<Preset: AUIdentifiablePreset>: @unchecked Sendable {
+public final class AUUserPresetStore<Preset: AUIdentifiablePreset>: Sendable {
 	public let directoryURL: URL
 	public let didChangeNotification: Notification.Name
 	public let changes = Relay<Void>()
-	private let lock = NSLock()
+	private let lock = Mutex<Void>(())
 
 	public init(
 		directoryURL: URL? = nil,
@@ -183,38 +184,33 @@ public final class AUUserPresetStore<Preset: AUIdentifiablePreset>: @unchecked S
 	}
 
 	public func loadAll() -> [AUStoredUserPreset<Preset>] {
-		lock.lock()
-		defer { lock.unlock() }
-		return loadAllUnlocked()
+		lock.withLock { _ in loadAllUnlocked() }
 	}
 
 	public func entry(forNumber number: Int) -> AUStoredUserPreset<Preset>? {
 		guard number != 0 else { return nil }
 		let normalized = AUStoredUserPreset<Preset>.normalizedUserNumber(number)
-		lock.lock()
-		defer { lock.unlock() }
-		let url = fileURL(forNumber: normalized)
-		guard let data = try? Data(contentsOf: url),
-		      let decoded = try? JSONDecoder().decode(AUStoredUserPreset<Preset>.self, from: data),
-		      decoded.preset.isValidForRecall() else {
-			return nil
+		return lock.withLock { _ in
+			let url = fileURL(forNumber: normalized)
+			guard let data = try? Data(contentsOf: url),
+			      let decoded = try? JSONDecoder().decode(AUStoredUserPreset<Preset>.self, from: data),
+			      decoded.preset.isValidForRecall() else {
+				return nil
+			}
+			return AUStoredUserPreset(number: normalized, updatedAt: decoded.updatedAt, preset: decoded.preset)
 		}
-		return AUStoredUserPreset(number: normalized, updatedAt: decoded.updatedAt, preset: decoded.preset)
 	}
 
 	public func nextAvailableNumber() -> Int {
-		lock.lock()
-		defer { lock.unlock() }
-		let maxMag = loadAllUnlocked().map { abs($0.number) }.max() ?? 0
-		return -(maxMag + 1)
+		lock.withLock { _ in
+			let maxMag = loadAllUnlocked().map { abs($0.number) }.max() ?? 0
+			return -(maxMag + 1)
+		}
 	}
 
 	@discardableResult
 	public func save(preset: Preset, number requestedNumber: Int? = nil) throws -> AUStoredUserPreset<Preset> {
-		let saved: AUStoredUserPreset<Preset> = try {
-			lock.lock()
-			defer { lock.unlock() }
-
+		let saved: AUStoredUserPreset<Preset> = try lock.withLock { _ in
 			let fm = FileManager.default
 			try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
@@ -236,7 +232,7 @@ public final class AUUserPresetStore<Preset: AUIdentifiablePreset>: @unchecked S
 			let data = try encoder.encode(entry)
 			try data.write(to: fileURL(forNumber: targetNumber), options: .atomic)
 			return entry
-		}()
+		}
 
 		changes.send(())
 		NotificationCenter.default.post(name: didChangeNotification, object: self)
@@ -247,16 +243,14 @@ public final class AUUserPresetStore<Preset: AUIdentifiablePreset>: @unchecked S
 		guard number < 0 else {
 			throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
 		}
-		try {
-			lock.lock()
-			defer { lock.unlock() }
+		try lock.withLock { _ in
 			let fm = FileManager.default
 			let url = fileURL(forNumber: number)
 			guard fm.fileExists(atPath: url.path) else {
 				throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
 			}
 			try fm.removeItem(at: url)
-		}()
+		}
 
 		changes.send(())
 		NotificationCenter.default.post(name: didChangeNotification, object: self)

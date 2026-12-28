@@ -380,4 +380,126 @@ struct GeometricalAcousticsTestCases {
         let errInd = zip(yIndirectCoop, yIndirectSync).map { ($0 - $1).magnitude }.max() ?? 0
         #expect(errInd < 1e-12, "Cooperative Metal 4 Indirect BEM matvec mismatch: \(errInd)")
     }
+
+    // MARK: - 7. 12-Second Cathedral + Far-Mic Monotonic Tail Decay & Out-of-Box Singularity Guard
+
+    @Test
+    func cathedralFarMic12SecondMonotonicTailDecayAndBoxClamping() throws {
+        let fs = 48_000.0
+        let cathedralSize = SIMD3<Float64>(26.0, 44.0, 23.0)
+        let matWall  = GA.Material(absorption: 0.13, scattering: 0.15)
+        let matFloor = GA.Material(absorption: 0.10, scattering: 0.10)
+        let matCeil  = GA.Material(absorption: 0.12, scattering: 0.15)
+        let airDB = SIMD8<Float64>(repeating: 0.002)
+        let medium = GA.Medium(speedOfSound: 343.0,
+                               airDensity: 1.204,
+                               airAbsorption: .fromDecibelsPerMeter(airDB))
+
+        let ism = GA.ImageSource3D(
+            roomSize: cathedralSize,
+            origin: .zero,
+            medium: medium,
+            options: .init(maxOrder: 4, includeDirect: true)
+        ) { face in
+            switch face {
+            case 4: return matFloor
+            case 5: return matCeil
+            default: return matWall
+            }
+        }
+
+        // Verify out-of-box negative-Y receiver on origin=.zero never hits a 1/(4πr) mirror-image singularity
+        let mirroredSingularityProbe = ism.tracePaths(
+            source: SIMD3(2.470, 0.766, 1.180),
+            receiver: SIMD3(2.470, -0.766, 1.180)
+        )
+        #expect(!mirroredSingularityProbe.isEmpty)
+        let maxSingularityGain = mirroredSingularityProbe.map(\.gain).max() ?? .infinity
+        #expect(maxSingularityGain.isFinite && maxSingularityGain < 100.0,
+                "Out-of-box receiver must clamp inside box and avoid mirror singularity (got \(maxSingularityGain))")
+
+        // Exact Concert Grand + Cathedral far-mic setup: roomOffset = (12.26, 21.42, 0.0)
+        let roomOffset = SIMD3<Float64>(12.26, 21.42, 0.0)
+        let emitters: [GA.Transducer3D] = [
+            .omni(position: roomOffset + SIMD3(0.30, 0.30, 0.80)),
+            .omni(position: roomOffset + SIMD3(0.75, 0.85, 0.80)),
+            .omni(position: roomOffset + SIMD3(1.10, 0.40, 0.80)),
+            .omni(position: roomOffset + SIMD3(1.30, 0.45, 0.80)),
+        ]
+        let receivers: [GA.Transducer3D] = [
+            .omni(position: SIMD3(14.73, 20.654, 1.180)), // Local (2.470, -0.766, 1.180)
+            .omni(position: SIMD3(14.86, 21.120, 1.140)), // Local (2.600, -0.300, 1.140)
+        ]
+
+        let mimo = try #require(GA.MIMORoomProcessor(sampleRate: fs, emitterCount: emitters.count, maxReceiverCount: 2))
+        #expect(mimo.prepare(
+            imageSource: ism,
+            emitters: emitters,
+            receivers: receivers,
+            directPath: .external(advanceSeconds: 0.00488),
+            includeFDN: true
+        ))
+
+        // Step 576,000 frames (12.0 s @ 48 kHz) from a unit impulse across all 4 emitters
+        let totalFrames = 576_000
+        let block = 1024
+        var inChunk = Array<Float64>(repeating: 0.0, count: block * emitters.count)
+        var outPlanar = Array<Float64>(repeating: 0.0, count: 2 * block)
+
+        var sumSqEarlyTail = 0.0 // [1.0 s ..< 4.0 s]
+        var sumSqMidTail   = 0.0 // [4.5 s ..< 7.5 s]
+        var sumSqLateTail  = 0.0 // [8.0 s ..< 11.0 s]
+        var countEarly = 0
+        var countMid   = 0
+        var countLate  = 0
+        var allFinite  = true
+
+        var offset = 0
+        while offset < totalFrames {
+            let n = min(block, totalFrames - offset)
+            if offset == 0 {
+                for z in 0..<emitters.count { inChunk[z] = 1.0 }
+            }
+            mimo.render(acceleration: inChunk,
+                        pressure: &outPlanar,
+                        frames: n,
+                        channels: 2,
+                        stride: block,
+                        accumulate: false)
+            if offset == 0 {
+                for z in 0..<emitters.count { inChunk[z] = 0.0 }
+            }
+
+            for f in 0..<n {
+                let g = offset + f
+                let l = outPlanar[f]
+                let r = outPlanar[block + f]
+                if !l.isFinite || !r.isFinite {
+                    allFinite = false
+                }
+                let e = 0.5 * (l * l + r * r)
+                if g >= 48_000 && g < 192_000 {
+                    sumSqEarlyTail += e
+                    countEarly += 1
+                } else if g >= 216_000 && g < 360_000 {
+                    sumSqMidTail += e
+                    countMid += 1
+                } else if g >= 384_000 && g < 528_000 {
+                    sumSqLateTail += e
+                    countLate += 1
+                }
+            }
+            offset += n
+        }
+
+        let rms1to4  = (sumSqEarlyTail / Double(max(1, countEarly))).squareRoot()
+        let rms45to75 = (sumSqMidTail / Double(max(1, countMid))).squareRoot()
+        let rms8to11 = (sumSqLateTail / Double(max(1, countLate))).squareRoot()
+
+        #expect(allFinite, "Cathedral 12s IR contained non-finite samples")
+        #expect(rms1to4 > 1e-6, "Cathedral 1..4s tail RMS unexpectedly silent: \(rms1to4)")
+        #expect(rms45to75 < rms1to4 * 0.25, "Cathedral mid-tail failed to decay monotonically: \(rms45to75) vs \(rms1to4)")
+        #expect(rms8to11 < rms45to75 * 0.25, "Cathedral late-tail failed to decay monotonically: \(rms8to11) vs \(rms45to75)")
+        #expect(rms8to11 < rms1to4 * 0.05, "Cathedral rms(8..11s)=\(rms8to11) must be < 0.05 * rms(1..4s)=\(rms1to4)")
+    }
 }

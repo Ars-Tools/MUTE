@@ -9,6 +9,7 @@ import AltVec
 import Foundation
 import Metal
 import Numerics
+import Synchronization
 import simd
 
 // MARK: - Encoded Metal 4 BEM Matvec Handle (Caller-Scheduled `MTL4CommandBuffer`)
@@ -151,45 +152,44 @@ extension MetalBEM3DEngine {
         guard batchCount > 0, columns > 0, diagonals.count >= diagComplexCount, let diagBase = diagonals.baseAddress else {
             return false
         }
-        lock.lock()
-        defer { lock.unlock() }
+        return lock.withLock { _ in
+            guard let (dBuf, _, iBuf, _) = ensureBatchBuffers(batchCount: batchCount) else { return false }
 
-        guard let (dBuf, _, iBuf, _) = ensureBatchBuffers(batchCount: batchCount) else { return false }
+            let elemPtr = elemBuffer.contents().assumingMemoryBound(to: BEMElement3PtGPU.self)
+            if standaloneAllPairs {
+                for i in 0..<count { elemPtr[i].v1_rsq.w = -1.0 }
+            } else if let rSq = sharedHybridRadiiSq, rSq.count >= count {
+                for i in 0..<count { elemPtr[i].v1_rsq.w = rSq[i] }
+            }
 
-        let elemPtr = elemBuffer.contents().assumingMemoryBound(to: BEMElement3PtGPU.self)
-        if standaloneAllPairs {
-            for i in 0..<count { elemPtr[i].v1_rsq.w = -1.0 }
-        } else if let rSq = sharedHybridRadiiSq, rSq.count >= count {
-            for i in 0..<count { elemPtr[i].v1_rsq.w = rSq[i] }
+            let dDstF32 = dBuf.contents().assumingMemoryBound(to: Float32.self)
+            diagBase.withMemoryRebound(to: Float64.self, capacity: 2 * diagComplexCount) { diagF64 in
+                Float32.Copy(x: diagF64, inc: 1, y: dDstF32, inc: 1, length: 2 * diagComplexCount)
+            }
+
+            let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
+            let strideElems = UInt32(columns * count)
+            for b in 0..<batchCount {
+                let s = specs[b]
+                let kOver2Pi = s.wavenumber.real / (2.0 * .pi)
+                let kHi = Float32(kOver2Pi)
+                let kLo = Float32(kOver2Pi - Float64(kHi))
+                let off = UInt32(b) * strideElems
+                iDst[b] = BEMBatchItemGPU(
+                    k_re: Float32(s.wavenumber.real),
+                    k_im: Float32(s.wavenumber.imag),
+                    k_over_2pi_hi: kHi,
+                    k_over_2pi_lo: kLo,
+                    paramA: SIMD2(Float32(s.paramA.real), Float32(s.paramA.imag)),
+                    paramB: SIMD2(Float32(s.paramB.real), Float32(s.paramB.imag)),
+                    flags: s.flags,
+                    activeCols: UInt32(columns),
+                    xOffset: off,
+                    yOffset: off
+                )
+            }
+            return true
         }
-
-        let dDstF32 = dBuf.contents().assumingMemoryBound(to: Float32.self)
-        diagBase.withMemoryRebound(to: Float64.self, capacity: 2 * diagComplexCount) { diagF64 in
-            Float32.Copy(x: diagF64, inc: 1, y: dDstF32, inc: 1, length: 2 * diagComplexCount)
-        }
-
-        let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
-        let strideElems = UInt32(columns * count)
-        for b in 0..<batchCount {
-            let s = specs[b]
-            let kOver2Pi = s.wavenumber.real / (2.0 * .pi)
-            let kHi = Float32(kOver2Pi)
-            let kLo = Float32(kOver2Pi - Float64(kHi))
-            let off = UInt32(b) * strideElems
-            iDst[b] = BEMBatchItemGPU(
-                k_re: Float32(s.wavenumber.real),
-                k_im: Float32(s.wavenumber.imag),
-                k_over_2pi_hi: kHi,
-                k_over_2pi_lo: kLo,
-                paramA: SIMD2(Float32(s.paramA.real), Float32(s.paramA.imag)),
-                paramB: SIMD2(Float32(s.paramB.real), Float32(s.paramB.imag)),
-                flags: s.flags,
-                activeCols: UInt32(columns),
-                xOffset: off,
-                yOffset: off
-            )
-        }
-        return true
     }
 
     /// Execute a single `MTL4CommandBuffer` dispatching a 3D threadgroup grid `(groupsX, columns, batchCount)`
@@ -204,99 +204,98 @@ extension MetalBEM3DEngine {
                      y: UnsafeMutablePointer<Complex128>,
                      concurrentCPUWork: (() -> Void)? = nil) -> Bool {
         guard batchCount > 0, columns > 0, activeMask.count >= batchCount else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-
-        let stridePerBatch = columns * count
-        let total = batchCount * stridePerBatch
-        guard let (xBuf, yBuf, scratchRes, scratchF64) = ensureScratchBuffers(elements: total),
-              let (dBuf, hBuf, iBuf, batchRes) = ensureBatchBuffers(batchCount: batchCount) else {
-            return false
-        }
-
-        let xDstF32 = xBuf.contents().assumingMemoryBound(to: Float32.self)
-        let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
-        var anyActive = false
-        for b in 0..<batchCount {
-            if activeMask[b] {
-                anyActive = true
-                iDst[b].activeCols = UInt32(columns)
-                let base = b * stridePerBatch
-                x.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { srcF64 in
-                    Float32.Copy(x: srcF64, inc: 1, y: xDstF32.advanced(by: 2 * base), inc: 1, length: 2 * stridePerBatch)
-                }
-            } else {
-                iDst[b].activeCols = 0
+        return lock.withLock { _ in
+            let stridePerBatch = columns * count
+            let total = batchCount * stridePerBatch
+            guard let (xBuf, yBuf, scratchRes, scratchF64) = ensureScratchBuffers(elements: total),
+                  let (dBuf, hBuf, iBuf, batchRes) = ensureBatchBuffers(batchCount: batchCount) else {
+                return false
             }
-        }
-        if !anyActive { return true }
 
-        let pipeline = isDirect ? pipelines.directBatch : pipelines.indirectBatch
-        let tileSize = isDirect ? pipelines.tileSizeDirectBatch : pipelines.tileSizeIndirectBatch
-        let hdr = BEMBatchHeaderGPU(
-            count: UInt32(count),
-            maxNrhs: UInt32(columns),
-            batchCount: UInt32(batchCount),
-            tileSize: UInt32(tileSize),
-            includeDiag: includeDiag ? 1 : 0
-        )
-        hBuf.contents().storeBytes(of: hdr, as: BEMBatchHeaderGPU.self)
-
-        argTable.setAddress(elemBuffer.gpuAddress, index: 0)
-        argTable.setAddress(dBuf.gpuAddress, index: 1)
-        argTable.setAddress(xBuf.gpuAddress, index: 2)
-        argTable.setAddress(yBuf.gpuAddress, index: 3)
-        argTable.setAddress(hBuf.gpuAddress, index: 4)
-        argTable.setAddress(iBuf.gpuAddress, index: 5)
-
-        allocator.reset()
-        commandBuffer.beginCommandBuffer(allocator: allocator)
-        commandBuffer.useResidencySet(sceneResidencySet)
-        commandBuffer.useResidencySet(scratchRes)
-        commandBuffer.useResidencySet(batchRes)
-
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
-            commandBuffer.endCommandBuffer()
-            return false
-        }
-        enc.setComputePipelineState(pipeline)
-        enc.setArgumentTable(argTable)
-        enc.setThreadgroupMemoryLength(tileSize * MemoryLayout<BEMTile3PtGPU>.stride, index: 0)
-
-        let groupsX = (count + tileSize - 1) / tileSize
-        enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: groupsX, height: columns, depth: batchCount),
-                                 threadsPerThreadgroup: MTLSize(width: tileSize, height: 1, depth: 1))
-        enc.endEncoding()
-        commandBuffer.endCommandBuffer()
-
-        eventValue &+= 1
-        let targetVal = eventValue
-        runtime.withQueue { q in
-            q.commit([commandBuffer])
-            q.signalEvent(sharedEvent, value: targetVal)
-        }
-
-        concurrentCPUWork?()
-
-        guard sharedEvent.wait(untilSignaledValue: targetVal, timeoutMS: 30_000) else {
-            return false
-        }
-
-        let ySrcF32 = yBuf.contents().assumingMemoryBound(to: Float32.self)
-        let shouldAdd = accumulate || (concurrentCPUWork != nil)
-        for b in 0..<batchCount where activeMask[b] {
-            let base = b * stridePerBatch
-            let srcF32 = ySrcF32.advanced(by: 2 * base)
-            y.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { dstF64 in
-                if shouldAdd {
-                    let scratchBase = scratchF64.advanced(by: 2 * base)
-                    Float64.Copy(x: srcF32, inc: 1, y: scratchBase, inc: 1, length: 2 * stridePerBatch)
-                    vDSP_vaddD(dstF64, 1, scratchBase, 1, dstF64, 1, vDSP_Length(2 * stridePerBatch))
+            let xDstF32 = xBuf.contents().assumingMemoryBound(to: Float32.self)
+            let iDst = iBuf.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
+            var anyActive = false
+            for b in 0..<batchCount {
+                if activeMask[b] {
+                    anyActive = true
+                    iDst[b].activeCols = UInt32(columns)
+                    let base = b * stridePerBatch
+                    x.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { srcF64 in
+                        Float32.Copy(x: srcF64, inc: 1, y: xDstF32.advanced(by: 2 * base), inc: 1, length: 2 * stridePerBatch)
+                    }
                 } else {
-                    Float64.Copy(x: srcF32, inc: 1, y: dstF64, inc: 1, length: 2 * stridePerBatch)
+                    iDst[b].activeCols = 0
                 }
             }
+            if !anyActive { return true }
+
+            let pipeline = isDirect ? pipelines.directBatch : pipelines.indirectBatch
+            let tileSize = isDirect ? pipelines.tileSizeDirectBatch : pipelines.tileSizeIndirectBatch
+            let hdr = BEMBatchHeaderGPU(
+                count: UInt32(count),
+                maxNrhs: UInt32(columns),
+                batchCount: UInt32(batchCount),
+                tileSize: UInt32(tileSize),
+                includeDiag: includeDiag ? 1 : 0
+            )
+            hBuf.contents().storeBytes(of: hdr, as: BEMBatchHeaderGPU.self)
+
+            argTable.setAddress(elemBuffer.gpuAddress, index: 0)
+            argTable.setAddress(dBuf.gpuAddress, index: 1)
+            argTable.setAddress(xBuf.gpuAddress, index: 2)
+            argTable.setAddress(yBuf.gpuAddress, index: 3)
+            argTable.setAddress(hBuf.gpuAddress, index: 4)
+            argTable.setAddress(iBuf.gpuAddress, index: 5)
+
+            allocator.reset()
+            commandBuffer.beginCommandBuffer(allocator: allocator)
+            commandBuffer.useResidencySet(sceneResidencySet)
+            commandBuffer.useResidencySet(scratchRes)
+            commandBuffer.useResidencySet(batchRes)
+
+            guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+                commandBuffer.endCommandBuffer()
+                return false
+            }
+            enc.setComputePipelineState(pipeline)
+            enc.setArgumentTable(argTable)
+            enc.setThreadgroupMemoryLength(tileSize * MemoryLayout<BEMTile3PtGPU>.stride, index: 0)
+
+            let groupsX = (count + tileSize - 1) / tileSize
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: groupsX, height: columns, depth: batchCount),
+                                     threadsPerThreadgroup: MTLSize(width: tileSize, height: 1, depth: 1))
+            enc.endEncoding()
+            commandBuffer.endCommandBuffer()
+
+            eventValue &+= 1
+            let targetVal = eventValue
+            runtime.withQueue { q in
+                q.commit([commandBuffer])
+                q.signalEvent(sharedEvent, value: targetVal)
+            }
+
+            concurrentCPUWork?()
+
+            guard sharedEvent.wait(untilSignaledValue: targetVal, timeoutMS: 30_000) else {
+                return false
+            }
+
+            let ySrcF32 = yBuf.contents().assumingMemoryBound(to: Float32.self)
+            let shouldAdd = accumulate || (concurrentCPUWork != nil)
+            for b in 0..<batchCount where activeMask[b] {
+                let base = b * stridePerBatch
+                let srcF32 = ySrcF32.advanced(by: 2 * base)
+                y.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { dstF64 in
+                    if shouldAdd {
+                        let scratchBase = scratchF64.advanced(by: 2 * base)
+                        Float64.Copy(x: srcF32, inc: 1, y: scratchBase, inc: 1, length: 2 * stridePerBatch)
+                        vDSP_vaddD(dstF64, 1, scratchBase, 1, dstF64, 1, vDSP_Length(2 * stridePerBatch))
+                    } else {
+                        Float64.Copy(x: srcF32, inc: 1, y: dstF64, inc: 1, length: 2 * stridePerBatch)
+                    }
+                }
+            }
+            return true
         }
-        return true
     }
 }

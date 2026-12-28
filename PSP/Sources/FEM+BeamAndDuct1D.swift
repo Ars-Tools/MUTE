@@ -7,17 +7,16 @@
 import Accelerate
 import Darwin
 import Foundation
+import Synchronization
 
 // MARK: - Internal Shared FEM Assembly & Aligned Allocation Helpers
 
 @usableFromInline
-internal let femSparseEigsLock = NSLock()
+internal let femSparseEigsLock = Mutex<Void>(())
 
 @inline(__always)
 internal func femWithSparseEigsLock<R>(_ body: () -> R) -> R {
-	femSparseEigsLock.lock()
-	defer { femSparseEigsLock.unlock() }
-	return body()
+	femSparseEigsLock.withLock { _ in body() }
 }
 
 @inline(__always)

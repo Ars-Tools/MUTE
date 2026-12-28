@@ -46,6 +46,9 @@ void psp_ga_fdn_render_ir(PSPGAFDNState *state,
                           double *output,
                           int32_t frames);
 
+/* Apply the unitary feedback mixing operator (`n` in {4, 8, 16}; Hadamard when `use_hadamard`, else Householder). */
+void psp_ga_fdn_mix_vector(double *v, int32_t n, bool use_hadamard);
+
 /* ========================================================================= *
  *  Lock-Free Double/Quad-Buffered Z-Emitter x M-Receiver MIMO Room Engine
  *  (Shelf-Filtered Cubic-Lagrange Early Reflections + Decorrelated 16-Line FDN)
@@ -89,6 +92,9 @@ PSPGAMIMORoom *psp_ga_mimo_create(double sample_rate,
 
 void psp_ga_mimo_destroy(PSPGAMIMORoom *room);
 void psp_ga_mimo_reset(PSPGAMIMORoom *room);
+
+/// Maximum safe delay length in samples (`capacity - 8`, `>= 1`) supported by `room`.
+int32_t psp_ga_mimo_max_delay_samples(const PSPGAMIMORoom *room);
 
 /// Non-RT thread: stage a new scene (early shelf-filtered taps + MIMO FDN config) into a free slot
 /// and atomically publish it for clickless audio-thread crossfade on the next render call.

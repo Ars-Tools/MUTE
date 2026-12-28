@@ -10,6 +10,7 @@ import Dispatch
 import Foundation
 import Metal
 import Numerics
+import Synchronization
 import simd
 
 extension BEM.PreparedBoundary3D {
@@ -274,9 +275,7 @@ extension BEM.PreparedBoundary3D {
             return nil
         }
 
-        sweepLock.lock()
-        defer { sweepLock.unlock() }
-        if let existing = sweepMetalEngine, existing.count == n {
+        if let existing = sweepMetalEngine.withLock({ $0 }), existing.count == n {
             return existing
         }
         let dummyDiag = Array<Complex128>(repeating: .zero, count: n)
@@ -288,8 +287,11 @@ extension BEM.PreparedBoundary3D {
                                        on: solverTemplate.metalCommandQueue,
                                        serializer: solverTemplate.metalQueueSerializer,
                                        with: solverTemplate.metalCompiler)
-        sweepMetalEngine = created
-        return created
+        return sweepMetalEngine.withLock { slot in
+            if let raced = slot, raced.count == n { return raced }
+            slot = created
+            return created
+        }
     }
 
     private static func populateWavenumberState(
@@ -390,15 +392,11 @@ extension BEM.PreparedBoundary3D {
             let resultsBox = UnsafeMutableBufferPointer<RawSweepResult?>.allocate(capacity: numK)
             resultsBox.initialize(repeating: nil)
             defer { resultsBox.deinitialize(); resultsBox.deallocate() }
-            let errLock = NSLock()
-            nonisolated(unsafe) var firstErr: (any Swift.Error)? = nil
+            let firstErr = Mutex<(any Swift.Error)?>(nil)
             nonisolated(unsafe) let boxPtr = resultsBox.baseAddress!
 
             DispatchQueue.concurrentPerform(iterations: numK) { kIdx in
-                errLock.lock()
-                let failed = (firstErr != nil)
-                errLock.unlock()
-                if failed { return }
+                if firstErr.withLock({ $0 != nil }) { return }
                 do {
                     let k = wavenumbers[kIdx]
                     var elems = baseElements
@@ -436,12 +434,10 @@ extension BEM.PreparedBoundary3D {
                     }
                     boxPtr[kIdx] = RawSweepResult(unknowns: u, params: params)
                 } catch {
-                    errLock.lock()
-                    if firstErr == nil { firstErr = error }
-                    errLock.unlock()
+                    firstErr.withLock { if $0 == nil { $0 = error } }
                 }
             }
-            if let err = firstErr { throw err }
+            if let err = firstErr.withLock({ $0 }) { throw err }
             return (0..<numK).map { resultsBox[$0]! }
         }
 
@@ -463,15 +459,11 @@ extension BEM.PreparedBoundary3D {
             let outBox = UnsafeMutableBufferPointer<RawSweepResult?>.allocate(capacity: numK)
             outBox.initialize(repeating: nil)
             defer { outBox.deinitialize(); outBox.deallocate() }
-            let errLock = NSLock()
-            nonisolated(unsafe) var firstErr: (any Swift.Error)? = nil
+            let firstErr = Mutex<(any Swift.Error)?>(nil)
             nonisolated(unsafe) let outPtr = outBox.baseAddress!
 
             DispatchQueue.concurrentPerform(iterations: numK) { kIdx in
-                errLock.lock()
-                let failed = (firstErr != nil)
-                errLock.unlock()
-                if failed { return }
+                if firstErr.withLock({ $0 != nil }) { return }
                 do {
                     let k = wavenumbers[kIdx]
                     var elems = baseElements
@@ -523,12 +515,10 @@ extension BEM.PreparedBoundary3D {
                     }
                     outPtr[kIdx] = RawSweepResult(unknowns: u, params: params)
                 } catch {
-                    errLock.lock()
-                    if firstErr == nil { firstErr = error }
-                    errLock.unlock()
+                    firstErr.withLock { if $0 == nil { $0 = error } }
                 }
             }
-            if let err = firstErr { throw err }
+            if let err = firstErr.withLock({ $0 }) { throw err }
             return (0..<numK).map { outBox[$0]! }
         }
 

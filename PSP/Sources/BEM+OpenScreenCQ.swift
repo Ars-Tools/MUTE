@@ -12,6 +12,7 @@ import DSP
 import Foundation
 import Metal
 import Numerics
+import Synchronization
 import simd
 
 extension BEM {
@@ -163,8 +164,7 @@ extension BEM {
         private var indirectInstance: BEM.Indirect3D<Solver>?
         private var directInstance: BEM.Direct3D<Solver>?
         internal let solverTemplate: Solver
-        internal let sweepLock = NSLock()
-        internal var sweepMetalEngine: MetalBEM3DEngine?
+        internal let sweepMetalEngine = Mutex<MetalBEM3DEngine?>(nil)
 
         public init(mesh: Geometry3D.Mesh, solver: Solver) {
             self.mesh = mesh
