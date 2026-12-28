@@ -17,9 +17,13 @@ extension Solver {
 //        @usableFromInline let rowIndex: Array<Int32>
 //        @usableFromInline let valArray: Array<Complex128>
         @usableFromInline let factor: SparseOpaqueFactorization_Complex_Double
+        @usableFromInline
+        init(factor: SparseOpaqueFactorization_Complex_Double) {
+            self.factor = factor
+        }
         @inlinable
-        init(matrix: SparseMatrix_Complex_Double) {
-            factor = SparseFactor(SparseFactorizationLDLTTPP, matrix)
+        convenience init(matrix: SparseMatrix_Complex_Double) {
+            self.init(factor: SparseFactor(SparseFactorizationLDLTTPP, matrix))
         }
         @inlinable
         deinit {
@@ -37,12 +41,22 @@ extension Solver.LDLT {
             }
             $0.0.append($0.1.count)
         } as (Array<Int>, Array<Int32>, Array<Complex128>)
-        self.init(matrix: .init(structure: .init(rows: colStart.count &- 1,
-                                                 cols: colStart.count &- 1,
-                                                 colStart: colStart,
-                                                 rowIndex: rowIndex,
-                                                 attributes: .init(transpose: false, triangle: SparseUpperTriangle, kind: SparseHermitian, conjugate_transpose: false, _reserved: 0, _allocatedBySparse: false)),
-                                data: valArray))
+        let fac = colStart.withUnsafeBufferPointer { cs in
+            rowIndex.withUnsafeBufferPointer { ri in
+                valArray.withUnsafeBufferPointer { va in
+                    SparseFactor(
+                        SparseFactorizationLDLTTPP,
+                        .init(structure: .init(rows: colStart.count &- 1,
+                                               cols: colStart.count &- 1,
+                                               colStart: cs.baseAddress.unsafelyUnwrapped,
+                                               rowIndex: ri.baseAddress.unsafelyUnwrapped,
+                                               attributes: .init(transpose: false, triangle: SparseUpperTriangle, kind: SparseHermitian, conjugate_transpose: false, _reserved: 0, _allocatedBySparse: false)),
+                              data: va.baseAddress.unsafelyUnwrapped)
+                    )
+                }
+            }
+        }
+        self.init(factor: fac)
     }
     @inlinable
     convenience init(count: Int, matrix: some Sequence<(SIMD2<some BinaryInteger>, Complex128)>) {
@@ -58,15 +72,19 @@ extension Solver.LDLT {
             $0.1.append(.init($1.0.y))
             $0.2.append(.init($1.1))
         } as (Array<Int32>, Array<Int32>, Array<Complex128>)
-        let matrix = val.withUnsafeBufferPointer {
-            SparseConvertFromCoordinate(.init(count),
-                                        .init(count),
-                                        $0.count,
-                                        1,
-                                        .init(transpose: false, triangle: SparseLowerTriangle, kind: SparseHermitian, conjugate_transpose: false, _reserved: 0, _allocatedBySparse: false),
-                                        row,
-                                        col,
-                                        .init($0.baseAddress.unsafelyUnwrapped))
+        let matrix = row.withUnsafeBufferPointer { rBuf in
+            col.withUnsafeBufferPointer { cBuf in
+                val.withUnsafeBufferPointer { vBuf in
+                    SparseConvertFromCoordinate(.init(count),
+                                                .init(count),
+                                                vBuf.count,
+                                                1,
+                                                .init(transpose: false, triangle: SparseLowerTriangle, kind: SparseHermitian, conjugate_transpose: false, _reserved: 0, _allocatedBySparse: false),
+                                                rBuf.baseAddress.unsafelyUnwrapped,
+                                                cBuf.baseAddress.unsafelyUnwrapped,
+                                                .init(vBuf.baseAddress.unsafelyUnwrapped))
+                }
+            }
         } as SparseMatrix_Complex_Double
         defer {
             SparseCleanup(matrix)

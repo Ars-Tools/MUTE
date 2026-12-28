@@ -191,6 +191,7 @@ final class MetalBEM3DEngine: @unchecked Sendable {
     internal var batchItemsBuffer: (any MTLBuffer)?
     internal var batchResidencySet: (any MTLResidencySet)?
     internal var batchCapacity: Int = 0
+    internal var asyncBatchSlots: Array<BatchPipelineSlot?> = [nil, nil]
 
     let activeTileSize: Int
 
@@ -264,7 +265,7 @@ final class MetalBEM3DEngine: @unchecked Sendable {
               let pBuf = device.makeBuffer(length: MemoryLayout<BEMParamsGPU>.stride, options: .storageModeShared),
               let sceneRes = try? rt.makeResidencySet(allocations: [buf, dBuf, pBuf],
                                                       label: "MUTE.PSP.BEM.3D.Scene",
-                                                      attachToQueue: true) else {
+                                                      attachToQueue: false) else {
             return nil
         }
 
@@ -280,8 +281,10 @@ final class MetalBEM3DEngine: @unchecked Sendable {
         if let yConvertScratch {
             Darwin.free(yConvertScratch)
         }
-        runtime.withQueue { q in
-            q.removeResidencySet(sceneResidencySet)
+        for slot in asyncBatchSlots {
+            if let scratch = slot?.yConvertScratch {
+                Darwin.free(scratch)
+            }
         }
     }
 

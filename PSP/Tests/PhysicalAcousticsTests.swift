@@ -10,6 +10,7 @@
 import Accelerate
 import Acoustica
 import Foundation
+import Numerics
 import Testing
 import simd
 @testable import PSP
@@ -305,5 +306,164 @@ struct PhysicalAcousticsTests {
         plate.stepBlock(pinForces: pinForces, zoneVolumeAccelerations: &zoneAcc, frameCount: 64)
         conv.processBlock(zoneVolumeAccelerations: zoneAcc, outputPlanar: &micOut, channelCount: 2, stride: 64, frameCount: 64)
         #expect(micOut.allSatisfy { $0.isFinite } && micOut.contains(where: { abs($0) > 0.0 }))
+    }
+
+    @Test("Metal 4 2-Slot Asynchronously Pipelined Batched GMRES: < 1e-11 Single-Slot Parity, CPU Reference & CQ Sweep Timing")
+    func metal4TwoSlotPipelinedBatchedGMRESParityAndSpeedup() throws {
+        let fs = 48_000.0
+        let firLen = 1024 // 513 FFT bins (512 active CQ wavenumbers)
+        let c0 = 343.0
+        let rho0 = 1.204
+
+        func makePanelGrid(nx: Int, ny: Int, angleDeg: Double = 38.0) -> [BEM.OpenScreenPanel3D] {
+            let wx = 1.48, ly = 1.22, hingeZ = 0.98
+            let rad = angleDeg * .pi / 180.0
+            let sinT = sin(rad), cosT = cos(rad)
+            let tx = SIMD3<Double>(cosT, 0.0, sinT)
+            let ty = SIMD3<Double>(0.0, 1.0, 0.0)
+            let n  = SIMD3<Double>(-sinT, 0.0, cosT)
+            let ax = wx / Double(nx)
+            let ay = ly / Double(ny)
+            var out: [BEM.OpenScreenPanel3D] = []
+            out.reserveCapacity(nx * ny)
+            for iy in 0..<ny {
+                let v = (Double(iy) + 0.5) * ay
+                for ix in 0..<nx {
+                    let u = (Double(ix) + 0.5) * ax
+                    out.append(BEM.OpenScreenPanel3D(
+                        center: SIMD3(u * cosT, v, hingeZ + u * sinT),
+                        tangentX: tx, tangentY: ty, normal: n,
+                        spanX: ax, spanY: ay,
+                        compliance: rho0 / 18.0, innerGate: 1.0
+                    ))
+                }
+            }
+            return out
+        }
+
+        let sources: [SIMD3<Double>] = [
+            SIMD3(0.42, 0.32, 0.80),
+            SIMD3(0.76, 0.45, 0.80),
+            SIMD3(0.55, 0.84, 0.80),
+            SIMD3(1.05, 0.72, 0.80),
+        ]
+        let receivers: [SIMD3<Double>] = [
+            SIMD3(1.85, 0.52, 1.28),
+            SIMD3(2.05, 0.88, 1.36),
+        ]
+
+        func complexRelL2(_ a: [DSPDoubleComplex], _ b: [DSPDoubleComplex]) -> Double {
+            var num = 0.0, den = 0.0
+            for i in a.indices {
+                let dr = a[i].real - b[i].real
+                let di = a[i].imag - b[i].imag
+                num += dr * dr + di * di
+                den += b[i].real * b[i].real + b[i].imag * b[i].imag
+            }
+            return (num / max(den, 1e-30)).squareRoot()
+        }
+
+        var cfg = PSPOpenScreenCQConfig(
+            sample_rate_hz: fs,
+            fir_length: Int32(firLen),
+            speed_of_sound_m_s: c0,
+            air_density_kg_m3: rho0,
+            advance_seconds: -1.0,
+            laplace_damping_s_inv: 0.0,
+            max_frequency_hz: 0.0,
+            baffle_cutoff_rad_s: c0 / (0.40 * 0.36),
+            enclosure_closed_weight: 0.0,
+            enclosure_cutoff_rad_s: 0.0,
+            enclosure_lp_scale: 0.52
+        )
+
+        for (firBinsLabel, testFIRLen) in [("257-bin", 512), ("513-bin", 1024)] {
+            cfg.fir_length = Int32(testFIRLen)
+            for (label, nx, ny) in [("30-panel", 6, 5), ("96-panel", 12, 8)] {
+                let panels = makePanelGrid(nx: nx, ny: ny)
+                let cPanels = panels.map(\.cPanel)
+                let planOpt = cPanels.withUnsafeBufferPointer { panBuf in
+                    sources.withUnsafeBufferPointer { srcBuf in
+                        receivers.withUnsafeBufferPointer { recBuf in
+                            psp_open_screen_cq_plan_create(
+                                &cfg,
+                                panBuf.baseAddress, Int32(cPanels.count),
+                                srcBuf.baseAddress!, Int32(sources.count),
+                                recBuf.baseAddress!, Int32(receivers.count),
+                                nil
+                            )
+                        }
+                    }
+                }
+                let plan = try #require(planOpt)
+                defer { psp_open_screen_cq_plan_destroy(plan) }
+
+                let gmresCfg = BEM.GMRES(tolerance: .infinity, rtol: 1e-6)
+                guard let eng1 = MetalOpenScreenCQEngine(plan: plan, maxBatchBins: 64, slotCount: 1,
+                                                         on: nil, serializer: nil, with: nil),
+                      let eng2 = MetalOpenScreenCQEngine(plan: plan, maxBatchBins: 64, slotCount: 2,
+                                                         on: nil, serializer: nil, with: nil) else {
+                    return
+                }
+
+                // Warmup PSO / GPU clocks & verify exact (< 1e-11) numerical parity between 2-slot and 1-slot
+                let mu1 = try #require(eng1.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg))
+                let mu2 = try #require(eng2.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg))
+
+                let relErr = complexRelL2(mu2, mu1)
+                #expect(relErr < 1e-11, "\(firBinsLabel) \(label) 2-slot vs 1-slot relErr=\(relErr) >= 1e-11")
+
+                // Verify against exact fp64 residual certificate on interior + Nyquist-adjacent bins
+                let nAct = Int(psp_open_screen_cq_plan_active_bin_count(plan))
+                let strideBin = sources.count * panels.count
+                for checkBin in [0, nAct / 2, nAct - 1] {
+                    let cert = mu2.withUnsafeBufferPointer { buf in
+                        psp_open_screen_cq_plan_verify_bin_residual(plan, Int32(checkBin), buf.baseAddress!.advanced(by: checkBin * strideBin))
+                    }
+                    #expect(cert < 1e-5, "\(firBinsLabel) \(label) bin \(checkBin) fp64 residual=\(cert) >= 1e-5")
+                }
+
+                let trials = 5
+                let tStart1 = ContinuousClock.now
+                for _ in 0..<trials {
+                    _ = eng1.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg)
+                }
+                let dt1 = (ContinuousClock.now - tStart1) / trials
+
+                let tStart2 = ContinuousClock.now
+                for _ in 0..<trials {
+                    _ = eng2.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg)
+                }
+                let dt2 = (ContinuousClock.now - tStart2) / trials
+
+                print("OpenScreenCQ \(firBinsLabel) × \(label) × 4 zones: 1-slot=\(dt1) -> 2-slot=\(dt2) | relErr=\(relErr)")
+            }
+        }
+
+        // Also verify 2-slot pipelined `PreparedBoundary3D.solveIndirectSweep` (< 1e-11 parity vs 1-slot batch)
+        let sphere = Geometry3D.Mesh.sphere(radius: 0.40, subdivisions: 2, equalArea: true) // 320 tris
+        let sweepKs: [Complex128] = (0..<32).map { i in
+            Complex128(real: 0.5 + 0.18 * Double(i), imag: 0.25)
+        }
+        let sweepSrcs = [SIMD3<Double>(0.0, 0.0, 1.4), SIMD3<Double>(1.1, -0.4, 0.3)]
+        let indOpts = BEM.IndirectOptions(formulation: .combined, normalOrientation: .intoDomain)
+
+        let prepGPU1 = BEM.PreparedBoundary3D(mesh: sphere, solver: .metal(rtol: 1e-7))
+        let prepGPU2 = BEM.PreparedBoundary3D(mesh: sphere, solver: .metal(rtol: 1e-7))
+        // `batchSize: 32` uses 1 slot (1 chunk of 32); `batchSize: 16` uses 2 pipelined slots (2 chunks of 16)
+        let sols1Slot = try prepGPU1.solveIndirectSweep(wavenumbers: sweepKs, sources: sweepSrcs,
+                                                        condition: .rigid, options: indOpts, batchSize: 32)
+        let sols2Slot = try prepGPU2.solveIndirectSweep(wavenumbers: sweepKs, sources: sweepSrcs,
+                                                        condition: .rigid, options: indOpts, batchSize: 16)
+        for idx in 0..<sweepKs.count {
+            var num = 0.0, den = 0.0
+            for j in sols1Slot[idx].density.indices {
+                let d = sols2Slot[idx].density[j] - sols1Slot[idx].density[j]
+                num += d.magnitudeSquared
+                den += sols1Slot[idx].density[j].magnitudeSquared
+            }
+            let rel = (num / max(den, 1e-30)).squareRoot()
+            #expect(rel < 1e-11, "PreparedBoundary3D 2-slot vs 1-slot bin \(idx) relErr=\(rel) >= 1e-11")
+        }
     }
 }

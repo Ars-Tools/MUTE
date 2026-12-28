@@ -13,6 +13,26 @@ import Numerics
 import Synchronization
 import simd
 
+private final class SweepSlotState3D {
+    var start: Int = 0
+    var bCount: Int = 0
+    var active: Bool = false
+    var ticket: UInt64 = 0
+    var anyActive: Bool = false
+    var nearDone: Bool = false
+    var currentReq: BatchedGMRES3D.MatvecRequest?
+    var batchElems: Array<Array<PSPDirectBEMElement3D>> = []
+    var batchParams: Array<PSPDirectBEMParams> = []
+    var batchAnsatz: Array<PSPIndirectBEMAnsatz> = []
+    var batchDiags: Array<Complex128> = []
+    var batchInvDiags: Array<Complex128> = []
+    var batchRHS: Array<Complex128> = []
+    var cachedRadiiSq: Array<Float32> = []
+    var nearRows: Array<Int> = []
+    var nearCols: Array<Int32> = []
+    let gmres = BatchedGMRES3D.Workspace()
+}
+
 extension BEM.PreparedBoundary3D {
     private enum SweepRHSKind {
         case custom(rhsCount: Int, allRHS: Array<Complex128>)
@@ -522,137 +542,65 @@ extension BEM.PreparedBoundary3D {
             return (0..<numK).map { outBox[$0]! }
         }
 
-        // Metal 4 3D-Grid Batched GPU + Concurrent Multi-Core CPU CSR Near-Field Path
-        var results = Array<RawSweepResult>()
-        results.reserveCapacity(numK)
-        var cachedRadiiSq: Array<Float32> = []
-        var cachedNearRows: Array<Int> = []
-        var cachedNearCols: Array<Int32> = []
+        // Metal 4 2-Slot Asynchronously Pipelined 3D-Grid Batched GPU + Concurrent Multi-Core CPU CSR Near-Field Path
+        let numChunks = (numK + batchSize - 1) / batchSize
+        let numSlots = min(2, max(1, numChunks))
+        let slotStates = (0..<numSlots).map { _ in SweepSlotState3D() }
+        var resultsBox = Array<RawSweepResult?>(repeating: nil, count: numK)
+        var nextStart = 0
 
-        var start = 0
-        while start < numK {
-            let bCount = min(batchSize, numK - start)
-            var batchElems = Array<Array<PSPDirectBEMElement3D>>(repeating: baseElements, count: bCount)
-            var batchParams = Array<PSPDirectBEMParams>(repeating: baseParams, count: bCount)
-            var batchAnsatz = Array<PSPIndirectBEMAnsatz>(repeating: PSPIndirectBEMAnsatz(
-                c_V: PSPDirectBEMComplex(re: 0, im: 0),
-                c_K: PSPDirectBEMComplex(re: 0, im: 0)
-            ), count: bCount)
-            var batchDiags = Array<Complex128>(repeating: .zero, count: bCount * n)
-            var batchInvDiags = Array<Complex128>(repeating: .zero, count: bCount * n)
-            var batchRHS = Array<Complex128>(repeating: .zero, count: bCount * strideK)
-            var specs = Array<MetalBEM3DEngine.BatchSpec>(repeating: .init(wavenumber: .zero, paramA: .zero, paramB: .zero, flags: 0),
-                                                          count: bCount)
-
-            nonisolated(unsafe) let elemsPtr = batchElems.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let paramsPtr = batchParams.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let ansatzPtr = batchAnsatz.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let diagsPtr = batchDiags.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let invDiagsPtr = batchInvDiags.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let rhsPtr = batchRHS.withUnsafeMutableBufferPointer { $0.baseAddress! }
-            nonisolated(unsafe) let specsPtr = specs.withUnsafeMutableBufferPointer { $0.baseAddress! }
-
-            let startSnap = start
-            DispatchQueue.concurrentPerform(iterations: bCount) { b in
-                let kIdx = startSnap + b
-                specsPtr[b] = Self.populateWavenumberState(
-                    isDirect: isDirect, k: wavenumbers[kIdx], kIdx: kIdx,
-                    directOptions: directOptions, indirectOptions: indirectOptions, rhsSource: rhsSource,
-                    elements: &elemsPtr[b], params: &paramsPtr[b], ansatz: &ansatzPtr[b],
-                    diagOut: diagsPtr.advanced(by: b * n),
-                    invDiagOut: invDiagsPtr.advanced(by: b * n),
-                    rhsOut: rhsPtr.advanced(by: b * strideK)
-                )
+        defer {
+            for st in slotStates where st.ticket > 0 {
+                engine.waitForTicket(st.ticket)
             }
+        }
 
-            var maxKIdx = 0
-            var maxKMagSq = -1.0
-            for b in 0..<bCount {
-                let m2 = wavenumbers[start + b].magnitudeSquared
-                if m2 > maxKMagSq { maxKMagSq = m2; maxKIdx = b }
+        func storeSlotResults(_ st: SweepSlotState3D) {
+            let solPtr = st.gmres.solutionPointer
+            for b in 0..<st.bCount {
+                let slice = Array(UnsafeBufferPointer(start: solPtr.advanced(by: b * strideK), count: strideK))
+                resultsBox[st.start + b] = RawSweepResult(unknowns: slice, params: st.batchParams[b])
             }
+        }
 
-            var sharedRadiiSq = Array<Float32>(repeating: -1.0, count: n)
-            if !standalone {
-                for j in 0..<n { sharedRadiiSq[j] = batchElems[maxKIdx][j].r_hybrid_sq_f32 }
-                for b in 0..<bCount {
-                    for j in 0..<n { batchElems[b][j].r_hybrid_sq_f32 = sharedRadiiSq[j] }
-                }
-                if sharedRadiiSq != cachedRadiiSq {
-                    let csr = buildNearCSR3D(elements: batchElems[maxKIdx], params: batchParams[maxKIdx])
-                    cachedRadiiSq = sharedRadiiSq
-                    cachedNearRows = csr.rows
-                    cachedNearCols = csr.cols
-                }
-            }
-
-            let prepOK = sharedRadiiSq.withUnsafeBufferPointer { rSqBuf in
-                batchDiags.withUnsafeBufferPointer { dBuf in
-                    engine.prepareBatch(sharedHybridRadiiSq: standalone ? nil : rSqBuf,
-                                        standaloneAllPairs: standalone,
-                                        diagonals: dBuf, specs: specs, columns: rhsCount)
-                }
-            }
-            guard prepOK else { throw BEM.Error.internalError }
-
-            let nearRows = cachedNearRows
-            let nearCols = cachedNearCols
-            let elemsSnap = batchElems
-            let paramsSnap = batchParams
-            let ansatzSnap = batchAnsatz
-            let diagsSnap = batchDiags
-
-            let batchUnknowns = try batchInvDiags.withUnsafeBufferPointer { invBuf in
-                try batchRHS.withUnsafeBufferPointer { rBuf in
-                    try BatchedGMRES3D.solveBatch(
-                        count: n, batchCount: bCount, rhsCount: rhsCount, config: gmresConfig,
-                        inverseDiagonals: invBuf, rhs: rBuf
-                    ) { activeMask, xPtr, yPtr in
-                        if standalone {
-                            _ = engine.matvecBatch(isDirect: isDirect, includeDiag: true, accumulate: false,
-                                                   batchCount: bCount, columns: rhsCount, activeMask: activeMask,
-                                                   x: xPtr, y: yPtr)
-                        } else {
-                            let activeIndices = (0..<bCount).filter { activeMask[$0] }
-                            _ = engine.matvecBatch(isDirect: isDirect, includeDiag: false, accumulate: false,
-                                                   batchCount: bCount, columns: rhsCount, activeMask: activeMask,
-                                                   x: xPtr, y: yPtr) {
-                                // Each `psp_*_matvec_near_csr` already parallelizes internally across CPU cores via `dispatch_apply_f`,
-                                // avoiding nested GCD thread-pool contention while overlapping GPU far-field execution.
-                                for b in activeIndices {
-                                    let base = b * strideK
-                                    elemsSnap[b].withUnsafeBufferPointer { elBuf in
-                                        diagsSnap.withUnsafeBufferPointer { allDBuf in
-                                            nearRows.withUnsafeBufferPointer { rStarts in
-                                                nearCols.withUnsafeBufferPointer { cInds in
-                                                    allDBuf.baseAddress.unsafelyUnwrapped.advanced(by: b * n).withMemoryRebound(
-                                                        to: PSPDirectBEMComplex.self, capacity: n
-                                                    ) { dPtr in
-                                                        xPtr.advanced(by: base).withMemoryRebound(
-                                                            to: PSPDirectBEMComplex.self, capacity: strideK
-                                                        ) { xSub in
-                                                            yPtr.advanced(by: base).withMemoryRebound(
-                                                                to: PSPDirectBEMComplex.self, capacity: strideK
-                                                            ) { ySub in
-                                                                var p = paramsSnap[b]
-                                                                if isDirect {
-                                                                    psp_direct_bem_3d_matvec_near_csr(
-                                                                        elBuf.baseAddress.unsafelyUnwrapped, dPtr, n, &p,
-                                                                        rStarts.baseAddress.unsafelyUnwrapped, cInds.baseAddress,
-                                                                        false, rhsCount, xSub, n, ySub, n
-                                                                    )
-                                                                } else {
-                                                                    var a = ansatzSnap[b]
-                                                                    psp_indirect_bem_3d_matvec_near_csr(
-                                                                        elBuf.baseAddress.unsafelyUnwrapped, dPtr, n, &p, &a,
-                                                                        rStarts.baseAddress.unsafelyUnwrapped, cInds.baseAddress,
-                                                                        false, rhsCount, xSub, n, ySub, n
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
+        func computeSlotNearCSR(_ st: SweepSlotState3D) {
+            guard !standalone, !st.nearDone, let req = st.currentReq else { return }
+            st.nearDone = true
+            guard st.anyActive else { return }
+            let mask = req.activeBatchMask
+            let xPtr = req.input
+            let yPtr = req.output
+            // Each `psp_*_matvec_near_csr` parallelizes internally across CPU cores via `dispatch_apply_f`,
+            // overlapping CPU fp64 near-field assembly/evaluation with in-flight GPU far-field execution.
+            for b in 0..<st.bCount where mask[b] {
+                let base = b * strideK
+                st.batchElems[b].withUnsafeBufferPointer { elBuf in
+                    st.batchDiags.withUnsafeBufferPointer { allDBuf in
+                        st.nearRows.withUnsafeBufferPointer { rStarts in
+                            st.nearCols.withUnsafeBufferPointer { cInds in
+                                allDBuf.baseAddress.unsafelyUnwrapped.advanced(by: b * n).withMemoryRebound(
+                                    to: PSPDirectBEMComplex.self, capacity: n
+                                ) { dPtr in
+                                    xPtr.advanced(by: base).withMemoryRebound(
+                                        to: PSPDirectBEMComplex.self, capacity: strideK
+                                    ) { xSub in
+                                        yPtr.advanced(by: base).withMemoryRebound(
+                                            to: PSPDirectBEMComplex.self, capacity: strideK
+                                        ) { ySub in
+                                            var p = st.batchParams[b]
+                                            if isDirect {
+                                                psp_direct_bem_3d_matvec_near_csr(
+                                                    elBuf.baseAddress.unsafelyUnwrapped, dPtr, n, &p,
+                                                    rStarts.baseAddress.unsafelyUnwrapped, cInds.baseAddress,
+                                                    false, rhsCount, xSub, n, ySub, n
+                                                )
+                                            } else {
+                                                var a = st.batchAnsatz[b]
+                                                psp_indirect_bem_3d_matvec_near_csr(
+                                                    elBuf.baseAddress.unsafelyUnwrapped, dPtr, n, &p, &a,
+                                                    rStarts.baseAddress.unsafelyUnwrapped, cInds.baseAddress,
+                                                    false, rhsCount, xSub, n, ySub, n
+                                                )
                                             }
                                         }
                                     }
@@ -662,14 +610,170 @@ extension BEM.PreparedBoundary3D {
                     }
                 }
             }
-
-            for b in 0..<bCount {
-                let slice = Array(batchUnknowns[(b * strideK)..<((b + 1) * strideK)])
-                results.append(RawSweepResult(unknowns: slice, params: batchParams[b]))
-            }
-            start += bCount
         }
-        return results
+
+        func submitSlot(_ slotIdx: Int, _ st: SweepSlotState3D, req: BatchedGMRES3D.MatvecRequest) throws {
+            guard let sub = engine.submitBatchSlot(
+                slotIdx,
+                isDirect: isDirect,
+                includeDiag: standalone,
+                batchCount: st.bCount,
+                columns: rhsCount,
+                activeMask: req.activeBatchMask,
+                x: req.input
+            ) else {
+                throw BEM.Error.internalError
+            }
+            st.ticket = sub.ticket
+            st.anyActive = sub.anyActive
+            st.currentReq = req
+            st.nearDone = standalone
+        }
+
+        func launchNextChunk(_ slotIdx: Int) throws {
+            let st = slotStates[slotIdx]
+            while nextStart < numK {
+                let start = nextStart
+                let bCount = min(batchSize, numK - start)
+                nextStart += bCount
+
+                st.start = start
+                st.bCount = bCount
+                st.batchElems = Array<Array<PSPDirectBEMElement3D>>(repeating: baseElements, count: bCount)
+                st.batchParams = Array<PSPDirectBEMParams>(repeating: baseParams, count: bCount)
+                st.batchAnsatz = Array<PSPIndirectBEMAnsatz>(repeating: PSPIndirectBEMAnsatz(
+                    c_V: PSPDirectBEMComplex(re: 0, im: 0),
+                    c_K: PSPDirectBEMComplex(re: 0, im: 0)
+                ), count: bCount)
+                st.batchDiags = Array<Complex128>(repeating: .zero, count: bCount * n)
+                st.batchInvDiags = Array<Complex128>(repeating: .zero, count: bCount * n)
+                st.batchRHS = Array<Complex128>(repeating: .zero, count: bCount * strideK)
+                var specs = Array<MetalBEM3DEngine.BatchSpec>(
+                    repeating: .init(wavenumber: .zero, paramA: .zero, paramB: .zero, flags: 0),
+                    count: bCount
+                )
+
+                nonisolated(unsafe) let elemsPtr = st.batchElems.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let paramsPtr = st.batchParams.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let ansatzPtr = st.batchAnsatz.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let diagsPtr = st.batchDiags.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let invDiagsPtr = st.batchInvDiags.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let rhsPtr = st.batchRHS.withUnsafeMutableBufferPointer { $0.baseAddress! }
+                nonisolated(unsafe) let specsPtr = specs.withUnsafeMutableBufferPointer { $0.baseAddress! }
+
+                DispatchQueue.concurrentPerform(iterations: bCount) { b in
+                    let kIdx = start + b
+                    specsPtr[b] = Self.populateWavenumberState(
+                        isDirect: isDirect, k: wavenumbers[kIdx], kIdx: kIdx,
+                        directOptions: directOptions, indirectOptions: indirectOptions, rhsSource: rhsSource,
+                        elements: &elemsPtr[b], params: &paramsPtr[b], ansatz: &ansatzPtr[b],
+                        diagOut: diagsPtr.advanced(by: b * n),
+                        invDiagOut: invDiagsPtr.advanced(by: b * n),
+                        rhsOut: rhsPtr.advanced(by: b * strideK)
+                    )
+                }
+
+                var maxKIdx = 0
+                var maxKMagSq = -1.0
+                for b in 0..<bCount {
+                    let m2 = wavenumbers[start + b].magnitudeSquared
+                    if m2 > maxKMagSq { maxKMagSq = m2; maxKIdx = b }
+                }
+
+                var sharedRadiiSq = Array<Float32>(repeating: -1.0, count: n)
+                if !standalone {
+                    for j in 0..<n { sharedRadiiSq[j] = st.batchElems[maxKIdx][j].r_hybrid_sq_f32 }
+                    for b in 0..<bCount {
+                        for j in 0..<n { st.batchElems[b][j].r_hybrid_sq_f32 = sharedRadiiSq[j] }
+                    }
+                    if sharedRadiiSq != st.cachedRadiiSq {
+                        let csr = buildNearCSR3D(elements: st.batchElems[maxKIdx], params: st.batchParams[maxKIdx])
+                        st.cachedRadiiSq = sharedRadiiSq
+                        st.nearRows = csr.rows
+                        st.nearCols = csr.cols
+                    }
+                }
+
+                let prepOK = sharedRadiiSq.withUnsafeBufferPointer { rSqBuf in
+                    st.batchDiags.withUnsafeBufferPointer { dBuf in
+                        engine.prepareBatchSlot(slotIdx,
+                                                sharedHybridRadiiSq: standalone ? nil : rSqBuf,
+                                                standaloneAllPairs: standalone,
+                                                diagonals: dBuf, specs: specs, columns: rhsCount)
+                    }
+                }
+                guard prepOK else { throw BEM.Error.internalError }
+
+                let firstReq = st.batchInvDiags.withUnsafeBufferPointer { invBuf in
+                    st.batchRHS.withUnsafeBufferPointer { rBuf in
+                        st.gmres.begin(count: n, batchCount: bCount, rhsCount: rhsCount, config: gmresConfig,
+                                       inverseDiagonals: invBuf, rhs: rBuf)
+                    }
+                }
+                guard let req = firstReq else {
+                    storeSlotResults(st)
+                    continue
+                }
+
+                try submitSlot(slotIdx, st, req: req)
+                st.active = true
+                return
+            }
+            st.active = false
+        }
+
+        for s in 0..<numSlots {
+            try launchNextChunk(s)
+        }
+        if !standalone, slotStates[0].active {
+            computeSlotNearCSR(slotStates[0])
+        }
+
+        var cur = 0
+        while slotStates.contains(where: \.active) {
+            if !slotStates[cur].active {
+                cur = (cur + 1) % numSlots
+                continue
+            }
+            let s = cur
+            let st = slotStates[s]
+            if !standalone && !st.nearDone {
+                computeSlotNearCSR(st)
+            }
+            let req = st.currentReq.unsafelyUnwrapped
+            let ok = engine.completeBatchSlot(
+                s,
+                ticket: st.ticket,
+                anyActive: st.anyActive,
+                accumulate: !standalone,
+                batchCount: st.bCount,
+                columns: rhsCount,
+                activeMask: req.activeBatchMask,
+                y: req.output
+            )
+            st.ticket = 0
+            guard ok else { throw BEM.Error.internalError }
+
+            let nextReq = try st.batchInvDiags.withUnsafeBufferPointer { invBuf in
+                try st.batchRHS.withUnsafeBufferPointer { rBuf in
+                    try st.gmres.stepAfterMatvec(inverseDiagonals: invBuf, rhs: rBuf)
+                }
+            }
+            if let nr = nextReq {
+                try submitSlot(s, st, req: nr)
+            } else {
+                storeSlotResults(st)
+                try launchNextChunk(s)
+            }
+
+            let other = (s + 1) % numSlots
+            if !standalone && slotStates[other].active && !slotStates[other].nearDone {
+                computeSlotNearCSR(slotStates[other])
+            }
+            cur = other
+        }
+
+        return (0..<numK).map { resultsBox[$0]! }
     }
 
     private static func unpackDirect(elements: Array<PSPDirectBEMElement3D>,

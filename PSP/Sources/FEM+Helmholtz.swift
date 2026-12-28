@@ -150,12 +150,16 @@ extension FEM {
         func solve(nrhs: Int,
                    rhs: UnsafePointer<Complex128>, ldB: Int,
                    solution: UnsafeMutablePointer<Complex128>, ldX: Int) {
-            FEM.sparseFactorLock.withLock { _ in
-                let wsBytes = max(16, factor.solveWorkspaceRequiredStatic + nrhs * factor.solveWorkspaceRequiredPerRHS)
-                withUnsafeTemporaryAllocation(byteCount: wsBytes, alignment: MemoryLayout<Complex128>.alignment) { ws in
-                    let B = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: rhs, leading: ldB)
-                    let X = DenseMatrix_Complex_Double(rows: count, cols: nrhs, attributes: .init(), data: solution, leading: ldX)
-                    SparseSolve(factor, B, X, ws.baseAddress.unsafelyUnwrapped)
+            withExtendedLifetime(self) {
+                let fac = self.factor
+                let n = self.count
+                FEM.sparseFactorLock.withLock { _ in
+                    let wsBytes = max(16, fac.solveWorkspaceRequiredStatic + nrhs * fac.solveWorkspaceRequiredPerRHS)
+                    withUnsafeTemporaryAllocation(byteCount: wsBytes, alignment: MemoryLayout<Complex128>.alignment) { ws in
+                        let B = DenseMatrix_Complex_Double(rows: n, cols: nrhs, attributes: .init(), data: rhs, leading: ldB)
+                        let X = DenseMatrix_Complex_Double(rows: n, cols: nrhs, attributes: .init(), data: solution, leading: ldX)
+                        SparseSolve(fac, B, X, ws.baseAddress.unsafelyUnwrapped)
+                    }
                 }
             }
         }

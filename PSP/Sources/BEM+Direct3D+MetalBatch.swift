@@ -1,11 +1,13 @@
 //
 //  BEM+Direct3D+MetalBatch.swift
-//  MUTE — Caller-Scheduled Metal 4 Matvec Handle & 3D-Grid Multi-Wavenumber Batched GPU Dispatch
-//         for `MetalBEM3DEngine` using NEON `AltVec` (`Float32.Copy`/`Float64.Copy` + `vDSP_vaddD`).
+//  MUTE — Caller-Scheduled Metal 4 Matvec Handle & 2-Slot Asynchronously Pipelined 3D-Grid
+//         Multi-Wavenumber Batched GPU Dispatch for `MetalBEM3DEngine` using NEON `AltVec`
+//         (`Float32.Copy`/`Float64.Copy` + `vDSP_vaddD`) and `MTLSharedEvent`.
 //
 import Accelerate
 import Acoustica
 import AltVec
+import Darwin
 import Foundation
 import Metal
 import Numerics
@@ -63,9 +65,25 @@ extension BEM {
     }
 }
 
-// MARK: - `MetalBEM3DEngine` Caller-Encoded & 3D-Grid Multi-Wavenumber Batched Execution
+// MARK: - `MetalBEM3DEngine` Caller-Encoded & 2-Slot Pipelined 3D-Grid Multi-Wavenumber Batched Execution
 
 extension MetalBEM3DEngine {
+    internal struct BatchPipelineSlot {
+        let allocator: any MTL4CommandAllocator
+        let commandBuffer: any MTL4CommandBuffer
+        let argTable: any MTL4ArgumentTable
+        let elemBuffer: any MTLBuffer
+        var diagBuffer: any MTLBuffer
+        var headerBuffer: any MTLBuffer
+        var itemsBuffer: any MTLBuffer
+        var xBuffer: any MTLBuffer
+        var yBuffer: any MTLBuffer
+        var residencySet: any MTLResidencySet
+        var yConvertScratch: UnsafeMutablePointer<Float64>
+        var batchCap: Int
+        var elemCap: Int
+    }
+
     private func ensureBatchBuffers(batchCount needed: Int) -> (any MTLBuffer, any MTLBuffer, any MTLBuffer, any MTLResidencySet)? {
         if needed > batchCapacity || batchDiagBuffer == nil || batchHeaderBuffer == nil || batchItemsBuffer == nil || batchResidencySet == nil {
             let cap = max(1, needed)
@@ -85,6 +103,278 @@ extension MetalBEM3DEngine {
             batchCapacity = cap
         }
         return (batchDiagBuffer!, batchHeaderBuffer!, batchItemsBuffer!, batchResidencySet!)
+    }
+
+    private func ensureAsyncBatchSlot(index slotIdx: Int, batchCount: Int, elementsNeeded: Int) -> BatchPipelineSlot? {
+        guard slotIdx >= 0 && slotIdx < asyncBatchSlots.count else { return nil }
+        let bCap = max(1, batchCount)
+        let eCap = max(1, elementsNeeded)
+
+        if let existing = asyncBatchSlots[slotIdx],
+           bCap <= existing.batchCap,
+           eCap <= existing.elemCap {
+            return existing
+        }
+
+        let dev = runtime.device
+        let allocator: any MTL4CommandAllocator
+        let commandBuffer: any MTL4CommandBuffer
+        let argTable: any MTL4ArgumentTable
+        let slotElemBuf: any MTLBuffer
+
+        if let existing = asyncBatchSlots[slotIdx] {
+            allocator = existing.allocator
+            commandBuffer = existing.commandBuffer
+            argTable = existing.argTable
+            slotElemBuf = existing.elemBuffer
+        } else {
+            let argDesc = MTL4ArgumentTableDescriptor()
+            argDesc.maxBufferBindCount = 6
+            guard let alloc = dev.makeCommandAllocator(),
+                  let cmd = dev.makeCommandBuffer(),
+                  let tbl = try? dev.makeArgumentTable(descriptor: argDesc) else {
+                return nil
+            }
+            if slotIdx == 0 {
+                slotElemBuf = elemBuffer
+            } else {
+                let elemBytes = count * MemoryLayout<BEMElement3PtGPU>.stride
+                guard let dup = dev.makeBuffer(bytes: elemBuffer.contents(), length: elemBytes, options: .storageModeShared) else {
+                    return nil
+                }
+                slotElemBuf = dup
+            }
+            allocator = alloc
+            commandBuffer = cmd
+            argTable = tbl
+        }
+
+        let finalBCap = max(bCap, asyncBatchSlots[slotIdx]?.batchCap ?? 0)
+        let finalECap = max(eCap, asyncBatchSlots[slotIdx]?.elemCap ?? 0)
+        let diagBytes = finalBCap * count * MemoryLayout<SIMD2<Float32>>.stride
+        let hdrBytes = MemoryLayout<BEMBatchHeaderGPU>.stride
+        let itemsBytes = finalBCap * MemoryLayout<BEMBatchItemGPU>.stride
+        let vecBytes = finalECap * MemoryLayout<SIMD2<Float32>>.stride
+        let scratchBytes = (2 * finalECap * MemoryLayout<Float64>.stride + 63) & ~63
+
+        var rawScratch: UnsafeMutableRawPointer? = nil
+        guard Darwin.posix_memalign(&rawScratch, 64, scratchBytes) == 0,
+              let validScratch = rawScratch else {
+            return nil
+        }
+
+        guard let db = dev.makeBuffer(length: diagBytes, options: .storageModeShared),
+              let hb = dev.makeBuffer(length: hdrBytes, options: .storageModeShared),
+              let ib = dev.makeBuffer(length: itemsBytes, options: .storageModeShared),
+              let xb = dev.makeBuffer(length: vecBytes, options: .storageModeShared),
+              let yb = dev.makeBuffer(length: vecBytes, options: .storageModeShared),
+              let res = try? runtime.makeResidencySet(
+                  allocations: [slotElemBuf, db, hb, ib, xb, yb],
+                  label: "MUTE.PSP.BEM.3D.AsyncBatchSlot\(slotIdx)"
+              ) else {
+            Darwin.free(validScratch)
+            return nil
+        }
+
+        if let old = asyncBatchSlots[slotIdx]?.yConvertScratch {
+            Darwin.free(old)
+        }
+
+        argTable.setAddress(slotElemBuf.gpuAddress, index: 0)
+        argTable.setAddress(db.gpuAddress, index: 1)
+        argTable.setAddress(xb.gpuAddress, index: 2)
+        argTable.setAddress(yb.gpuAddress, index: 3)
+        argTable.setAddress(hb.gpuAddress, index: 4)
+        argTable.setAddress(ib.gpuAddress, index: 5)
+
+        let built = BatchPipelineSlot(
+            allocator: allocator,
+            commandBuffer: commandBuffer,
+            argTable: argTable,
+            elemBuffer: slotElemBuf,
+            diagBuffer: db,
+            headerBuffer: hb,
+            itemsBuffer: ib,
+            xBuffer: xb,
+            yBuffer: yb,
+            residencySet: res,
+            yConvertScratch: validScratch.assumingMemoryBound(to: Float64.self),
+            batchCap: finalBCap,
+            elemCap: finalECap
+        )
+        asyncBatchSlots[slotIdx] = built
+        return built
+    }
+
+    func prepareBatchSlot(_ slotIdx: Int,
+                          sharedHybridRadiiSq: UnsafeBufferPointer<Float32>?,
+                          standaloneAllPairs: Bool,
+                          diagonals: UnsafeBufferPointer<Complex128>,
+                          specs: Array<BatchSpec>,
+                          columns: Int) -> Bool {
+        let batchCount = specs.count
+        let diagComplexCount = batchCount * count
+        let totalElems = batchCount * columns * count
+        guard batchCount > 0, columns > 0, diagonals.count >= diagComplexCount, let diagBase = diagonals.baseAddress else {
+            return false
+        }
+        return lock.withLock { _ in
+            guard let slot = ensureAsyncBatchSlot(index: slotIdx, batchCount: batchCount, elementsNeeded: totalElems) else {
+                return false
+            }
+            let elemPtr = slot.elemBuffer.contents().assumingMemoryBound(to: BEMElement3PtGPU.self)
+            if standaloneAllPairs {
+                for i in 0..<count { elemPtr[i].v1_rsq.w = -1.0 }
+            } else if let rSq = sharedHybridRadiiSq, rSq.count >= count {
+                for i in 0..<count { elemPtr[i].v1_rsq.w = rSq[i] }
+            }
+
+            let dDstF32 = slot.diagBuffer.contents().assumingMemoryBound(to: Float32.self)
+            diagBase.withMemoryRebound(to: Float64.self, capacity: 2 * diagComplexCount) { diagF64 in
+                Float32.Copy(x: diagF64, inc: 1, y: dDstF32, inc: 1, length: 2 * diagComplexCount)
+            }
+
+            let iDst = slot.itemsBuffer.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
+            let strideElems = UInt32(columns * count)
+            for b in 0..<batchCount {
+                let s = specs[b]
+                let kOver2Pi = s.wavenumber.real / (2.0 * .pi)
+                let kHi = Float32(kOver2Pi)
+                let kLo = Float32(kOver2Pi - Float64(kHi))
+                let off = UInt32(b) * strideElems
+                iDst[b] = BEMBatchItemGPU(
+                    k_re: Float32(s.wavenumber.real),
+                    k_im: Float32(s.wavenumber.imag),
+                    k_over_2pi_hi: kHi,
+                    k_over_2pi_lo: kLo,
+                    paramA: SIMD2(Float32(s.paramA.real), Float32(s.paramA.imag)),
+                    paramB: SIMD2(Float32(s.paramB.real), Float32(s.paramB.imag)),
+                    flags: s.flags,
+                    activeCols: UInt32(columns),
+                    xOffset: off,
+                    yOffset: off
+                )
+            }
+            return true
+        }
+    }
+
+    /// Asynchronously encode and commit a batched matvec on `slotIdx` without waiting, returning its `MTLSharedEvent` ticket.
+    func submitBatchSlot(_ slotIdx: Int,
+                         isDirect: Bool,
+                         includeDiag: Bool,
+                         batchCount: Int,
+                         columns: Int,
+                         activeMask: UnsafeBufferPointer<Bool>,
+                         x: UnsafePointer<Complex128>) -> (ticket: UInt64, anyActive: Bool)? {
+        guard batchCount > 0, columns > 0, activeMask.count >= batchCount else { return nil }
+        return lock.withLock { _ in
+            guard slotIdx >= 0, slotIdx < asyncBatchSlots.count, let slot = asyncBatchSlots[slotIdx] else {
+                return nil
+            }
+            let stridePerBatch = columns * count
+            let xDstF32 = slot.xBuffer.contents().assumingMemoryBound(to: Float32.self)
+            let iDst = slot.itemsBuffer.contents().assumingMemoryBound(to: BEMBatchItemGPU.self)
+            var anyActive = false
+            for b in 0..<batchCount {
+                if activeMask[b] {
+                    anyActive = true
+                    iDst[b].activeCols = UInt32(columns)
+                    let base = b * stridePerBatch
+                    x.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { srcF64 in
+                        Float32.Copy(x: srcF64, inc: 1, y: xDstF32.advanced(by: 2 * base), inc: 1, length: 2 * stridePerBatch)
+                    }
+                } else {
+                    iDst[b].activeCols = 0
+                }
+            }
+            if !anyActive {
+                return (ticket: 0, anyActive: false)
+            }
+
+            let pipeline = isDirect ? pipelines.directBatch : pipelines.indirectBatch
+            let tileSize = isDirect ? pipelines.tileSizeDirectBatch : pipelines.tileSizeIndirectBatch
+            let hdr = BEMBatchHeaderGPU(
+                count: UInt32(count),
+                maxNrhs: UInt32(columns),
+                batchCount: UInt32(batchCount),
+                tileSize: UInt32(tileSize),
+                includeDiag: includeDiag ? 1 : 0
+            )
+            slot.headerBuffer.contents().storeBytes(of: hdr, as: BEMBatchHeaderGPU.self)
+
+            slot.allocator.reset()
+            slot.commandBuffer.beginCommandBuffer(allocator: slot.allocator)
+            slot.commandBuffer.useResidencySet(sceneResidencySet)
+            slot.commandBuffer.useResidencySet(slot.residencySet)
+
+            guard let enc = slot.commandBuffer.makeComputeCommandEncoder() else {
+                slot.commandBuffer.endCommandBuffer()
+                return nil
+            }
+            enc.setComputePipelineState(pipeline)
+            enc.setArgumentTable(slot.argTable)
+            enc.setThreadgroupMemoryLength(tileSize * MemoryLayout<BEMTile3PtGPU>.stride, index: 0)
+
+            let groupsX = (count + tileSize - 1) / tileSize
+            enc.dispatchThreadgroups(threadgroupsPerGrid: MTLSize(width: groupsX, height: columns, depth: batchCount),
+                                     threadsPerThreadgroup: MTLSize(width: tileSize, height: 1, depth: 1))
+            enc.endEncoding()
+            slot.commandBuffer.endCommandBuffer()
+
+            eventValue &+= 1
+            let ticket = eventValue
+            let cmd = slot.commandBuffer
+            let evt = sharedEvent
+            runtime.withQueue { q in
+                q.commit([cmd])
+                q.signalEvent(evt, value: ticket)
+            }
+            return (ticket: ticket, anyActive: true)
+        }
+    }
+
+    /// Wait for `ticket` on `slotIdx` and convert/accumulate its `fp32` GPU output into `y` (`fp64`).
+    func completeBatchSlot(_ slotIdx: Int,
+                           ticket: UInt64,
+                           anyActive: Bool,
+                           accumulate: Bool,
+                           batchCount: Int,
+                           columns: Int,
+                           activeMask: UnsafeBufferPointer<Bool>,
+                           y: UnsafeMutablePointer<Complex128>) -> Bool {
+        guard anyActive else { return true }
+        guard sharedEvent.wait(untilSignaledValue: ticket, timeoutMS: 30_000) else {
+            return false
+        }
+        let slotOpt: BatchPipelineSlot? = lock.withLock { _ in
+            (slotIdx >= 0 && slotIdx < asyncBatchSlots.count) ? asyncBatchSlots[slotIdx] : nil
+        }
+        guard let slot = slotOpt else { return false }
+
+        let stridePerBatch = columns * count
+        let ySrcF32 = slot.yBuffer.contents().assumingMemoryBound(to: Float32.self)
+        let scratchF64 = slot.yConvertScratch
+        for b in 0..<batchCount where activeMask[b] {
+            let base = b * stridePerBatch
+            let srcF32 = ySrcF32.advanced(by: 2 * base)
+            y.advanced(by: base).withMemoryRebound(to: Float64.self, capacity: 2 * stridePerBatch) { dstF64 in
+                if accumulate {
+                    let scratchBase = scratchF64.advanced(by: 2 * base)
+                    Float64.Copy(x: srcF32, inc: 1, y: scratchBase, inc: 1, length: 2 * stridePerBatch)
+                    vDSP_vaddD(dstF64, 1, scratchBase, 1, dstF64, 1, vDSP_Length(2 * stridePerBatch))
+                } else {
+                    Float64.Copy(x: srcF32, inc: 1, y: dstF64, inc: 1, length: 2 * stridePerBatch)
+                }
+            }
+        }
+        return true
+    }
+
+    func waitForTicket(_ ticket: UInt64) {
+        if ticket > 0 {
+            _ = sharedEvent.wait(untilSignaledValue: ticket, timeoutMS: 30_000)
+        }
     }
 
     func encodeMatvec(with commandBuffer: any MTL4CommandBuffer,
