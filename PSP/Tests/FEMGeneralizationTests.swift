@@ -7,6 +7,7 @@
 //         4. `FEM.VibroAcousticBody` & `FEM.SoundholeAperture` (Helmholtz 3D/Lumped Parity, Bass-Reflex Splitting, Phase & Dynamic Wah-Hole)
 //
 import Accelerate
+import Acoustica
 import Foundation
 import Numerics
 import PSP
@@ -819,5 +820,159 @@ struct FEMGeneralizationTests {
         let trebleAreaSq = areas[L..<(2 * L)].map { $0 * $0 }.reduce(0.0, +)
         #expect(trebleAreaSq < 0.72 * bassAreaSq,
                 "Narrow treble bout pin must have smaller continuum radiation area^2 than wide bass pin: treble=\(trebleAreaSq) vs bass=\(bassAreaSq)")
+    }
+
+    @Test
+    func cSolveEigsDispatchStatusContractsAndDegenerateChainPencils() throws {
+        FEM.installKSPHooks()
+
+        let starts6: [Int] = [0, 2, 3, 4, 5, 6, 7]
+        let rows6: [Int32] = [0, 1, 1, 2, 3, 4, 5]
+        let kValid: [Double] = [2.0, -1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        let kIndef: [Double] = [-2.0, -1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        let kIndefPosDiag: [Double] = [1.0, -2.0, 1.0, 3.0, 4.0, 5.0, 6.0]
+        let kIllCond: [Double] = [1.0 + 1.0e-13, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        let mUnit: [Double] = [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        let mZero: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        var lam6 = [Double](repeating: 0.0, count: 6)
+        var vec6 = [Double](repeating: 0.0, count: 36)
+        var res6 = [Double](repeating: 0.0, count: 6)
+
+        // Case 1: Valid 6x6 SPD solve (`count == n == 6`) -> 6 modes, `PSP_EIGS_OK`
+        var status1 = PSP_EIGS_INVALID_ARGUMENT
+        let c1 = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kValid, mUnit, 6, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status1
+        )
+        #expect(c1 == 6 && status1 == PSP_EIGS_OK)
+        #expect(abs(lam6[0] - 1.0) < 1e-11 && abs(lam6[1] - 3.0) < 1e-11 && abs(lam6[5] - 6.0) < 1e-11)
+
+        // Case 2: Indefinite stiffness (`shift == 0`, strict SPD required) -> 0 modes, `PSP_EIGS_FACTORIZATION_FAILED`
+        var status2 = PSP_EIGS_OK
+        let c2 = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kIndef, mUnit, 6, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status2
+        )
+        #expect(c2 == 0 && status2 == PSP_EIGS_FACTORIZATION_FAILED)
+
+        var status2b = PSP_EIGS_OK
+        let c2b = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kIndefPosDiag, mUnit, 6, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status2b
+        )
+        #expect(c2b == 0 && status2b == PSP_EIGS_FACTORIZATION_FAILED)
+
+        // Case 3: Zero / rank-deficient mass -> 0 modes, `PSP_EIGS_NOT_CONVERGED`
+        var status3 = PSP_EIGS_OK
+        let c3 = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kValid, mZero, 6, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status3
+        )
+        #expect(c3 == 0 && status3 == PSP_EIGS_NOT_CONVERGED)
+
+        let mRankDef: [Double] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        var status3b = PSP_EIGS_OK
+        let c3b = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kValid, mRankDef, 6, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status3b
+        )
+        #expect(c3b == 0 && status3b == PSP_EIGS_NOT_CONVERGED)
+
+        // Case 4: Severely ill-conditioned SPD (`cond ~ 2e13`, `cert_tol = 1e-6`) -> 0 modes, `PSP_EIGS_VERIFICATION_FAILED`
+        var status4 = PSP_EIGS_OK
+        let c4 = psp_general_plate_solve_eigs(
+            6, starts6, rows6, kIllCond, mUnit, 2, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &status4
+        )
+        #expect(c4 == 0 && status4 == PSP_EIGS_VERIFICATION_FAILED)
+
+        // Invalid argument check
+        var statusInv = PSP_EIGS_OK
+        let cInv = psp_general_plate_solve_eigs(
+            6, nil, rows6, kValid, mUnit, 2, .infinity, 0.0, 1.0e-9, 1.0e-6,
+            &lam6, &vec6, &res6, &statusInv
+        )
+        #expect(cInv == 0 && statusInv == PSP_EIGS_INVALID_ARGUMENT)
+
+        // Large `ChainPencil` benchmarks: `(order: 1500, copies: 1)` & `(order: 700, copies: 2)` -> `288` modes!
+        func verifyChainPencil(order: Int, copies: Int, wantModes: Int) throws {
+            let totalN = order * copies
+            var cs = [Int](repeating: 0, count: totalN + 1)
+            var ri: [Int32] = []
+            var kv: [Double] = []
+            var mv: [Double] = []
+            ri.reserveCapacity(2 * totalN)
+            kv.reserveCapacity(2 * totalN)
+            mv.reserveCapacity(2 * totalN)
+
+            let mScale = 1.25
+            for cp in 0..<copies {
+                let base = cp * order
+                for i in 0..<order {
+                    let col = base + i
+                    cs[col] = ri.count
+                    ri.append(Int32(col))
+                    kv.append(2.0)
+                    mv.append(mScale)
+                    if i + 1 < order {
+                        ri.append(Int32(col + 1))
+                        kv.append(-1.0)
+                        mv.append(0.0)
+                    }
+                }
+            }
+            cs[totalN] = ri.count
+
+            var exact: [Double] = []
+            exact.reserveCapacity(totalN)
+            for j in 1...order {
+                let s = Darwin.sin(0.5 * Double(j) * .pi / Double(order + 1))
+                let lam = (4.0 * s * s) / mScale
+                for _ in 0..<copies { exact.append(lam) }
+            }
+            exact.sort()
+
+            var lamOut = [Double](repeating: 0.0, count: wantModes)
+            var vecOut = [Double](repeating: 0.0, count: totalN * wantModes)
+            var resOut = [Double](repeating: 0.0, count: wantModes)
+            var st = PSP_EIGS_INVALID_ARGUMENT
+            let got = psp_general_plate_solve_eigs(
+                Int32(totalN), cs, ri, kv, mv, Int32(wantModes), .infinity,
+                0.0, 1.0e-9, 1.0e-6, &lamOut, &vecOut, &resOut, &st
+            )
+            try #require(got == Int32(wantModes) && st == PSP_EIGS_OK)
+
+            var maxRelEig = 0.0
+            var maxRes = 0.0
+            for m in 0..<wantModes {
+                let rel = abs(lamOut[m] - exact[m]) / exact[m]
+                if rel > maxRelEig { maxRelEig = rel }
+                if resOut[m] > maxRes { maxRes = resOut[m] }
+            }
+            #expect(maxRelEig < 1e-9, "Chain(\(order)x\(copies)) maxRelEig=\(maxRelEig)")
+            #expect(maxRes < 1e-7, "Chain(\(order)x\(copies)) maxRes=\(maxRes)")
+
+            // Check M-Gram error: `Phi^T (mScale * I) Phi - I`
+            var gram = [Double](repeating: 0.0, count: wantModes * wantModes)
+            cblas_dgemm(
+                CblasColMajor, CblasTrans, CblasNoTrans,
+                __LAPACK_int(wantModes), __LAPACK_int(wantModes), __LAPACK_int(totalN),
+                mScale, vecOut, __LAPACK_int(totalN), vecOut, __LAPACK_int(totalN),
+                0.0, &gram, __LAPACK_int(wantModes)
+            )
+            var maxGramErr = 0.0
+            for j in 0..<wantModes {
+                for i in 0..<wantModes {
+                    let target = (i == j) ? 1.0 : 0.0
+                    let err = abs(gram[j * wantModes + i] - target)
+                    if err > maxGramErr { maxGramErr = err }
+                }
+            }
+            #expect(maxGramErr < 1e-10, "Chain(\(order)x\(copies)) M-Gram error=\(maxGramErr)")
+        }
+
+        try verifyChainPencil(order: 1500, copies: 1, wantModes: 288)
+        try verifyChainPencil(order: 700, copies: 2, wantModes: 288)
     }
 }

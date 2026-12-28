@@ -30,51 +30,45 @@ static PSPSparseEigsLowestHook _Nullable gp_resolve_eigs_hook(void) {
     return hook;
 }
 
-static void gp_compute_mode_residuals(int32_t n,
-                                      long *col_starts,
-                                      int *row_indices,
-                                      double *k_vals,
-                                      double *m_vals,
-                                      int32_t count,
-                                      const double *lam,
-                                      double *modes,
-                                      double *out_res) {
-    if (count <= 0 || n <= 0) return;
-    double *kx = (double *)calloc((size_t)n * (size_t)count, sizeof(double));
-    double *mx = (double *)calloc((size_t)n * (size_t)count, sizeof(double));
-    if (!kx || !mx) { free(kx); free(mx); return; }
-
-    SparseAttributes_t sym_lo = {0};
-    sym_lo.triangle = SparseLowerTriangle;
-    sym_lo.kind = SparseSymmetric;
-    SparseMatrixStructure st = {
-        .rowCount = n,
-        .columnCount = n,
-        .columnStarts = col_starts,
-        .rowIndices = row_indices,
-        .attributes = sym_lo,
-        .blockSize = 1
-    };
-    SparseMatrix_Double K_sp = { .structure = st, .data = k_vals };
-    SparseMatrix_Double M_sp = { .structure = st, .data = m_vals };
-    DenseMatrix_Double X_dm  = { .rowCount = n, .columnCount = count, .columnStride = n, .attributes = {0}, .data = modes };
-    DenseMatrix_Double KX_dm = { .rowCount = n, .columnCount = count, .columnStride = n, .attributes = {0}, .data = kx };
-    DenseMatrix_Double MX_dm = { .rowCount = n, .columnCount = count, .columnStride = n, .attributes = {0}, .data = mx };
-    SparseMultiply(K_sp, X_dm, KX_dm);
-    SparseMultiply(M_sp, X_dm, MX_dm);
-
-    for (int32_t m = 0; m < count; ++m) {
-        double *kc = kx + (size_t)m * (size_t)n;
-        const double *mc = mx + (size_t)m * (size_t)n;
-        double const lm = lam[m];
-        double const kn = cblas_dnrm2(n, kc, 1);
-        double const mn = cblas_dnrm2(n, mc, 1);
-        cblas_daxpy(n, -lm, mc, 1, kc, 1);
-        double const rn = cblas_dnrm2(n, kc, 1);
-        out_res[m] = rn / fmax(1.0e-30, kn + fabs(lm) * mn);
+int32_t psp_general_plate_solve_eigs(
+    int32_t n,
+    const long * _Nullable column_starts,
+    const int * _Nullable row_indices,
+    const double * _Nullable stiffness,
+    const double * _Nullable mass,
+    int32_t max_count,
+    double max_eigenvalue,
+    double shift,
+    double ritz_tol,
+    double certificate_tol,
+    double * _Nullable out_eigenvalues,
+    double * _Nullable out_eigenvectors,
+    double * _Nullable out_residuals,
+    PSPSparseEigsStatus * _Nullable out_status
+) {
+    if (n < 1 || max_count < 1 || !column_starts || !row_indices || !stiffness || !mass ||
+        !out_eigenvalues || !out_eigenvectors || !isfinite(shift) || shift < 0.0 ||
+        isnan(max_eigenvalue) || !(isfinite(ritz_tol) && ritz_tol > 0.0) ||
+        !(isfinite(certificate_tol) && certificate_tol > 0.0)) {
+        if (out_status) *out_status = PSP_EIGS_INVALID_ARGUMENT;
+        return 0;
     }
-    free(kx);
-    free(mx);
+    PSPSparseEigsLowestHook const hook = gp_resolve_eigs_hook();
+    if (!hook) {
+        if (out_status) *out_status = PSP_EIGS_NOT_CONVERGED;
+        return 0;
+    }
+    int32_t const ret = hook(
+        n, column_starts, row_indices, stiffness, mass,
+        max_count, max_eigenvalue, shift, ritz_tol, certificate_tol,
+        out_eigenvalues, out_eigenvectors, out_residuals
+    );
+    if (ret >= 0) {
+        if (out_status) *out_status = PSP_EIGS_OK;
+        return ret;
+    }
+    if (out_status) *out_status = (PSPSparseEigsStatus)(-ret);
+    return 0;
 }
 
 #ifndef M_PI
@@ -1226,38 +1220,18 @@ PSPGeneralPlate * _Nullable psp_general_plate_create(
     PSPSparseEigsStatus eigs_status = PSP_EIGS_NOT_CONVERGED;
 
     int32_t solved = 0;
-    PSPSparseEigsLowestHook const eigs_hook = gp_resolve_eigs_hook();
-    if (lam && modes && res && eigs_hook) {
-        int32_t ret = eigs_hook(n_free, col_starts, row_indices, k_vals, m_vals,
-                                want_modes, lam_max, lam, modes);
-        if (ret >= 0) {
-            eigs_status = PSP_EIGS_OK;
-            solved = ret;
-        } else {
-            eigs_status = (PSPSparseEigsStatus)(-ret);
-            solved = 0;
-        }
+    if (lam && modes && res) {
+        solved = psp_general_plate_solve_eigs(
+            n_free, col_starts, row_indices, k_vals, m_vals,
+            want_modes, lam_max, 0.0, 1.0e-9, 1.0e-5,
+            lam, modes, res, &eigs_status
+        );
         if (solved == 0 && eigs_status == PSP_EIGS_OK && isfinite(lam_max)) {
-            ret = eigs_hook(n_free, col_starts, row_indices, k_vals, m_vals,
-                            1, INFINITY, lam, modes);
-            if (ret >= 0) {
-                eigs_status = PSP_EIGS_OK;
-                solved = ret;
-            } else {
-                eigs_status = (PSPSparseEigsStatus)(-ret);
-                solved = 0;
-            }
-        }
-        if (solved > 0 && eigs_status == PSP_EIGS_OK) {
-            gp_compute_mode_residuals(n_free, col_starts, row_indices, k_vals, m_vals,
-                                      solved, lam, modes, res);
-            for (int32_t m = 0; m < solved; ++m) {
-                if (!(isfinite(res[m]) && res[m] <= 1.0e-5)) {
-                    eigs_status = PSP_EIGS_VERIFICATION_FAILED;
-                    solved = 0;
-                    break;
-                }
-            }
+            solved = psp_general_plate_solve_eigs(
+                n_free, col_starts, row_indices, k_vals, m_vals,
+                1, INFINITY, 0.0, 1.0e-9, 1.0e-5,
+                lam, modes, res, &eigs_status
+            );
         }
     }
     free(col_starts); free(row_indices); free(k_vals); free(m_vals);

@@ -38,12 +38,36 @@ typedef int32_t (*PSPSparseEigsLowestHook)(
     const double *mass,
     int32_t max_count,
     double max_eigenvalue,
+    double shift,
+    double ritz_tol,
+    double certificate_tol,
     double *out_eigenvalues,
-    double *out_eigenvectors
+    double *out_eigenvectors,
+    double * _Nullable out_residuals
 );
 
 /// Register the sparse generalized eigensolver hook (`MUSE.LinAlg.eigs` installed by `MUTE.PSP.FEM.installKSPHooks()`).
 void psp_general_plate_register_eigs_hook(PSPSparseEigsLowestHook _Nullable hook);
+
+/// Dispatch a symmetric lower-triangle CSC generalized eigenproblem `K x = lambda M x` through the registered
+/// `MUSE.LinAlg.eigs` hook (falling back automatically to `dlsym(RTLD_DEFAULT, "psp_mute_linalg_eigs_lowest")`).
+/// Returns the number of certified modes (`0 ..<= max_count`) and writes diagnostic status to `*out_status`.
+int32_t psp_general_plate_solve_eigs(
+    int32_t n,
+    const long * _Nullable column_starts,
+    const int * _Nullable row_indices,
+    const double * _Nullable stiffness,
+    const double * _Nullable mass,
+    int32_t max_count,
+    double max_eigenvalue,
+    double shift,
+    double ritz_tol,
+    double certificate_tol,
+    double * _Nullable out_eigenvalues,
+    double * _Nullable out_eigenvectors,
+    double * _Nullable out_residuals,
+    PSPSparseEigsStatus * _Nullable out_status
+);
 
 /// Domain membership callback for arbitrary 2D plate planforms (returns true inside Ω).
 typedef bool (*PSPPlateDomainFn)(double x_m, double y_m, void * _Nullable ctx);

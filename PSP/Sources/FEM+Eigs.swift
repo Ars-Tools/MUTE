@@ -10,7 +10,7 @@ import Foundation
 import LinAlg
 import Sparse
 
-/// C-callable entrypoint bridging `MUTE.KSP`'s `psp_general_plate_create` to `MUSE.LinAlg.eigs`.
+/// C-callable entrypoint bridging `MUTE.KSP`'s `psp_general_plate_solve_eigs` / `psp_general_plate_create` to `MUSE.LinAlg.eigs`.
 /// Returns solved mode count `>= 0` on `PSP_EIGS_OK`, or negative `-PSPSparseEigsStatus` on failure.
 @_cdecl("psp_mute_linalg_eigs_lowest")
 public func _pspMuteLinAlgEigsLowest(
@@ -21,8 +21,12 @@ public func _pspMuteLinAlgEigsLowest(
     _ mPtr: UnsafePointer<Double>,
     _ maxCount: Int32,
     _ maxEigenvalue: Double,
+    _ shift: Double,
+    _ ritzTol: Double,
+    _ certTol: Double,
     _ lamOut: UnsafeMutablePointer<Double>,
-    _ vecOut: UnsafeMutablePointer<Double>
+    _ vecOut: UnsafeMutablePointer<Double>,
+    _ resOut: UnsafeMutablePointer<Double>?
 ) -> Int32 {
     let dim = Int(n)
     let want = Int(maxCount)
@@ -47,9 +51,9 @@ public func _pspMuteLinAlgEigsLowest(
         mass: mArr,
         maxCount: want,
         lambdaMax: maxEigenvalue,
-        shift: 0.0,
-        ritzTolerance: 1e-9,
-        certificateTolerance: 1e-5
+        shift: shift,
+        ritzTolerance: ritzTol,
+        certificateTolerance: certTol
     )
 
     guard res.status == .ok else {
@@ -62,6 +66,11 @@ public func _pspMuteLinAlgEigsLowest(
         }
         res.eigenvectors.withUnsafeBufferPointer { src in
             vecOut.update(from: src.baseAddress!, count: dim * solved)
+        }
+        if let resOut {
+            res.residuals.withUnsafeBufferPointer { src in
+                resOut.update(from: src.baseAddress!, count: solved)
+            }
         }
     }
     return Int32(solved)
@@ -181,38 +190,75 @@ extension FEM {
                 diagM[col] += mass[idx]
             }
         }
-        let canEquilibrate = diagKS.allSatisfy { $0.isFinite && $0 > Double.leastNormalMagnitude }
-        var scaleD = Array<Float64>(repeating: 1.0, count: n)
-        var massBeta: Float64 = 1.0
-        let kSolveVals: Array<Float64>
-        let mSolveVals: Array<Float64>
-        if canEquilibrate {
-            var maxScaledMDiag: Float64 = 0.0
-            for i in 0..<n {
-                let d = 1.0 / diagKS[i].squareRoot()
-                scaleD[i] = d
-                let md = d * d * diagM[i]
-                if md > maxScaledMDiag { maxScaledMDiag = md }
-            }
-            if maxScaledMDiag > Double.leastNormalMagnitude && maxScaledMDiag.isFinite {
-                massBeta = 1.0 / maxScaledMDiag
-            }
-            var kEq = Array<Float64>(repeating: 0.0, count: nnz)
-            var mEq = Array<Float64>(repeating: 0.0, count: nnz)
-            for col in 0..<n {
-                let dc = scaleD[col]
-                for idx in columnStarts[col]..<columnStarts[col + 1] {
-                    let dr = scaleD[Int(rowIndices[idx])]
-                    let drc = dr * dc
-                    kEq[idx] = kShifted[idx] * drc
-                    mEq[idx] = mass[idx] * (drc * massBeta)
+        // Strict SPD requirement on `K + shift*M` (never shift past negative eigenvalues when `shift == 0`):
+        // any non-positive diagonal immediately proves non-SPD (`PSP_EIGS_FACTORIZATION_FAILED`).
+        guard diagKS.allSatisfy({ $0.isFinite && $0 > 0.0 }) else {
+            return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
+                               residuals: [], maxResidual: .infinity, status: .factorizationFailed)
+        }
+        // Verify full Cholesky positive-definiteness of `K + shift*M` before invoking shift-invert `LinAlg.eigs`
+        // (which could otherwise use indefinite LDL^T when `sigma == 0.0`).
+        let ksIsSPD: Bool = {
+            var csTmp = columnStarts
+            var riTmp = rowIndices
+            var ksTmp = kShifted
+            return csTmp.withUnsafeMutableBufferPointer { csB in
+                riTmp.withUnsafeMutableBufferPointer { riB in
+                    ksTmp.withUnsafeMutableBufferPointer { ksB in
+                        var symAttr = SparseAttributes_t()
+                        symAttr.triangle = SparseLowerTriangle
+                        symAttr.kind = SparseSymmetric
+                        let st = SparseMatrixStructure(
+                            rowCount: Int32(n),
+                            columnCount: Int32(n),
+                            columnStarts: csB.baseAddress!,
+                            rowIndices: riB.baseAddress!,
+                            attributes: symAttr,
+                            blockSize: 1
+                        )
+                        let ksMat = SparseMatrix_Double(structure: st, data: ksB.baseAddress!)
+                        let chol = SparseFactor(SparseFactorizationCholesky, ksMat)
+                        defer { SparseCleanup(chol) }
+                        return chol.status == SparseStatusOK
+                    }
                 }
             }
-            kSolveVals = kEq
-            mSolveVals = mEq
-        } else {
-            kSolveVals = kShifted
-            mSolveVals = mass
+        }()
+        guard ksIsSPD else {
+            return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
+                               residuals: [], maxResidual: .infinity, status: .factorizationFailed)
+        }
+
+        // Zero or identically vanishing mass matrix cannot form a positive M-Krylov subspace -> `.notConverged`.
+        guard mass.contains(where: { $0 != 0.0 }) else {
+            return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
+                               residuals: [], maxResidual: .infinity, status: .notConverged)
+        }
+
+        var scaleD = Array<Float64>(repeating: 1.0, count: n)
+        var massBeta: Float64 = 1.0
+        var maxScaledMDiag: Float64 = 0.0
+        for i in 0..<n {
+            let d = 1.0 / diagKS[i].squareRoot()
+            scaleD[i] = d
+            let md = d * d * diagM[i]
+            if md > maxScaledMDiag { maxScaledMDiag = md }
+        }
+        guard maxScaledMDiag > Double.leastNormalMagnitude && maxScaledMDiag.isFinite else {
+            return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
+                               residuals: [], maxResidual: .infinity, status: .notConverged)
+        }
+        massBeta = 1.0 / maxScaledMDiag
+        var kSolveVals = Array<Float64>(repeating: 0.0, count: nnz)
+        var mSolveVals = Array<Float64>(repeating: 0.0, count: nnz)
+        for col in 0..<n {
+            let dc = scaleD[col]
+            for idx in columnStarts[col]..<columnStarts[col + 1] {
+                let dr = scaleD[Int(rowIndices[idx])]
+                let drc = dr * dc
+                kSolveVals[idx] = kShifted[idx] * drc
+                mSolveVals[idx] = mass[idx] * (drc * massBeta)
+            }
         }
         let maxEigScaled: Double? = maxEigShifted.map { $0 / massBeta }
 
@@ -232,11 +278,11 @@ extension FEM {
             rawValues = solved.values
             rawVectors = solved.vectors
         } catch {
+            // `K + shift*M` was already proven strictly SPD via Cholesky above, so any Krylov/rank breakdown
+            // (e.g., singular or rank-deficient `M` with `rank(M) < want`) maps to `.notConverged`.
             let desc = String(describing: error).lowercased()
             let mapped: EigenStatus
-            if desc.contains("factor") || desc.contains("positivedefinite") || desc.contains("cholesky") || desc.contains("singular") {
-                mapped = .factorizationFailed
-            } else if desc.contains("verif") || desc.contains("certif") || desc.contains("residual") {
+            if desc.contains("verif") || desc.contains("certif") || desc.contains("residual") {
                 mapped = .verificationFailed
             } else if desc.contains("invalid") || desc.contains("dimension") || desc.contains("argument") {
                 mapped = .invalidArgument
@@ -247,6 +293,10 @@ extension FEM {
                                residuals: [], maxResidual: .infinity, status: mapped)
         }
 
+        if !lambdaMax.isFinite && rawValues.count < want {
+            return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
+                               residuals: [], maxResidual: .infinity, status: .notConverged)
+        }
         let count = min(want, rawValues.count)
         if count == 0 {
             return EigenResult(dimension: n, count: 0, eigenvalues: [], eigenvectors: [],
