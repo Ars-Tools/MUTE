@@ -10,30 +10,27 @@ import AltVec
 import Foundation
 import Metal
 import simd
+import Synchronization
 
 /// Thread-safe per-device cache for compiled Metal 4 acoustic ray tracing pipelines (never retains `MTL4Compiler`).
-private final class Metal4RayTracePipelineCache: @unchecked Sendable {
+private final class Metal4RayTracePipelineCache: Sendable {
     static let shared = Metal4RayTracePipelineCache()
-    private let lock = NSLock()
-    private var pipelines: Dictionary<UInt64, any MTLComputePipelineState> = [:]
+    private let pipelines: Mutex<Dictionary<UInt64, any MTLComputePipelineState>> = .init([:])
 
     func pipeline(on runtime: Metal4Runtime, with compiler: (any MTL4Compiler)?) -> (any MTLComputePipelineState)? {
         guard runtime.device.supportsRaytracing else { return nil }
         let key = runtime.device.registryID
-        lock.lock()
-        if let cached = pipelines[key] {
-            lock.unlock()
+        if let cached = pipelines.withLock(\.[key]) {
             return cached
         }
-        lock.unlock()
-
+        
         guard let pipe = try? runtime.withTransientCompiler(using: compiler, label: "MUTE.PSP.GA.RT.Compiler", { comp in
             let lib = try runtime.loadShaderLibrary()
-
+            
             let fnDesc = MTL4LibraryFunctionDescriptor()
             fnDesc.library = lib
             fnDesc.name = "ga_raytrace_3d_kernel"
-
+            
             let pipeDesc = MTL4ComputePipelineDescriptor()
             pipeDesc.computeFunctionDescriptor = fnDesc
             pipeDesc.label = "MUTE.PSP.GA.RayTrace3D.Pipeline"
@@ -41,10 +38,11 @@ private final class Metal4RayTracePipelineCache: @unchecked Sendable {
         }) else {
             return nil
         }
-
-        lock.lock()
-        pipelines[key] = pipe
-        lock.unlock()
+        
+        pipelines.withLock {
+            $0[key] = pipe
+        }
+        
         return pipe
     }
 }
