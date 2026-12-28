@@ -8,9 +8,6 @@
 #include <unistd.h>
 
 typedef struct {
-    int32_t max_diag_v4;
-    simd_double4 *f1_re_all;
-    simd_double4 *f1_im_all;
     double _Complex *A_zone;
     double _Complex *rhs;
     double _Complex *epos_pz;
@@ -24,46 +21,21 @@ static bool oscq_scratch_init(const PSPOpenScreenCQPlan *p, OSCQWorkerScratch *s
     memset(s, 0, sizeof(*s));
     int32_t const N = p->panel_count;
     int32_t const N_PAD = p->panel_pad;
-    int32_t max_dv4 = 1;
-    for (int32_t col = 0; col < N; ++col) {
-        if (p->diag_vec4 && p->diag_vec4[col] > max_dv4) max_dv4 = p->diag_vec4[col];
-    }
-    s->max_diag_v4 = max_dv4;
-    s->f1_re_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_dv4, sizeof(simd_double4));
-    s->f1_im_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_dv4, sizeof(simd_double4));
-    s->A_zone    = (double _Complex *)calloc((size_t)N * (size_t)N, sizeof(double _Complex));
-    s->rhs       = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->epos_pz   = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->eneg_pz   = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
-    s->ipiv      = (__LAPACK_int *)calloc((size_t)N, sizeof(__LAPACK_int));
-    s->sin_pz    = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    s->cos_pz    = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-    return (s->f1_re_all && s->f1_im_all && s->A_zone && s->rhs &&
-            s->epos_pz && s->eneg_pz && s->ipiv && s->sin_pz && s->cos_pz);
+    s->A_zone  = (double _Complex *)calloc((size_t)N * (size_t)N, sizeof(double _Complex));
+    s->rhs     = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->epos_pz = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->eneg_pz = (double _Complex *)calloc((size_t)N, sizeof(double _Complex));
+    s->ipiv    = (__LAPACK_int *)calloc((size_t)N, sizeof(__LAPACK_int));
+    s->sin_pz  = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    s->cos_pz  = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
+    return (s->A_zone && s->rhs && s->epos_pz && s->eneg_pz && s->ipiv && s->sin_pz && s->cos_pz);
 }
 
 static void oscq_scratch_free(OSCQWorkerScratch *s) {
-    free(s->f1_re_all); free(s->f1_im_all);
     free(s->A_zone); free(s->rhs);
     free(s->epos_pz); free(s->eneg_pz);
     free(s->ipiv);
     free(s->sin_pz); free(s->cos_pz);
-}
-
-static void oscq_prepare_bin_shared(
-    const PSPOpenScreenCQPlan *p,
-    double k_real,
-    OSCQWorkerScratch *wk
-) {
-    int32_t const N = p->panel_count;
-    int32_t const stride = wk->max_diag_v4;
-    for (int32_t col = 0; col < N; ++col) {
-        oscq_prepare_diag_bin_radial(
-            p, col, k_real,
-            wk->f1_re_all + (size_t)col * (size_t)stride,
-            wk->f1_im_all + (size_t)col * (size_t)stride
-        );
-    }
 }
 
 static void oscq_assemble_bin_zone(
@@ -76,7 +48,6 @@ static void oscq_assemble_bin_zone(
     int32_t const N_VEC4 = p->panel_vec4;
     int32_t const N_PAD  = p->panel_pad;
     int32_t const mask_words = p->mask_words;
-    int32_t const d_stride = wk->max_diag_v4;
     double const k_imag_neg = p->k_imag_neg;
     simd_double4 const kr_v = (simd_double4)k_real;
 
@@ -96,9 +67,7 @@ static void oscq_assemble_bin_zone(
         double _Complex const eneg_col = wk->eneg_pz[col];
 
         wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = oscq_eval_diag_patch_zone(
-            p, col, k_real, gx_c, gy_c,
-            wk->f1_re_all + (size_t)col * (size_t)d_stride,
-            wk->f1_im_all + (size_t)col * (size_t)d_stride
+            p, col, k_real, gx_c, gy_c
         );
 
         const OSCQPatch3D *pc = &p->patches[col];
@@ -208,7 +177,6 @@ bool psp_open_screen_cq_evaluate_patch_system(
         return false;
     }
 
-    oscq_prepare_bin_shared(p, k_real, &wk);
     oscq_assemble_bin_zone(p, 0, k_real, &wk);
 
     memcpy(out_matrix_col_major, wk.A_zone, (size_t)N * (size_t)N * sizeof(DSPDoubleComplex));
@@ -238,7 +206,6 @@ bool psp_open_screen_cq_plan_solve_bin_cpu(
     }
 
     double const k_real = p->active_k_real[active_index];
-    oscq_prepare_bin_shared(p, k_real, &wk);
 
     bool ok = true;
     __LAPACK_int n_lp = (__LAPACK_int)N;
@@ -277,7 +244,6 @@ double psp_open_screen_cq_plan_verify_bin_residual(
     }
 
     double const k_real = p->active_k_real[active_index];
-    oscq_prepare_bin_shared(p, k_real, &wk);
 
     double max_rel = 0.0;
     double _Complex const one = 1.0, neg_one = -1.0;
@@ -294,6 +260,274 @@ double psp_open_screen_cq_plan_verify_bin_residual(
     }
     oscq_scratch_free(&wk);
     return max_rel;
+}
+
+void oscq_gmres_space_free(OSCQAssembledGMRESSpace *sp) {
+    free(sp->A); free(sp->x); free(sp->r); free(sp->w);
+    free(sp->V); free(sp->Z_basis); free(sp->H); free(sp->dh);
+    free(sp->g); free(sp->sn); free(sp->cs); free(sp->ipiv);
+    memset(sp, 0, sizeof(*sp));
+}
+
+bool oscq_gmres_space_init(OSCQAssembledGMRESSpace *sp, int32_t N, int32_t m) {
+    memset(sp, 0, sizeof(*sp));
+    sp->A       = (double _Complex *)oscq_aligned_calloc32((size_t)N * (size_t)N, sizeof(double _Complex));
+    sp->x       = (double _Complex *)oscq_aligned_calloc32((size_t)N, sizeof(double _Complex));
+    sp->r       = (double _Complex *)oscq_aligned_calloc32((size_t)N, sizeof(double _Complex));
+    sp->w       = (double _Complex *)oscq_aligned_calloc32((size_t)N, sizeof(double _Complex));
+    sp->V       = (double _Complex *)oscq_aligned_calloc32((size_t)N * (size_t)(m + 1), sizeof(double _Complex));
+    sp->Z_basis = (double _Complex *)oscq_aligned_calloc32((size_t)N * (size_t)m, sizeof(double _Complex));
+    sp->H       = (double _Complex *)oscq_aligned_calloc32((size_t)(m + 1) * (size_t)m, sizeof(double _Complex));
+    sp->dh      = (double _Complex *)oscq_aligned_calloc32((size_t)(m + 1), sizeof(double _Complex));
+    sp->g       = (double _Complex *)oscq_aligned_calloc32((size_t)(m + 1), sizeof(double _Complex));
+    sp->sn      = (double _Complex *)oscq_aligned_calloc32((size_t)m, sizeof(double _Complex));
+    sp->cs      = (double *)oscq_aligned_calloc32((size_t)m, sizeof(double));
+    sp->ipiv    = (__LAPACK_int *)calloc((size_t)N, sizeof(__LAPACK_int));
+    return (sp->A && sp->x && sp->r && sp->w && sp->V && sp->Z_basis &&
+            sp->H && sp->dh && sp->g && sp->sn && sp->cs && sp->ipiv);
+}
+
+static bool oscq_solve_dense_gmres_or_lu(
+    OSCQAssembledGMRESSpace *sp,
+    int32_t N,
+    int32_t m,
+    int32_t max_iter,
+    double rtol,
+    const DSPDoubleComplex *inv_d,
+    const DSPDoubleComplex *b_in
+) {
+    const double _Complex one     = 1.0;
+    const double _Complex neg_one = -1.0;
+    const double _Complex zero    = 0.0;
+    int32_t const ldH = m + 1;
+
+    memset(sp->x, 0, (size_t)N * sizeof(double _Complex));
+    memcpy(sp->r, b_in, (size_t)N * sizeof(double _Complex));
+
+    double const b_norm = cblas_dznrm2(N, sp->r, 1);
+    if (!(b_norm > 0.0)) return true;
+    if (!isfinite(b_norm)) return false;
+
+    double const tol = rtol * b_norm;
+    double r_norm = b_norm;
+    int32_t total_iter = 0;
+    bool converged = false;
+
+    while (total_iter < max_iter) {
+        double const inv_rn = 1.0 / r_norm;
+        for (int32_t row = 0; row < N; ++row) {
+            sp->V[row] = sp->r[row] * inv_rn;
+        }
+        memset(sp->g, 0, (size_t)(m + 1) * sizeof(double _Complex));
+        sp->g[0] = r_norm;
+
+        int32_t depth = 0;
+        for (int32_t j = 0; j < m && total_iter < max_iter; ++j) {
+            total_iter++;
+            depth = j + 1;
+
+            const double _Complex *vj = sp->V + (size_t)j * (size_t)N;
+            double _Complex *zj = sp->Z_basis + (size_t)j * (size_t)N;
+            for (int32_t row = 0; row < N; ++row) {
+                double _Complex const id = inv_d[row].real + I * inv_d[row].imag;
+                zj[row] = id * vj[row];
+            }
+
+            cblas_zgemv(CblasColMajor, CblasNoTrans, N, N, &one, sp->A, N, zj, 1, &zero, sp->w, 1);
+
+            double _Complex *h_col = sp->H + (size_t)j * (size_t)ldH;
+            cblas_zgemv(CblasColMajor, CblasConjTrans, N, j + 1, &one, sp->V, N, sp->w, 1, &zero, h_col, 1);
+            cblas_zgemv(CblasColMajor, CblasNoTrans,   N, j + 1, &neg_one, sp->V, N, h_col, 1, &one, sp->w, 1);
+
+            // DGKS 2nd pass re-orthogonalization
+            cblas_zgemv(CblasColMajor, CblasConjTrans, N, j + 1, &one, sp->V, N, sp->w, 1, &zero, sp->dh, 1);
+            cblas_zgemv(CblasColMajor, CblasNoTrans,   N, j + 1, &neg_one, sp->V, N, sp->dh, 1, &one, sp->w, 1);
+            for (int32_t k = 0; k <= j; ++k) {
+                h_col[k] += sp->dh[k];
+            }
+
+            double const h_next = cblas_dznrm2(N, sp->w, 1);
+            h_col[j + 1] = h_next;
+            if (h_next > 1.0e-300) {
+                double const inv_hn = 1.0 / h_next;
+                double _Complex *vj1 = sp->V + (size_t)(j + 1) * (size_t)N;
+                for (int32_t row = 0; row < N; ++row) {
+                    vj1[row] = sp->w[row] * inv_hn;
+                }
+            } else {
+                memset(sp->V + (size_t)(j + 1) * (size_t)N, 0, (size_t)N * sizeof(double _Complex));
+            }
+
+            for (int32_t i = 0; i < j; ++i) {
+                double _Complex const hi  = h_col[i];
+                double _Complex const hi1 = h_col[i + 1];
+                h_col[i]     = sp->cs[i] * hi + conj(sp->sn[i]) * hi1;
+                h_col[i + 1] = -sp->sn[i] * hi + sp->cs[i] * hi1;
+            }
+
+            double _Complex const a_val = h_col[j];
+            double const abs_a = cabs(a_val);
+            double const abs_b = h_next;
+            double const r_hyp = hypot(abs_a, abs_b);
+            if (r_hyp <= 1.0e-300) {
+                sp->cs[j] = 1.0;
+                sp->sn[j] = 0.0;
+            } else if (abs_a == 0.0) {
+                sp->cs[j]    = 0.0;
+                sp->sn[j]    = 1.0;
+                h_col[j]     = abs_b;
+                h_col[j + 1] = 0.0;
+            } else {
+                double _Complex const sign_a = a_val / abs_a;
+                sp->cs[j]    = abs_a / r_hyp;
+                sp->sn[j]    = conj(sign_a) * (abs_b / r_hyp);
+                h_col[j]     = sign_a * r_hyp;
+                h_col[j + 1] = 0.0;
+            }
+
+            sp->g[j + 1] = -sp->sn[j] * sp->g[j];
+            sp->g[j]     =  sp->cs[j] * sp->g[j];
+
+            if (cabs(sp->g[j + 1]) <= tol) {
+                break;
+            }
+        }
+
+        if (depth > 0) {
+            cblas_ztrsv(CblasColMajor, CblasUpper, CblasNoTrans, CblasNonUnit, depth, sp->H, ldH, sp->g, 1);
+            cblas_zgemv(CblasColMajor, CblasNoTrans, N, depth, &one, sp->Z_basis, N, sp->g, 1, &one, sp->x, 1);
+        }
+
+        memcpy(sp->r, b_in, (size_t)N * sizeof(double _Complex));
+        cblas_zgemv(CblasColMajor, CblasNoTrans, N, N, &neg_one, sp->A, N, sp->x, 1, &one, sp->r, 1);
+        r_norm = cblas_dznrm2(N, sp->r, 1);
+        if (isfinite(r_norm) && r_norm <= tol * 1.25) {
+            converged = true;
+            break;
+        }
+        if (!isfinite(r_norm)) break;
+    }
+
+    if (!converged) {
+        memcpy(sp->x, b_in, (size_t)N * sizeof(double _Complex));
+        __LAPACK_int n_lp = (__LAPACK_int)N;
+        __LAPACK_int nrhs = 1;
+        __LAPACK_int info = 0;
+        zgesv_(&n_lp, &nrhs,
+               (__LAPACK_double_complex *)sp->A, &n_lp, sp->ipiv,
+               (__LAPACK_double_complex *)sp->x, &n_lp, &info);
+        if (info != 0) return false;
+    }
+    return true;
+}
+
+bool psp_open_screen_cq_solve_assembled_batch(
+    const PSPOpenScreenCQPlan *p,
+    const PSPOpenScreenCQBatchWorkspace * _Nullable ws,
+    int32_t batch_bin_count,
+    const float * _Nullable gpu_far_col_major_f32,
+    const DSPDoubleComplex *diag_batch,
+    const DSPDoubleComplex *inv_diag_batch,
+    const DSPDoubleComplex *hat_rhs_batch,
+    const DSPDoubleComplex *epos_batch,
+    int32_t gmres_restart,
+    int32_t gmres_max_iter,
+    double gmres_rtol,
+    DSPDoubleComplex *out_all_mu_chunk
+) {
+    if (!p || batch_bin_count <= 0 || !out_all_mu_chunk) return false;
+    int32_t const N = p->panel_count;
+    int32_t const Z = p->source_count;
+    if (N <= 0 || Z <= 0) return true;
+
+    int32_t const sys_cnt = batch_bin_count * Z;
+    int32_t const tot_near = p->total_near;
+    bool const has_near = (ws != NULL && ws->near_hat_values != NULL && tot_near > 0 && p->near_pairs != NULL);
+    int32_t const m_val = (gmres_restart < 1) ? N : ((gmres_restart < N) ? gmres_restart : N);
+    int32_t const max_it = (gmres_max_iter < 1) ? (2 * N) : gmres_max_iter;
+    double const rtol = (isfinite(gmres_rtol) && gmres_rtol > 0.0) ? gmres_rtol : 1.0e-6;
+    size_t const mat_elems = (size_t)N * (size_t)N;
+    vDSP_Length const scalar_mat_len = (vDSP_Length)(2u * mat_elems);
+
+    int32_t const workers = (sys_cnt < (int32_t)OSCQ_MAX_WORKERS) ? sys_cnt : (int32_t)OSCQ_MAX_WORKERS;
+    int32_t const chunk_sz = (sys_cnt + workers - 1) / workers;
+    __block volatile int32_t any_failed = 0;
+
+    dispatch_apply((size_t)workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w_idx) {
+        int32_t const s_beg = (int32_t)w_idx * chunk_sz;
+        int32_t const s_end = (s_beg + chunk_sz < sys_cnt) ? (s_beg + chunk_sz) : sys_cnt;
+        if (s_beg >= s_end) return;
+
+        enum BLAS_THREADING const prev_blas = BLASGetThreading();
+        (void)BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+
+        bool const reuse_ws = (ws != NULL && ws->max_gmres_m >= m_val && ws->gmres_workers[w_idx].A != NULL);
+        OSCQAssembledGMRESSpace sp;
+        if (reuse_ws) {
+            sp = ws->gmres_workers[w_idx];
+        } else if (!oscq_gmres_space_init(&sp, N, m_val)) {
+            oscq_gmres_space_free(&sp);
+            (void)BLASSetThreading(prev_blas);
+            any_failed = 1;
+            return;
+        }
+
+        double _Complex *A_buf = sp.A;
+        double _Complex *x_buf = sp.x;
+
+        for (int32_t sys = s_beg; sys < s_end; ++sys) {
+            if (gpu_far_col_major_f32 != NULL) {
+                const float *src_f32 = gpu_far_col_major_f32 + (size_t)sys * (2u * mat_elems);
+                vDSP_vspdp(src_f32, 1, (double *)A_buf, 1, scalar_mat_len);
+            } else {
+                memset(A_buf, 0, mat_elems * sizeof(double _Complex));
+            }
+
+            size_t const vec_base = (size_t)sys * (size_t)N;
+            const DSPDoubleComplex *d_s   = diag_batch + vec_base;
+            const DSPDoubleComplex *inv_s = inv_diag_batch + vec_base;
+            const DSPDoubleComplex *rhs_s = hat_rhs_batch + vec_base;
+            const DSPDoubleComplex *ep_s  = epos_batch + vec_base;
+
+            for (int32_t col = 0; col < N; ++col) {
+                A_buf[(size_t)col * (size_t)N + (size_t)col] = d_s[col].real + I * d_s[col].imag;
+            }
+            if (has_near) {
+                const DSPDoubleComplex *a_near = ws->near_hat_values + (size_t)sys * (size_t)tot_near;
+                for (int32_t idx = 0; idx < tot_near; ++idx) {
+                    const OSCQNearPairMeta *np = &p->near_pairs[idx];
+                    A_buf[(size_t)np->col * (size_t)N + (size_t)np->row] = a_near[idx].real + I * a_near[idx].imag;
+                }
+            }
+
+            if (!oscq_solve_dense_gmres_or_lu(&sp, N, m_val, max_it, rtol, inv_s, rhs_s)) {
+                any_failed = 1;
+                break;
+            }
+
+            DSPDoubleComplex *dst_mu = out_all_mu_chunk + vec_base;
+            const double *x_re_im = (const double *)x_buf;
+            for (int32_t col = 0; col < N; ++col) {
+                double const epr = ep_s[col].real,      epi = ep_s[col].imag;
+                double const xr  = x_re_im[2 * col],    xi  = x_re_im[2 * col + 1];
+                double const mr  = fma(epr, xr, -epi * xi);
+                double const mi  = fma(epr, xi,  epi * xr);
+                if (!isfinite(mr) || !isfinite(mi)) {
+                    any_failed = 1;
+                    break;
+                }
+                dst_mu[col] = (DSPDoubleComplex){mr, mi};
+            }
+            if (any_failed) break;
+        }
+
+        if (!reuse_ws) {
+            oscq_gmres_space_free(&sp);
+        }
+        (void)BLASSetThreading(prev_blas);
+    });
+
+    return (any_failed == 0);
 }
 
 bool psp_open_screen_cq_synthesize_from_densities(
@@ -539,12 +773,13 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
     }
 
     dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t worker) {
+        enum BLAS_THREADING const prev_blas = BLASGetThreading();
+        (void)BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
         OSCQWorkerScratch *wk = &scratches[worker];
         __LAPACK_int n_lp = (__LAPACK_int)N;
         __LAPACK_int nrhs = 1;
         for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
             double const k_real = plan->active_k_real[a_idx];
-            oscq_prepare_bin_shared(plan, k_real, wk);
             for (int32_t z = 0; z < Z; ++z) {
                 oscq_assemble_bin_zone(plan, z, k_real, wk);
                 __LAPACK_int info = 0;
@@ -557,6 +792,7 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
                 }
             }
         }
+        (void)BLASSetThreading(prev_blas);
     });
 
     for (size_t w = 0; w < workers; ++w) oscq_scratch_free(&scratches[w]);

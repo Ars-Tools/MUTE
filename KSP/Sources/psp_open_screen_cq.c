@@ -67,7 +67,6 @@ void psp_open_screen_cq_plan_destroy(PSPOpenScreenCQPlan *p) {
     free(p->rim_damp_zm); free(p->max_r_lid);
 
     free(p->diag_offset); free(p->diag_vec4);
-    free(p->diag_dx_v); free(p->diag_dy_v);
     free(p->diag_ux_v); free(p->diag_uy_v);
     free(p->diag_r_v);  free(p->diag_w_v);
     free(p->diag_exp_neg_ki_v);
@@ -465,9 +464,52 @@ void psp_open_screen_cq_plan_export_gpu_tables(
         memset(out_near_mask_u32, 0, mask_elems * sizeof(uint32_t));
     }
 
-    for (int32_t i = 0; i < OSCQ_GL_TABLE_LEN; ++i) {
+    for (int32_t i = 0; i < OSCQ_GPU_GL_TABLE_LEN; ++i) {
         out_gl_table_f32[2 * i + 0] = (float)p->gl_nodes[i];
         out_gl_table_f32[2 * i + 1] = (float)p->gl_weights[i];
+    }
+}
+
+void psp_open_screen_cq_plan_export_pair_meta(
+    const PSPOpenScreenCQPlan *p,
+    PSPOpenScreenPairMetaGPU *out_pair_meta
+) {
+    if (!p || !out_pair_meta || p->panel_count <= 0) return;
+    int32_t const N = p->panel_count;
+    int32_t const mask_words = p->mask_words;
+    double const neg_ln_tol = p->neg_ln_tol;
+
+    for (int32_t col = 0; col < N; ++col) {
+        const OSCQPatch3D *pc = &p->patches[col];
+        uint32_t const col_word = (uint32_t)col >> 5u;
+        uint32_t const col_bit  = 1u << ((uint32_t)col & 31u);
+        size_t const col_off    = (size_t)col * (size_t)N;
+
+        for (int32_t row = 0; row < N; ++row) {
+            bool const masked = (row == col)
+                || (p->near_mask_u32 != NULL
+                    && (p->near_mask_u32[(size_t)row * (size_t)mask_words + col_word] & col_bit) != 0u);
+            if (masked) {
+                out_pair_meta[col_off + (size_t)row] = (PSPOpenScreenPairMetaGPU){
+                    .d = 0.0f,
+                    .n_bern_u = 1u,
+                    .n_bern_v = 1u,
+                    .skip = 1u,
+                    ._pad = 0u
+                };
+                continue;
+            }
+            double const d = oscq_patch_point_distance(pc, p->patches[row].pos, NULL, NULL);
+            int32_t const nb_u = oscq_select_gl_axis_order(d, pc->lu, neg_ln_tol, 0.0);
+            int32_t const nb_v = oscq_select_gl_axis_order(d, pc->lv, neg_ln_tol, 0.0);
+            out_pair_meta[col_off + (size_t)row] = (PSPOpenScreenPairMetaGPU){
+                .d = (float)d,
+                .n_bern_u = (uint8_t)nb_u,
+                .n_bern_v = (uint8_t)nb_v,
+                .skip = 0u,
+                ._pad = 0u
+            };
+        }
     }
 }
 
@@ -481,21 +523,64 @@ PSPOpenScreenCQBatchWorkspace * _Nullable psp_open_screen_cq_batch_workspace_cre
     ws->max_batch_bins = max_batch_bins;
     ws->source_count   = p->source_count;
     ws->panel_count    = p->panel_count;
+    ws->panel_pad      = p->panel_pad;
     ws->total_near     = p->total_near;
+
+    ws->worker_sin_pz = (double *)oscq_aligned_calloc32((size_t)OSCQ_MAX_WORKERS * (size_t)p->panel_pad, sizeof(double));
+    ws->worker_cos_pz = (double *)oscq_aligned_calloc32((size_t)OSCQ_MAX_WORKERS * (size_t)p->panel_pad, sizeof(double));
+    if (!ws->worker_sin_pz || !ws->worker_cos_pz) {
+        psp_open_screen_cq_batch_workspace_destroy(ws);
+        return NULL;
+    }
+
+    if (p->panel_count <= 256) {
+        ws->max_gmres_m = p->panel_count;
+        for (int32_t w = 0; w < (int32_t)OSCQ_MAX_WORKERS; ++w) {
+            if (!oscq_gmres_space_init(&ws->gmres_workers[w], p->panel_count, p->panel_count)) {
+                psp_open_screen_cq_batch_workspace_destroy(ws);
+                return NULL;
+            }
+        }
+    }
 
     if (p->total_near > 0) {
         size_t const cap = (size_t)max_batch_bins * (size_t)p->source_count * (size_t)p->total_near;
         ws->near_hat_values = (DSPDoubleComplex *)oscq_aligned_calloc32(cap, sizeof(DSPDoubleComplex));
         if (!ws->near_hat_values) {
-            free(ws);
+            psp_open_screen_cq_batch_workspace_destroy(ws);
             return NULL;
         }
+        ws->near_cap = cap;
     }
     return ws;
 }
 
+bool psp_open_screen_cq_batch_workspace_rebind(
+    PSPOpenScreenCQBatchWorkspace *ws,
+    const PSPOpenScreenCQPlan *p
+) {
+    if (!ws || !p) return false;
+    if (p->panel_count != ws->panel_count || p->source_count != ws->source_count) return false;
+    ws->total_near = p->total_near;
+    if (p->total_near <= 0) return true;
+    size_t const needed = (size_t)ws->max_batch_bins * (size_t)ws->source_count * (size_t)p->total_near;
+    if (needed <= ws->near_cap && ws->near_hat_values != NULL) return true;
+    size_t const grown = needed + (needed >> 2u) + 64u;
+    DSPDoubleComplex *buf = (DSPDoubleComplex *)oscq_aligned_calloc32(grown, sizeof(DSPDoubleComplex));
+    if (!buf) return false;
+    free(ws->near_hat_values);
+    ws->near_hat_values = buf;
+    ws->near_cap = grown;
+    return true;
+}
+
 void psp_open_screen_cq_batch_workspace_destroy(PSPOpenScreenCQBatchWorkspace * _Nullable ws) {
     if (!ws) return;
+    for (int32_t w = 0; w < (int32_t)OSCQ_MAX_WORKERS; ++w) {
+        oscq_gmres_space_free(&ws->gmres_workers[w]);
+    }
+    free(ws->worker_sin_pz);
+    free(ws->worker_cos_pz);
     free(ws->near_hat_values);
     free(ws);
 }
@@ -519,77 +604,87 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
     double const k_imag_neg = p->k_imag_neg;
     bool const store_near = (ws != NULL && ws->near_hat_values != NULL && tot_near > 0 && batch_bin_count <= ws->max_batch_bins);
 
-    int32_t max_diag_v4 = 1;
-    for (int32_t col = 0; col < N; ++col) {
-        if (p->diag_vec4[col] > max_diag_v4) max_diag_v4 = p->diag_vec4[col];
-    }
+    int32_t const workers = (batch_bin_count < (int32_t)OSCQ_MAX_WORKERS)
+        ? batch_bin_count
+        : (int32_t)OSCQ_MAX_WORKERS;
+    int32_t const chunk_sz = (batch_bin_count + workers - 1) / workers;
 
-    dispatch_apply((size_t)batch_bin_count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b_loc) {
-        int32_t const a_idx = active_offset + (int32_t)b_loc;
-        if (a_idx < 0 || a_idx >= p->active_bin_count) return;
-        double const k_real = p->active_k_real[a_idx];
-        simd_double4 const kr_v = (simd_double4)k_real;
+    dispatch_apply((size_t)workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w_idx) {
+        int32_t const b_beg = (int32_t)w_idx * chunk_sz;
+        int32_t const b_end = (b_beg + chunk_sz < batch_bin_count) ? (b_beg + chunk_sz) : batch_bin_count;
+        if (b_beg >= b_end) return;
 
-        simd_double4 *f1_re_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_diag_v4, sizeof(simd_double4));
-        simd_double4 *f1_im_all = (simd_double4 *)oscq_aligned_calloc32((size_t)N * (size_t)max_diag_v4, sizeof(simd_double4));
-        double *sin_pz = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-        double *cos_pz = (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double));
-        if (!f1_re_all || !f1_im_all || !sin_pz || !cos_pz) {
-            free(f1_re_all); free(f1_im_all); free(sin_pz); free(cos_pz);
+        bool const own_trig = (ws == NULL || ws->worker_sin_pz == NULL || ws->worker_cos_pz == NULL);
+        double *sin_pz = own_trig
+            ? (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double))
+            : (ws->worker_sin_pz + w_idx * (size_t)N_PAD);
+        double *cos_pz = own_trig
+            ? (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double))
+            : (ws->worker_cos_pz + w_idx * (size_t)N_PAD);
+        if (!sin_pz || !cos_pz) {
+            if (own_trig) { free(sin_pz); free(cos_pz); }
             return;
         }
 
-        for (int32_t col = 0; col < N; ++col) {
-            oscq_prepare_diag_bin_radial(
-                p, col, k_real,
-                f1_re_all + (size_t)col * (size_t)max_diag_v4,
-                f1_im_all + (size_t)col * (size_t)max_diag_v4
-            );
-        }
+        for (int32_t b_loc = b_beg; b_loc < b_end; ++b_loc) {
+            int32_t const a_idx = active_offset + b_loc;
+            if (a_idx < 0 || a_idx >= p->active_bin_count) continue;
+            double const k_real = p->active_k_real[a_idx];
+            simd_double4 const kr_v = (simd_double4)k_real;
 
-        for (int32_t z = 0; z < Z; ++z) {
-            size_t const z_pad = (size_t)z * (size_t)N_PAD;
-            const simd_double4 *rpz_v = (const simd_double4 *)(p->R_pz + z_pad);
-            for (int b = 0; b < N_VEC4; ++b) {
-                oscq_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)sin_pz + b, (simd_double4 *)cos_pz + b);
-            }
+            for (int32_t z = 0; z < Z; ++z) {
+                size_t const z_pad = (size_t)z * (size_t)N_PAD;
+                const simd_double4 *rpz_v = (const simd_double4 *)(p->R_pz + z_pad);
+                for (int b = 0; b < N_VEC4; ++b) {
+                    oscq_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)sin_pz + b, (simd_double4 *)cos_pz + b);
+                }
 
-            size_t const sys = (size_t)b_loc * (size_t)Z + (size_t)z;
-            size_t const sys_base = sys * (size_t)N;
-            for (int32_t col = 0; col < N; ++col) {
-                double _Complex const epos = p->exp_pos_ki_pz[z_pad + col] * (cos_pz[col] + I * sin_pz[col]);
-                double _Complex const eneg = p->exp_neg_ki_pz[z_pad + col] * (cos_pz[col] - I * sin_pz[col]);
-                double _Complex const diag = oscq_eval_diag_patch_zone(
-                    p, col, k_real,
-                    p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col],
-                    f1_re_all + (size_t)col * (size_t)max_diag_v4,
-                    f1_im_all + (size_t)col * (size_t)max_diag_v4
-                );
-                double _Complex const inv_d = 1.0 / diag;
-                double _Complex const rhs = oscq_eval_rhs_patch_zone(p, z, col, k_real, k_imag_neg);
-                double _Complex const hat_rhs = eneg * rhs;
+                size_t const sys = (size_t)b_loc * (size_t)Z + (size_t)z;
+                size_t const sys_base = sys * (size_t)N;
+                for (int32_t col = 0; col < N; ++col) {
+                    double const sp = sin_pz[col], cp = cos_pz[col];
+                    double const e_pos_s = p->exp_pos_ki_pz[z_pad + col];
+                    double const e_neg_s = p->exp_neg_ki_pz[z_pad + col];
+                    double const epos_re = e_pos_s * cp,  epos_im =  e_pos_s * sp;
+                    double const eneg_re = e_neg_s * cp,  eneg_im = -e_neg_s * sp;
 
-                out_diag[sys_base + col]     = (DSPDoubleComplex){creal(diag),    cimag(diag)};
-                out_inv_diag[sys_base + col] = (DSPDoubleComplex){creal(inv_d),   cimag(inv_d)};
-                out_hat_rhs[sys_base + col]  = (DSPDoubleComplex){creal(hat_rhs), cimag(hat_rhs)};
-                out_epos[sys_base + col]     = (DSPDoubleComplex){creal(epos),    cimag(epos)};
-            }
-
-            if (store_near) {
-                DSPDoubleComplex *near_dst = ws->near_hat_values + sys * (size_t)tot_near;
-                for (int32_t idx = 0; idx < tot_near; ++idx) {
-                    const OSCQNearPairMeta *np = &p->near_pairs[idx];
-                    int32_t const col = np->col;
-                    double _Complex const a_raw = oscq_eval_near_pair_raw(
-                        p, np, k_real, k_imag_neg,
+                    double _Complex const diag = oscq_eval_diag_patch_zone(
+                        p, col, k_real,
                         p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
                     );
-                    near_dst[idx] = (DSPDoubleComplex){creal(a_raw), cimag(a_raw)};
+                    double const dr = creal(diag), di = cimag(diag);
+                    double const inv_d2 = 1.0 / fma(dr, dr, di * di);
+
+                    double _Complex const rhs = oscq_eval_rhs_patch_zone(p, z, col, k_real, k_imag_neg);
+                    double const rr = creal(rhs), ri = cimag(rhs);
+
+                    out_diag[sys_base + col]     = (DSPDoubleComplex){dr, di};
+                    out_inv_diag[sys_base + col] = (DSPDoubleComplex){dr * inv_d2, -di * inv_d2};
+                    out_hat_rhs[sys_base + col]  = (DSPDoubleComplex){
+                        fma(eneg_re, rr, -eneg_im * ri),
+                        fma(eneg_re, ri,  eneg_im * rr)
+                    };
+                    out_epos[sys_base + col]     = (DSPDoubleComplex){epos_re, epos_im};
+                }
+
+                if (store_near) {
+                    DSPDoubleComplex *near_dst = ws->near_hat_values + sys * (size_t)tot_near;
+                    for (int32_t idx = 0; idx < tot_near; ++idx) {
+                        const OSCQNearPairMeta *np = &p->near_pairs[idx];
+                        int32_t const col = np->col;
+                        double _Complex const a_raw = oscq_eval_near_pair_raw(
+                            p, np, k_real, k_imag_neg,
+                            p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
+                        );
+                        near_dst[idx] = (DSPDoubleComplex){creal(a_raw), cimag(a_raw)};
+                    }
                 }
             }
         }
 
-        free(f1_re_all); free(f1_im_all); free(sin_pz); free(cos_pz);
+        if (own_trig) {
+            free(sin_pz); free(cos_pz);
+        }
     });
 }
 

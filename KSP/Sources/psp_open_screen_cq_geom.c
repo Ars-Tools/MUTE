@@ -46,7 +46,7 @@ PSPOpenScreenPatch3D psp_open_screen_patch_from_panel(const PSPOpenScreenPanel3D
 bool oscq_populate_gl_cache(double gl_nodes[OSCQ_GL_TABLE_LEN],
                             double gl_weights[OSCQ_GL_TABLE_LEN]) {
     int32_t offset = 0;
-    for (int32_t order = 1; order <= OSCQ_MAX_GL_ORDER; ++order) {
+    for (int32_t order = 1; order <= OSCQ_GL_CACHE_MAX_ORDER; ++order) {
         if (!psp_ksp_gauss_legendre_rule(order, gl_nodes + offset, gl_weights + offset)) {
             return false;
         }
@@ -167,6 +167,7 @@ bool oscq_init_patch(const PSPOpenScreenPatch3D *src, OSCQPatch3D *out_patch) {
     }
 
     bool is_rect = false;
+    bool is_centrosym = false;
     if (vc == 4) {
         double const hx = 0.5 * lu, hy = 0.5 * lv;
         double const err = fabs(out_patch->bx[0] + hx) + fabs(out_patch->by[0] + hy)
@@ -174,6 +175,9 @@ bool oscq_init_patch(const PSPOpenScreenPatch3D *src, OSCQPatch3D *out_patch) {
                          + fabs(out_patch->bx[2] - hx) + fabs(out_patch->by[2] - hy)
                          + fabs(out_patch->bx[3] + hx) + fabs(out_patch->by[3] - hy);
         is_rect = (err <= 1.0e-6 * fmax(lu, lv));
+        double const sym_err = hypot(out_patch->bx[0] + out_patch->bx[2], out_patch->by[0] + out_patch->by[2])
+                             + hypot(out_patch->bx[1] + out_patch->bx[3], out_patch->by[1] + out_patch->by[3]);
+        is_centrosym = (sym_err <= 1.0e-9 * fmax(lu, lv));
     }
 
     double edge_sum = 0.0;
@@ -208,6 +212,7 @@ bool oscq_init_patch(const PSPOpenScreenPatch3D *src, OSCQPatch3D *out_patch) {
     out_patch->lin_cy       = 0.0;
     out_patch->vertex_count = vc;
     out_patch->is_rect      = is_rect;
+    out_patch->is_centrosym = is_centrosym;
     return true;
 }
 
@@ -311,6 +316,8 @@ double oscq_patch_point_distance(
 
 int32_t oscq_build_1d_windowed_rule(
     PSPJohnstonSinh1DMapHook _Nullable sinh_hook,
+    const double gl_nodes_cache[OSCQ_GL_TABLE_LEN],
+    const double gl_weights_cache[OSCQ_GL_TABLE_LEN],
     double a_lo,
     double a_hi,
     double phys_dist,
@@ -325,14 +332,17 @@ int32_t oscq_build_1d_windowed_rule(
     double const len_ref   = fmax(1.0e-12, a_hi - a_lo);
     double const safe_span = fmax(1.0e-6, phys_span);
     double const safe_dist = fmax(0.0, phys_dist);
+    int32_t const cap_gl   = (max_wing_gl > OSCQ_GL_CACHE_MAX_ORDER) ? OSCQ_GL_CACHE_MAX_ORDER : max_wing_gl;
 
     if (safe_dist < 0.5 * safe_span && sinh_hook != NULL) {
         double const b_ratio = fmax(1.0e-4, safe_dist / safe_span);
         double const b_ref   = b_ratio * len_ref;
         double const c_clamped = oscq_clampd(center_ref, a_lo, a_hi);
         double const w_half  = 2.5 * b_ref;
-        double const c_lo    = fmax(a_lo, c_clamped - w_half);
-        double const c_hi    = fmin(a_hi, c_clamped + w_half);
+        double c_lo          = fmax(a_lo, c_clamped - w_half);
+        double c_hi          = fmin(a_hi, c_clamped + w_half);
+        if (c_lo - a_lo < 0.15 * len_ref) c_lo = a_lo;
+        if (a_hi - c_hi < 0.15 * len_ref) c_hi = a_hi;
 
         int32_t const n_center = 12;
         int32_t n_left = 0, n_right = 0;
@@ -340,30 +350,33 @@ int32_t oscq_build_1d_windowed_rule(
             double const span_l = safe_span * ((c_lo - a_lo) / len_ref);
             double const d_wing = fmax(safe_dist, 2.5 * b_ratio * safe_span);
             int32_t nl = oscq_select_gl_axis_order(d_wing, span_l, neg_ln_tol, k_eff);
-            int32_t const nl_osc = (int32_t)ceil(0.6795704571147613 * fmax(0.0, k_eff) * span_l + 2.0);
+            double const kl_l = fmax(0.0, k_eff) * span_l;
+            int32_t const nl_osc = (kl_l > 1.0e-6) ? (int32_t)ceil(0.6795704571147613 * kl_l + 2.0) : 1;
             if (nl_osc > nl) nl = nl_osc;
             if (nl < 6) nl = 6;
-            if (nl > max_wing_gl) nl = max_wing_gl;
+            if (nl > cap_gl) nl = cap_gl;
             n_left = nl;
         }
         if (a_hi - c_hi > 1.0e-9 * len_ref) {
             double const span_r = safe_span * ((a_hi - c_hi) / len_ref);
             double const d_wing = fmax(safe_dist, 2.5 * b_ratio * safe_span);
             int32_t nr = oscq_select_gl_axis_order(d_wing, span_r, neg_ln_tol, k_eff);
-            int32_t const nr_osc = (int32_t)ceil(0.6795704571147613 * fmax(0.0, k_eff) * span_r + 2.0);
+            double const kl_r = fmax(0.0, k_eff) * span_r;
+            int32_t const nr_osc = (kl_r > 1.0e-6) ? (int32_t)ceil(0.6795704571147613 * kl_r + 2.0) : 1;
             if (nr_osc > nr) nr = nr_osc;
             if (nr < 6) nr = 6;
-            if (nr > max_wing_gl) nr = max_wing_gl;
+            if (nr > cap_gl) nr = cap_gl;
             n_right = nr;
         }
 
         int32_t const total = n_left + n_center + n_right;
         if (!out_nodes || !out_weights) return total;
 
-        double gl_t[32], gl_w[32];
         int32_t pos = 0;
         if (n_left > 0) {
-            if (!psp_ksp_gauss_legendre_rule(n_left, gl_t, gl_w)) return 0;
+            int32_t const off = (n_left * (n_left - 1)) / 2;
+            const double *gl_t = gl_nodes_cache + off;
+            const double *gl_w = gl_weights_cache + off;
             double const mid = 0.5 * (a_lo + c_lo), half = 0.5 * (c_lo - a_lo);
             for (int32_t i = 0; i < n_left; ++i) {
                 out_nodes[pos + i]   = mid + half * gl_t[i];
@@ -372,15 +385,17 @@ int32_t oscq_build_1d_windowed_rule(
             pos += n_left;
         }
         {
-            if (!psp_ksp_gauss_legendre_rule(n_center, gl_t, gl_w)) return 0;
-            sinh_hook(gl_t, gl_w, n_center, c_lo, c_hi,
+            int32_t const off = (n_center * (n_center - 1)) / 2;
+            sinh_hook(gl_nodes_cache + off, gl_weights_cache + off, n_center, c_lo, c_hi,
                       oscq_clampd(c_clamped, c_lo, c_hi),
                       b_ref, 1.0e-5 * len_ref,
                       out_nodes + pos, out_weights + pos);
             pos += n_center;
         }
         if (n_right > 0) {
-            if (!psp_ksp_gauss_legendre_rule(n_right, gl_t, gl_w)) return 0;
+            int32_t const off = (n_right * (n_right - 1)) / 2;
+            const double *gl_t = gl_nodes_cache + off;
+            const double *gl_w = gl_weights_cache + off;
             double const mid = 0.5 * (c_hi + a_hi), half = 0.5 * (a_hi - c_hi);
             for (int32_t i = 0; i < n_right; ++i) {
                 out_nodes[pos + i]   = mid + half * gl_t[i];
@@ -392,14 +407,19 @@ int32_t oscq_build_1d_windowed_rule(
     }
 
     int32_t n = oscq_select_gl_axis_order(fmax(1.0e-6, safe_dist), safe_span, neg_ln_tol, k_eff);
-    int32_t const n_osc = (int32_t)ceil(0.6795704571147613 * fmax(0.0, k_eff) * safe_span + 1.0);
+    double const kl = fmax(0.0, k_eff) * safe_span;
+    double const eps_tol = exp(-neg_ln_tol);
+    int32_t const n_osc = (kl * kl <= 24.0 * eps_tol)
+        ? 1
+        : (int32_t)ceil(0.6795704571147613 * kl + 1.0);
     if (n_osc > n) n = n_osc;
     if (n < 1) n = 1;
-    if (n > max_wing_gl) n = max_wing_gl;
+    if (n > cap_gl) n = cap_gl;
     if (!out_nodes || !out_weights) return n;
 
-    double gl_t[32], gl_w[32];
-    if (!psp_ksp_gauss_legendre_rule(n, gl_t, gl_w)) return 0;
+    int32_t const off = (n * (n - 1)) / 2;
+    const double *gl_t = gl_nodes_cache + off;
+    const double *gl_w = gl_weights_cache + off;
     double const mid = 0.5 * (a_lo + a_hi), half = 0.5 * (a_hi - a_lo);
     for (int32_t i = 0; i < n; ++i) {
         out_nodes[i]   = mid + half * gl_t[i];
@@ -419,10 +439,10 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
     p->diag_vec4   = (int32_t *)calloc((size_t)N, sizeof(int32_t));
     if (!p->diag_offset || !p->diag_vec4) return false;
 
-    double const diag_neg_ln = fmax(p->neg_ln_tol + 4.6, 18.4);
-    double const k_max = p->k_max_real;
+    double const diag_neg_ln = fmax(p->neg_ln_tol + 2.3, 13.8);
+    double const k_ang = fmin(p->k_max_real, 80.0);
 
-    // Pass 1: count exact `simd_double4` blocks per patch
+    // 1D Exact Analytical Radial Boundary Rule: only `nv` boundary rays per edge (zero 2D radial grid!)
     int32_t total_vec4 = 0;
     for (int32_t col = 0; col < N; ++col) {
         const OSCQPatch3D *pan = &p->patches[col];
@@ -438,14 +458,12 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
             if (len <= 1.0e-15 || h_m <= 1.0e-15) continue;
 
             double const s0 = oscq_clampd(-(x0 * ex + y0 * ey) / (len * len), 0.0, 1.0);
-            int32_t nv = oscq_build_1d_windowed_rule(sinh_hook, 0.0, 1.0, h_m, len, s0, diag_neg_ln, k_max, 16, NULL, NULL);
+            int32_t nv = oscq_build_1d_windowed_rule(
+                sinh_hook, p->gl_nodes, p->gl_weights,
+                0.0, 1.0, h_m, len, s0, diag_neg_ln, k_ang, 14, NULL, NULL
+            );
             if (nv < 8) nv = 8;
-
-            double const r_max = fmax(hypot(x0, y0), hypot(x1, y1));
-            int32_t const nu_tot = (int32_t)ceil(0.6795704571147613 * k_max * r_max + 2.0);
-            int32_t const su = (nu_tot > 24) ? 2 : 1;
-            int32_t const nu = (nu_tot > 8) ? (nu_tot > 16 ? 16 : nu_tot) : 8;
-            pts += (su * nu) * nv;
+            pts += nv;
         }
         int32_t const v4 = (pts + 3) / 4;
         p->diag_offset[col] = total_vec4;
@@ -456,28 +474,26 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
     p->diag_total_vec4 = total_vec4;
     if (total_vec4 <= 0) return true;
 
-    p->diag_dx_v         = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
-    p->diag_dy_v         = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
     p->diag_ux_v         = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
     p->diag_uy_v         = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
     p->diag_r_v          = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
     p->diag_w_v          = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
     p->diag_exp_neg_ki_v = (simd_double4 *)oscq_aligned_calloc32((size_t)total_vec4, sizeof(simd_double4));
-    if (!p->diag_dx_v || !p->diag_dy_v || !p->diag_ux_v || !p->diag_uy_v ||
-        !p->diag_r_v || !p->diag_w_v || !p->diag_exp_neg_ki_v) {
+    if (!p->diag_ux_v || !p->diag_uy_v || !p->diag_r_v || !p->diag_w_v || !p->diag_exp_neg_ki_v) {
         return false;
     }
 
     double const inv_4pi = 1.0 / (4.0 * M_PI);
+    const double *gl8_t = p->gl_nodes   + (8 * 7) / 2;
+    const double *gl8_w = p->gl_weights + (8 * 7) / 2;
+
     for (int32_t col = 0; col < N; ++col) {
         OSCQPatch3D *pan = &p->patches[col];
         int32_t const vc = pan->vertex_count;
         int32_t const off4 = p->diag_offset[col];
-        double *dx_s = (double *)(p->diag_dx_v + off4);
-        double *dy_s = (double *)(p->diag_dy_v + off4);
-        double *ux_s = (double *)(p->diag_ux_v + off4);
-        double *uy_s = (double *)(p->diag_uy_v + off4);
-        double *r_s  = (double *)(p->diag_r_v  + off4);
+        double *bx_s = (double *)(p->diag_ux_v + off4);
+        double *by_s = (double *)(p->diag_uy_v + off4);
+        double *el_s = (double *)(p->diag_r_v  + off4);
         double *w_s  = (double *)(p->diag_w_v  + off4);
         double *ek_s = (double *)(p->diag_exp_neg_ki_v + off4);
 
@@ -496,11 +512,12 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
             double const two_am = len * h_m;
             double const s0 = oscq_clampd(-(x0 * ex + y0 * ey) / (len * len), 0.0, 1.0);
             double v_pts[OSCQ_MAX_1D_PTS], v_wts[OSCQ_MAX_1D_PTS];
-            int32_t nv = oscq_build_1d_windowed_rule(sinh_hook, 0.0, 1.0, h_m, len, s0, diag_neg_ln, k_max, 16, v_pts, v_wts);
+            int32_t nv = oscq_build_1d_windowed_rule(
+                sinh_hook, p->gl_nodes, p->gl_weights,
+                0.0, 1.0, h_m, len, s0, diag_neg_ln, k_ang, 14, v_pts, v_wts
+            );
             if (nv <= 0) return false;
             if (nv < 8) {
-                double gl8_t[8], gl8_w[8];
-                if (!psp_ksp_gauss_legendre_rule(8, gl8_t, gl8_w)) return false;
                 for (int32_t i = 0; i < 8; ++i) {
                     v_pts[i] = 0.5 * (gl8_t[i] + 1.0);
                     v_wts[i] = 0.5 * gl8_w[i];
@@ -508,129 +525,139 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
                 nv = 8;
             }
 
-            double const r_max = fmax(hypot(x0, y0), hypot(x1, y1));
-            int32_t const nu_tot = (int32_t)ceil(0.6795704571147613 * k_max * r_max + 2.0);
-            int32_t const su = (nu_tot > 24) ? 2 : 1;
-            int32_t const nu = (nu_tot > 8) ? (nu_tot > 16 ? 16 : nu_tot) : 8;
-            double gl_ut[16], gl_uw[16];
-            if (!psp_ksp_gauss_legendre_rule(nu, gl_ut, gl_uw)) return false;
-
             for (int32_t iv = 0; iv < nv; ++iv) {
                 double const v = v_pts[iv];
                 double const bx_v = x0 + v * ex;
                 double const by_v = y0 + v * ey;
                 double const ell = hypot(bx_v, by_v);
                 if (ell <= 1.0e-15) continue;
-                double const inv_ell = 1.0 / ell;
-                double const ux = bx_v * inv_ell;
-                double const uy = by_v * inv_ell;
+                double const inv_ell3 = 1.0 / (ell * ell * ell);
+                double const w_ray = inv_4pi * two_am * v_wts[iv] * inv_ell3;
 
-                double const cpv_w = -inv_4pi * two_am * v_wts[iv] * (log(ell) * inv_ell * inv_ell * inv_ell);
-                lin_cx += cpv_w * bx_v;
-                lin_cy += cpv_w * by_v;
-
-                double const w_v_base = inv_4pi * two_am * v_wts[iv] * inv_ell;
-                double const du_seg = 1.0 / (double)su;
-                for (int32_t s = 0; s < su; ++s) {
-                    double const u_lo = (double)s * du_seg;
-                    for (int32_t iu = 0; iu < nu; ++iu) {
-                        double const u = u_lo + 0.5 * du_seg * (gl_ut[iu] + 1.0);
-                        double const wu = 0.5 * du_seg * gl_uw[iu];
-                        double const rq = u * ell;
-                        dx_s[q] = u * bx_v;
-                        dy_s[q] = u * by_v;
-                        ux_s[q] = ux;
-                        uy_s[q] = uy;
-                        r_s[q]  = rq;
-                        w_s[q]  = w_v_base * wu;
-                        ek_s[q] = -p->k_imag_neg * rq;
-                        q++;
-                    }
+                if (!pan->is_centrosym) {
+                    double const cpv_w = -w_ray * log(ell);
+                    lin_cx += cpv_w * bx_v;
+                    lin_cy += cpv_w * by_v;
                 }
+
+                bx_s[q] = bx_v;
+                by_s[q] = by_v;
+                el_s[q] = ell;
+                w_s[q]  = w_ray;
+                ek_s[q] = -p->k_imag_neg * ell;
+                q++;
             }
         }
 
-        int32_t const cap = p->diag_vec4[col] * 4;
+        int32_t const v4 = (q + 3) / 4;
+        p->diag_vec4[col] = v4;
+        int32_t const cap = v4 * 4;
         for (int32_t k = q; k < cap; ++k) {
-            r_s[k]  = 1.0;
+            bx_s[k] = 0.0;
+            by_s[k] = 0.0;
+            el_s[k] = 1.0;
             w_s[k]  = 0.0;
             ek_s[k] = 0.0;
         }
-        int const n_exp = cap;
-        vvexp(ek_s, ek_s, &n_exp);
+        if (cap > 0) {
+            int const n_exp = cap;
+            vvexp(ek_s, ek_s, &n_exp);
+        }
         pan->lin_cx = lin_cx;
         pan->lin_cy = lin_cy;
     }
     return true;
 }
 
-void oscq_prepare_diag_bin_radial(
-    const PSPOpenScreenCQPlan *p,
-    int32_t col,
-    double k_real,
-    simd_double4 *out_f1_re_v,
-    simd_double4 *out_f1_im_v
+/// 4-wide NEON `simd_double4` evaluation of the exact analytical radial integral
+/// `J(z, alpha) = (1 - e^{-w} - w) - i * alpha * Ein(w)` (`w = w_re + i * w_im`, `w_re >= 0`)
+/// with zero C99 `_Complex` `__muldc3`/`__divdc3` runtime calls!
+static inline void oscq_eval_radial_J_d4(
+    simd_double4 w_re,
+    simd_double4 w_im,
+    simd_double4 exp_neg_w_re,
+    simd_double4 alpha,
+    simd_double4 * _Nonnull restrict out_re,
+    simd_double4 * _Nonnull restrict out_im
 ) {
-    int32_t const v4 = p->diag_vec4[col];
-    if (v4 <= 0) return;
+    simd_double4 const wr = simd_max((simd_double4)0.0, w_re);
+    simd_double4 const wi = w_im;
+    simd_double4 const r2 = fma(wr, wr, wi * wi);
+    simd_long4 const big_m = (r2 > 16.0);
 
-    int32_t const off = p->diag_offset[col];
-    const simd_double4 *r_v  = p->diag_r_v + off;
-    const simd_double4 *w_v  = p->diag_w_v + off;
-    const simd_double4 *ek_v = p->diag_exp_neg_ki_v + off;
-
-    double const ki = p->k_imag_neg;
-    double const kc_abs = hypot(k_real, ki);
-    double const kc2_re = k_real * k_real - ki * ki;
-    double const kc2_im = -2.0 * k_real * ki;
-
-    simd_double4 const kr_v     = (simd_double4)k_real;
-    simd_double4 const nkr_v    = (simd_double4)(-k_real);
-    simd_double4 const ki_v     = (simd_double4)ki;
-    simd_double4 const kc_abs_v = (simd_double4)kc_abs;
-    simd_double4 const kc2_re_v = (simd_double4)kc2_re;
-    simd_double4 const kc2_im_v = (simd_double4)kc2_im;
-
-    for (int32_t b = 0; b < v4; ++b) {
-        simd_double4 const rv = r_v[b];
-        simd_double4 const wv = w_v[b];
-
-        simd_double4 sv, cv;
-        oscq_sincos_d4(nkr_v * rv, &sv, &cv);
-        simd_double4 const ek = ek_v[b];
-        simd_double4 const e_re = ek * cv;
-        simd_double4 const e_im = ek * sv;
-        simd_double4 const ikr_re = 1.0 + ki_v * rv;
-        simd_double4 const ikr_im = kr_v * rv;
-        simd_double4 const inv_r2 = 1.0 / (rv * rv);
-        simd_double4 const dir_re = (fma(ikr_re, e_re, -ikr_im * e_im) - 1.0) * inv_r2;
-        simd_double4 const dir_im =  fma(ikr_re, e_im,  ikr_im * e_re) * inv_r2;
-
-        simd_double4 const zr = kr_v * rv;
-        simd_double4 const zi = -ki_v * rv;
-        simd_double4 pr = 0.0, pi_acc = (simd_double4)(-1.0 / 840.0);
-        simd_double4 tr = fma(pr, zr, -pi_acc * zi) + (1.0 / 144.0);
-        simd_double4 ti = fma(pr, zi,  pi_acc * zr);
-        pr = tr; pi_acc = ti;
-        tr = fma(pr, zr, -pi_acc * zi);
-        ti = fma(pr, zi,  pi_acc * zr) + (1.0 / 30.0);
-        pr = tr; pi_acc = ti;
-        tr = fma(pr, zr, -pi_acc * zi) - (1.0 / 8.0);
-        ti = fma(pr, zi,  pi_acc * zr);
-        pr = tr; pi_acc = ti;
-        tr = fma(pr, zr, -pi_acc * zi);
-        ti = fma(pr, zi,  pi_acc * zr) - (1.0 / 3.0);
-        pr = tr; pi_acc = ti;
-        tr = fma(pr, zr, -pi_acc * zi) + 0.5;
-        ti = fma(pr, zi,  pi_acc * zr);
-
-        simd_double4 const ser_re = fma(kc2_re_v, tr, -kc2_im_v * ti);
-        simd_double4 const ser_im = fma(kc2_re_v, ti,  kc2_im_v * tr);
-
-        simd_long4 const small_m = ((kc_abs_v * rv) < 0.08);
-        out_f1_re_v[b] = wv * simd_select(dir_re, ser_re, small_m);
-        out_f1_im_v[b] = wv * simd_select(dir_im, ser_im, small_m);
+    simd_double4 tay_re = 0.0, tay_im = 0.0;
+    if (!simd_all(big_m)) {
+        int const n_terms = simd_all(r2 <= 0.25) ? 14 : (simd_all(r2 <= 4.0) ? 20 : 28);
+        simd_double4 tr = -wr, ti = -wi;
+        simd_double4 s_re = 0.0, s_im = 0.0;
+        simd_double4 ne_re = tr, ne_im = ti;
+        for (int n = 2; n <= n_terms; ++n) {
+            double const inv_n = 1.0 / (double)n;
+            simd_double4 const mwr = -wr * inv_n;
+            simd_double4 const mwi = -wi * inv_n;
+            simd_double4 const ntr = fma(tr, mwr, -ti * mwi);
+            simd_double4 const nti = fma(tr, mwi,  ti * mwr);
+            tr = ntr; ti = nti;
+            s_re += tr;
+            s_im += ti;
+            ne_re = fma(tr, (simd_double4)inv_n, ne_re);
+            ne_im = fma(ti, (simd_double4)inv_n, ne_im);
+        }
+        tay_re = fma(-alpha, ne_im, -s_re);
+        tay_im = fma( alpha, ne_re, -s_im);
+        if (!simd_any(big_m)) {
+            *out_re = tay_re;
+            *out_im = tay_im;
+            return;
+        }
     }
+
+    simd_double4 sw, cw;
+    oscq_sincos_d4(-wi, &sw, &cw);
+    simd_double4 const enw_re = exp_neg_w_re * cw;
+    simd_double4 const enw_im = exp_neg_w_re * sw;
+    simd_double4 cf_re = 1.0 - wr - enw_re;
+    simd_double4 cf_im = -wi - enw_im;
+
+    if (simd_any(simd_abs(alpha) > 1.0e-15)) {
+        simd_double4 const wr_s = simd_select((simd_double4)4.0, wr, big_m);
+        simd_double4 const wi_s = simd_select((simd_double4)0.0, wi, big_m);
+        simd_double4 const r2_s = simd_select((simd_double4)16.0, r2, big_m);
+
+        int const m_steps = simd_all(r2_s > 196.0) ? 5 : 11;
+        simd_double4 cfr = 0.0, cfi = 0.0;
+        for (int m = m_steps; m >= 1; --m) {
+            simd_double4 const m2 = (simd_double4)((double)(m * m));
+            simd_double4 const dr = wr_s + (double)(2 * m + 1) - cfr;
+            simd_double4 const di = wi_s - cfi;
+            simd_double4 const inv_d2 = m2 / fma(dr, dr, di * di);
+            cfr =  dr * inv_d2;
+            cfi = -di * inv_d2;
+        }
+        simd_double4 const d0r = wr_s + 1.0 - cfr;
+        simd_double4 const d0i = wi_s - cfi;
+        simd_double4 const inv_d0 = 1.0 / fma(d0r, d0r, d0i * d0i);
+        simd_double4 const ee1_re =  d0r * inv_d0;
+        simd_double4 const ee1_im = -d0i * inv_d0;
+
+        simd_double4 const e1_re = fma(enw_re, ee1_re, -enw_im * ee1_im);
+        simd_double4 const e1_im = fma(enw_re, ee1_im,  enw_im * ee1_re);
+
+        simd_double4 const ln_re = {
+            0.5 * log(r2_s[0]), 0.5 * log(r2_s[1]), 0.5 * log(r2_s[2]), 0.5 * log(r2_s[3])
+        };
+        simd_double4 const ln_im = {
+            atan2(wi_s[0], wr_s[0] + 0.0), atan2(wi_s[1], wr_s[1] + 0.0),
+            atan2(wi_s[2], wr_s[2] + 0.0), atan2(wi_s[3], wr_s[3] + 0.0)
+        };
+        simd_double4 const ein_re = 0.57721566490153286061 + ln_re + e1_re;
+        simd_double4 const ein_im = ln_im + e1_im;
+        cf_re = fma( alpha, ein_im, cf_re);
+        cf_im = fma(-alpha, ein_re, cf_im);
+    }
+
+    *out_re = simd_select(tay_re, cf_re, big_m);
+    *out_im = simd_select(tay_im, cf_im, big_m);
 }
 
 double _Complex oscq_eval_diag_patch_zone(
@@ -638,9 +665,7 @@ double _Complex oscq_eval_diag_patch_zone(
     int32_t col,
     double k_real,
     double gx,
-    double gy,
-    const simd_double4 *f1_re_v,
-    const simd_double4 *f1_im_v
+    double gy
 ) {
     const OSCQPatch3D *pan = &p->patches[col];
     double const base_re = pan->stat_diag - pan->compliance;
@@ -650,40 +675,29 @@ double _Complex oscq_eval_diag_patch_zone(
         return base_re + I * base_im;
     }
 
-    int32_t const off = p->diag_offset[col];
-    const simd_double4 *ux_v = p->diag_ux_v + off;
-    const simd_double4 *uy_v = p->diag_uy_v + off;
-    const simd_double4 *r_v  = p->diag_r_v  + off;
-    const simd_double4 *w_v  = p->diag_w_v  + off;
+    int32_t const off4 = p->diag_offset[col];
+    const simd_double4 *bx_v = p->diag_ux_v + off4;
+    const simd_double4 *by_v = p->diag_uy_v + off4;
+    const simd_double4 *el_v = p->diag_r_v  + off4;
+    const simd_double4 *w_v  = p->diag_w_v  + off4;
+    const simd_double4 *ek_v = p->diag_exp_neg_ki_v + off4;
 
+    simd_double4 const ki_v   = (simd_double4)p->k_imag_neg;
+    simd_double4 const kr_v   = (simd_double4)k_real;
     simd_double4 const nkr_gx = (simd_double4)(-k_real * gx);
     simd_double4 const nkr_gy = (simd_double4)(-k_real * gy);
 
     simd_double4 acc_re = 0.0, acc_im = 0.0;
     for (int32_t b = 0; b < v4; ++b) {
-        simd_double4 const beta  = fma(nkr_gx, ux_v[b], nkr_gy * uy_v[b]);
-        simd_double4 const alpha = beta * r_v[b];
-
-        simd_double4 sa, ca;
-        oscq_sincos_d4(alpha, &sa, &ca);
-
-        simd_double4 const f1r = f1_re_v[b];
-        simd_double4 const f1i = f1_im_v[b];
-        simd_double4 const t1_re = fma(ca, f1r, -sa * f1i);
-        simd_double4 const t1_im = fma(ca, f1i,  sa * f1r);
-
-        simd_double4 const shalf = oscq_sinc1_d4(0.5 * alpha);
-        simd_double4 const g2_re = -0.5 * (shalf * shalf);
-
-        simd_double4 const a2 = alpha * alpha;
-        simd_double4 const ser_im = -alpha * fma(a2, fma(a2, 1.0 / 5040.0, -1.0 / 120.0), 1.0 / 6.0);
-        simd_long4 const nz_m = (simd_abs(alpha) > 0.05);
-        simd_double4 const dir_im = (sa - alpha) / simd_select((simd_double4)1.0, a2, nz_m);
-        simd_double4 const g2_im = simd_select(ser_im, dir_im, nz_m);
-
-        simd_double4 const wb2 = w_v[b] * (beta * beta);
-        acc_re += fma(wb2, g2_re, t1_re);
-        acc_im += fma(wb2, g2_im, t1_im);
+        simd_double4 const ell   = el_v[b];
+        simd_double4 const w_re  = ki_v * ell;
+        simd_double4 const alpha = fma(nkr_gx, bx_v[b], nkr_gy * by_v[b]);
+        simd_double4 const w_im  = fma(kr_v, ell, -alpha);
+        simd_double4 j_re, j_im;
+        oscq_eval_radial_J_d4(w_re, w_im, ek_v[b], alpha, &j_re, &j_im);
+        simd_double4 const wv = w_v[b];
+        acc_re = fma(wv, j_re, acc_re);
+        acc_im = fma(wv, j_im, acc_im);
     }
 
     return (base_re + simd_reduce_add(acc_re)) + I * (base_im + simd_reduce_add(acc_im));

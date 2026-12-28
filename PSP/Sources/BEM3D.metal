@@ -415,7 +415,7 @@ struct OpenScreenCQHeaderGPU {
     uint  maskWords;
     float k_im_neg;
     float neg_ln_tol;
-    float _pad0;
+    float eps_tol;
 };
 
 struct OpenScreenCQBinGPU {
@@ -423,6 +423,14 @@ struct OpenScreenCQBinGPU {
     float k_over_2pi_hi;
     float k_over_2pi_lo;
     uint  active;
+};
+
+struct OpenScreenPairMetaGPU {
+    float d;
+    uchar n_bern_u;
+    uchar n_bern_v;
+    uchar skip;
+    uchar _pad;
 };
 
 struct TileOpenScreenGPU {
@@ -500,21 +508,248 @@ static inline float oscq_gpu_patch_distance(
     return (d2_tot > 1.0e-20f) ? precise::sqrt(d2_tot) : 0.0f;
 }
 
+static inline uint oscq_gpu_select_osc_order(float span, float eps_tol, float k_eff) {
+    const float safe_span = max(1.0e-6f, span);
+    const float kl        = max(0.0f, k_eff) * safe_span;
+    const uint  n_osc     = ((kl * kl) <= (24.0f * eps_tol))
+        ? 1u
+        : uint(ceil(fma(0.67957046f, kl, 1.0f)));
+    return clamp(n_osc, 1u, OSCQ_GPU_MAX_GL_ORDER);
+}
+
 static inline uint oscq_gpu_select_gl_order(
     float dist,
     float span,
     float neg_ln_tol,
+    float eps_tol,
     float k_eff
 ) {
     const float safe_span = max(1.0e-6f, span);
     const float ratio2    = (2.0f * max(1.0e-6f, dist)) / safe_span;
     const float denom     = 2.0f * asinh(ratio2);
     const uint  n_bern    = (denom > 1.0e-6f) ? uint(ceil(neg_ln_tol / denom)) : OSCQ_GPU_MAX_GL_ORDER;
-    const float kl        = max(0.0f, k_eff) * safe_span;
-    const uint  n_osc     = (kl > 1.0e-6f) ? uint(ceil(fma(0.67957046f, kl, 1.0f))) : 1u;
+    const uint  n_osc     = oscq_gpu_select_osc_order(safe_span, eps_tol, k_eff);
     return clamp(max(n_bern, n_osc), 1u, OSCQ_GPU_MAX_GL_ORDER);
 }
 
+static inline float2 oscq_eval_far_pair_gpu(
+    float3 row_pos,
+    float3 row_n,
+    float3 pc_pos,
+    float  pc_lu,
+    float3 pc_tx,
+    float  pc_lv,
+    float3 pc_ty,
+    float3 pc_n,
+    float4 bx,
+    float4 by,
+    float  d,
+    uint   nb_u,
+    uint   nb_v,
+    float  gx_c,
+    float  gy_c,
+    float  k_re,
+    float  k_im_neg,
+    float  eps_tol,
+    float  k2pi_hi,
+    float  k2pi_lo,
+    float  kc2_re,
+    float  kc2_im,
+    constant float2* glTable
+) {
+    const float3 rc_vec  = row_pos - pc_pos;
+    const float  R_c2    = dot(rc_vec, rc_vec);
+    const float  R_c     = (R_c2 > 1.0e-12f) ? precise::sqrt(R_c2) : 1.0e-6f;
+    const float  inv_Rc  = 1.0f / R_c;
+    const float3 r_hat_c = rc_vec * inv_Rc;
+    const float  gxr_c   = -dot(r_hat_c, pc_tx);
+    const float  gyr_c   = -dot(r_hat_c, pc_ty);
+    const float  ndot    = dot(row_n, pc_n);
+
+    const float k_eff_u = k_re * min(2.0f, fabs(gx_c + gxr_c) + 0.5f * pc_lu / max(R_c, 0.5f * pc_lu));
+    const float k_eff_v = k_re * min(2.0f, fabs(gy_c + gyr_c) + 0.5f * pc_lv / max(R_c, 0.5f * pc_lv));
+    const float kl_max  = max(k_eff_u * pc_lu, k_eff_v * pc_lv);
+    const float t_filon = clamp((kl_max - 8.5f) * (1.0f / 3.0f), 0.0f, 1.0f);
+    const float w_filon = t_filon * t_filon * (3.0f - 2.0f * t_filon);
+
+    float2 val_gl = float2(0.0f);
+    if (w_filon < 1.0f) {
+        const uint nu = clamp(max(nb_u, oscq_gpu_select_osc_order(pc_lu, eps_tol, k_eff_u)), 1u, OSCQ_GPU_MAX_GL_ORDER);
+        const uint nv = clamp(max(nb_v, oscq_gpu_select_osc_order(pc_lv, eps_tol, k_eff_v)), 1u, OSCQ_GPU_MAX_GL_ORDER);
+        const uint uOff = (nu * (nu - 1u)) >> 1u;
+        const uint vOff = (nv * (nv - 1u)) >> 1u;
+        float sum_re = 0.0f;
+        float sum_im = 0.0f;
+
+        for (uint iu = 0u; iu < nu; ++iu) {
+            const float2 uw = glTable[uOff + iu];
+            const float  xi = uw.x;
+            const float  wu = uw.y;
+            const float  mx = 0.5f * (1.0f - xi);
+            const float  px = 0.5f * (1.0f + xi);
+
+            for (uint iv = 0u; iv < nv; ++iv) {
+                const float2 vw  = glTable[vOff + iv];
+                const float  eta = vw.x;
+                const float  wv  = vw.y;
+                const float  my  = 0.5f * (1.0f - eta);
+                const float  py  = 0.5f * (1.0f + eta);
+
+                const float u_loc = mx * my * bx.x + px * my * bx.y + px * py * bx.z + mx * py * bx.w;
+                const float v_loc = mx * my * by.x + px * my * by.y + px * py * by.z + mx * py * by.w;
+
+                const float dux = 0.5f * (my * (bx.y - bx.x) + py * (bx.z - bx.w));
+                const float dvx = 0.5f * (my * (by.y - by.x) + py * (by.z - by.w));
+                const float duy = 0.5f * (mx * (bx.w - bx.x) + px * (bx.z - bx.y));
+                const float dvy = 0.5f * (mx * (by.w - by.x) + px * (by.z - by.y));
+                const float jac = max(0.0f, fma(dux, dvy, -(duy * dvx)));
+
+                const float3 rv     = rc_vec - u_loc * pc_tx - v_loc * pc_ty;
+                const float  rq2    = dot(rv, rv);
+                const float  rq     = (rq2 > 1.0e-12f) ? precise::sqrt(rq2) : 1.0e-6f;
+                const float  inv_rq = 1.0f / rq;
+                const float3 rh     = rv * inv_rq;
+                const float  rnq    = dot(rh, row_n) * dot(rh, pc_n);
+                const float  c0q    = fma(-3.0f, rnq, ndot);
+                const float  rn_r2  = rnq * (rq * rq);
+                const float  ten_re = fma(c0q, fma(k_im_neg, rq, 1.0f), rn_r2 * kc2_re);
+                const float  ten_im = fma(c0q, k_re * rq,               rn_r2 * kc2_im);
+                const float  ws     = (wu * wv * jac * INV_4PI) * (inv_rq * inv_rq * inv_rq) * precise::exp(-k_im_neg * rq);
+
+                float sv, cv;
+                oscq_sincos_neg(rq + fma(gx_c, u_loc, gy_c * v_loc), k2pi_hi, k2pi_lo, sv, cv);
+                sum_re = fma(ws, fma(ten_re, cv, -(ten_im * sv)), sum_re);
+                sum_im = fma(ws, fma(ten_re, sv,   ten_im * cv),  sum_im);
+            }
+        }
+        val_gl = float2(sum_re, sum_im);
+        if (w_filon <= 0.0f) return val_gl;
+    }
+
+    const uint  mu     = min(max(nb_u, 1u), 3u);
+    const uint  mv     = min(max(nb_v, 1u), 3u);
+    const float wu_mid = 2.0f / float(mu);
+    const float wv_mid = 2.0f / float(mv);
+    float f_re = 0.0f;
+    float f_im = 0.0f;
+
+    for (uint iu = 0u; iu < mu; ++iu) {
+        const float xi = -1.0f + 0.5f * wu_mid * float(2u * iu + 1u);
+        const float mx = 0.5f * (1.0f - xi);
+        const float px = 0.5f * (1.0f + xi);
+
+        for (uint iv = 0u; iv < mv; ++iv) {
+            const float eta = -1.0f + 0.5f * wv_mid * float(2u * iv + 1u);
+            const float my  = 0.5f * (1.0f - eta);
+            const float py  = 0.5f * (1.0f + eta);
+
+            const float u_loc = mx * my * bx.x + px * my * bx.y + px * py * bx.z + mx * py * bx.w;
+            const float v_loc = mx * my * by.x + px * my * by.y + px * py * by.z + mx * py * by.w;
+
+            const float dux = 0.5f * (my * (bx.y - bx.x) + py * (bx.z - bx.w));
+            const float dvx = 0.5f * (my * (by.y - by.x) + py * (by.z - by.w));
+            const float duy = 0.5f * (mx * (bx.w - bx.x) + px * (bx.z - bx.y));
+            const float dvy = 0.5f * (mx * (by.w - by.x) + px * (by.z - by.y));
+            const float jac = max(0.0f, fma(dux, dvy, -(duy * dvx)));
+
+            const float3 rv     = rc_vec - u_loc * pc_tx - v_loc * pc_ty;
+            const float  rq2    = dot(rv, rv);
+            const float  rq     = (rq2 > 1.0e-12f) ? precise::sqrt(rq2) : 1.0e-6f;
+            const float  inv_rq = 1.0f / rq;
+            const float3 rh     = rv * inv_rq;
+            const float  rnq    = dot(rh, row_n) * dot(rh, pc_n);
+            const float  c0q    = fma(-3.0f, rnq, ndot);
+            const float  rn_r2  = rnq * (rq * rq);
+            const float  ten_re = fma(c0q, fma(k_im_neg, rq, 1.0f), rn_r2 * kc2_re);
+            const float  ten_im = fma(c0q, k_re * rq,               rn_r2 * kc2_im);
+
+            const float3 du_xi  = dux * pc_tx + dvx * pc_ty;
+            const float3 dv_eta = duy * pc_tx + dvy * pc_ty;
+            const float  len_u2 = dot(du_xi, du_xi);
+            const float  len_v2 = dot(dv_eta, dv_eta);
+            const float  len_u  = (len_u2 > 1.0e-20f) ? precise::sqrt(len_u2) : 0.0f;
+            const float  len_v  = (len_v2 > 1.0e-20f) ? precise::sqrt(len_v2) : 0.0f;
+            const float  gxr_q  = -dot(rh, pc_tx);
+            const float  gyr_q  = -dot(rh, pc_ty);
+
+            const float ws = (wu_mid * wv_mid * jac * INV_4PI) * (inv_rq * inv_rq * inv_rq)
+                * precise::exp(-k_im_neg * rq)
+                * oscq_sinc(0.5f * wu_mid * len_u * (gx_c + gxr_q), k_re, k2pi_hi, k2pi_lo)
+                * oscq_sinc(0.5f * wv_mid * len_v * (gy_c + gyr_q), k_re, k2pi_hi, k2pi_lo);
+
+            float sv, cv;
+            oscq_sincos_neg(rq + fma(gx_c, u_loc, gy_c * v_loc), k2pi_hi, k2pi_lo, sv, cv);
+            f_re = fma(ws, fma(ten_re, cv, -(ten_im * sv)), f_re);
+            f_im = fma(ws, fma(ten_re, sv,   ten_im * cv),  f_im);
+        }
+    }
+    const float2 val_filon = float2(f_re, f_im);
+    return (w_filon >= 1.0f) ? val_filon : mix(val_gl, val_filon, w_filon);
+}
+
+/// 1-Pass Batched Far/Mid-Field Matrix Assembly (`N <= 256`):
+/// Evaluates `A_far[sys * N * N + col * N + row]` ONCE per `(bLoc, z)` system across `N * N` GPU threads,
+/// using precomputed `fp64`-certified `OpenScreenPairMetaGPU` so GMRES never repeats quadrature!
+kernel void bem_open_screen_cq_batch_assemble(
+    device const OpenScreenPatchGPU*    patches   [[buffer(0)]],
+    device const float2*                sourceInc [[buffer(1)]],
+    device const OpenScreenPairMetaGPU* pairMeta  [[buffer(2)]],
+    constant float2*                    glTable   [[buffer(3)]],
+    device float2*                      outMatrix [[buffer(4)]],
+    constant OpenScreenCQHeaderGPU&     hdr       [[buffer(5)]],
+    constant OpenScreenCQBinGPU*        bins      [[buffer(6)]],
+    uint3                               gid       [[thread_position_in_grid]]
+) {
+    const uint N       = hdr.panelCount;
+    const uint nPairs  = N * N;
+    const uint pairIdx = gid.x;
+    const uint z       = gid.y;
+    const uint bLoc    = gid.z;
+    if (pairIdx >= nPairs || z >= hdr.sourceCount || bLoc >= hdr.batchBinCount) return;
+
+    const uint sys    = bLoc * hdr.sourceCount + z;
+    const uint outIdx = sys * nPairs + pairIdx;
+
+    const OpenScreenPairMetaGPU pm = pairMeta[pairIdx];
+    if (pm.skip != 0u) {
+        outMatrix[outIdx] = float2(0.0f);
+        return;
+    }
+
+    const OpenScreenCQBinGPU binItem = bins[bLoc];
+    if (binItem.active == 0u) {
+        outMatrix[outIdx] = float2(0.0f);
+        return;
+    }
+
+    const uint col = pairIdx / N;
+    const uint row = pairIdx - col * N;
+
+    const OpenScreenPatchGPU pr = patches[row];
+    const OpenScreenPatchGPU pc = patches[col];
+    const float2 inc = sourceInc[z * N + col];
+
+    const float k_re     = binItem.k_re;
+    const float k_im_neg = hdr.k_im_neg;
+    const float kc2_re   = fma(k_re, k_re, -(k_im_neg * k_im_neg));
+    const float kc2_im   = -2.0f * k_re * k_im_neg;
+
+    outMatrix[outIdx] = oscq_eval_far_pair_gpu(
+        pr.pos_lu.xyz, pr.n_flags.xyz,
+        pc.pos_lu.xyz, pc.pos_lu.w,
+        pc.tx_lv.xyz,  pc.tx_lv.w,
+        pc.ty_area.xyz, pc.n_flags.xyz,
+        pc.bx, pc.by,
+        pm.d, uint(pm.n_bern_u), uint(pm.n_bern_v),
+        inc.x, inc.y,
+        k_re, k_im_neg, hdr.eps_tol,
+        binItem.k_over_2pi_hi, binItem.k_over_2pi_lo,
+        kc2_re, kc2_im,
+        glTable
+    );
+}
+
+/// Matrix-Free Tiled Batched Matvec (`N > 256` large-mesh fallback).
 kernel void bem_open_screen_cq_batch_matvec(
     device const OpenScreenPatchGPU* patches   [[buffer(0)]],
     device const float2*             sourceInc [[buffer(1)]],
@@ -548,6 +783,7 @@ kernel void bem_open_screen_cq_batch_matvec(
     const float k_re       = binItem.k_re;
     const float k_im_neg   = hdr.k_im_neg;
     const float neg_ln_tol = hdr.neg_ln_tol;
+    const float eps_tol    = hdr.eps_tol;
     const float k2pi_hi    = binItem.k_over_2pi_hi;
     const float k2pi_lo    = binItem.k_over_2pi_lo;
     const float kc2_re     = fma(k_re, k_re, -(k_im_neg * k_im_neg));
@@ -593,155 +829,28 @@ kernel void bem_open_screen_cq_batch_matvec(
                 const float2 x_col = tc.inc_and_x.zw;
                 if (x_col.x == 0.0f && x_col.y == 0.0f) continue;
 
-                const float3 pc_pos   = tc.pos_lu.xyz;
-                const float  pc_lu    = tc.pos_lu.w;
-                const float3 pc_tx    = tc.tx_lv.xyz;
-                const float  pc_lv    = tc.tx_lv.w;
-                const float3 pc_ty    = tc.ty_area.xyz;
-                const float3 pc_n     = tc.n_flags.xyz;
-                const float  shape_c  = tc.n_flags.w;
-                const uint   vc       = (shape_c < -0.5f) ? 3u : 4u;
-                const float4 bx       = tc.bx;
-                const float4 by       = tc.by;
-                const float  gx_c     = tc.inc_and_x.x;
-                const float  gy_c     = tc.inc_and_x.y;
+                const float3 pc_pos  = tc.pos_lu.xyz;
+                const float  pc_lu   = tc.pos_lu.w;
+                const float3 pc_tx   = tc.tx_lv.xyz;
+                const float  pc_lv   = tc.tx_lv.w;
+                const float3 pc_ty   = tc.ty_area.xyz;
+                const float3 pc_n    = tc.n_flags.xyz;
+                const float  shape_c = tc.n_flags.w;
+                const uint   vc      = (shape_c < -0.5f) ? 3u : 4u;
+                const float  d       = oscq_gpu_patch_distance(row_pos, pc_pos, pc_tx, pc_ty, pc_n, tc.bx, tc.by, vc);
+                const uint   nb_u    = oscq_gpu_select_gl_order(d, pc_lu, neg_ln_tol, eps_tol, 0.0f);
+                const uint   nb_v    = oscq_gpu_select_gl_order(d, pc_lv, neg_ln_tol, eps_tol, 0.0f);
 
-                const float  d      = oscq_gpu_patch_distance(row_pos, pc_pos, pc_tx, pc_ty, pc_n, bx, by, vc);
-                const float3 rc_vec = row_pos - pc_pos;
-                const float  R_c2   = dot(rc_vec, rc_vec);
-                const float  R_c    = (R_c2 > 1.0e-12f) ? precise::sqrt(R_c2) : 1.0e-6f;
-                const float  inv_Rc = 1.0f / R_c;
-                const float3 r_hat_c = rc_vec * inv_Rc;
-                const float  gxr_c  = -dot(r_hat_c, pc_tx);
-                const float  gyr_c  = -dot(r_hat_c, pc_ty);
-                const float  ndot   = dot(row_n, pc_n);
-
-                const float k_eff_u = k_re * min(2.0f, fabs(gx_c + gxr_c) + 0.5f * pc_lu / max(d, 0.5f * pc_lu));
-                const float k_eff_v = k_re * min(2.0f, fabs(gy_c + gyr_c) + 0.5f * pc_lv / max(d, 0.5f * pc_lv));
-                const float kl_max  = max(k_eff_u * pc_lu, k_eff_v * pc_lv);
-                const float t_filon = clamp((kl_max - 8.5f) * (1.0f / 3.0f), 0.0f, 1.0f);
-                const float w_filon = t_filon * t_filon * (3.0f - 2.0f * t_filon);
-
-                float2 val_gl = float2(0.0f);
-                if (w_filon < 1.0f) {
-                    const uint nu = oscq_gpu_select_gl_order(d, pc_lu, neg_ln_tol, k_eff_u);
-                    const uint nv = oscq_gpu_select_gl_order(d, pc_lv, neg_ln_tol, k_eff_v);
-                    const uint uOff = (nu * (nu - 1u)) >> 1u;
-                    const uint vOff = (nv * (nv - 1u)) >> 1u;
-                    float sum_re = 0.0f;
-                    float sum_im = 0.0f;
-
-                    for (uint iu = 0u; iu < nu; ++iu) {
-                        const float2 uw = glTable[uOff + iu];
-                        const float  xi = uw.x;
-                        const float  wu = uw.y;
-                        const float  mx = 0.5f * (1.0f - xi);
-                        const float  px = 0.5f * (1.0f + xi);
-
-                        for (uint iv = 0u; iv < nv; ++iv) {
-                            const float2 vw  = glTable[vOff + iv];
-                            const float  eta = vw.x;
-                            const float  wv  = vw.y;
-                            const float  my  = 0.5f * (1.0f - eta);
-                            const float  py  = 0.5f * (1.0f + eta);
-
-                            const float u_loc = mx * my * bx.x + px * my * bx.y + px * py * bx.z + mx * py * bx.w;
-                            const float v_loc = mx * my * by.x + px * my * by.y + px * py * by.z + mx * py * by.w;
-
-                            const float dux = 0.5f * (my * (bx.y - bx.x) + py * (bx.z - bx.w));
-                            const float dvx = 0.5f * (my * (by.y - by.x) + py * (by.z - by.w));
-                            const float duy = 0.5f * (mx * (bx.w - bx.x) + px * (bx.z - bx.y));
-                            const float dvy = 0.5f * (mx * (by.w - by.x) + px * (by.z - by.y));
-                            const float jac = max(0.0f, fma(dux, dvy, -(duy * dvx)));
-
-                            const float3 y_pt   = pc_pos + u_loc * pc_tx + v_loc * pc_ty;
-                            const float3 rv     = row_pos - y_pt;
-                            const float  rq2    = dot(rv, rv);
-                            const float  rq     = (rq2 > 1.0e-12f) ? precise::sqrt(rq2) : 1.0e-6f;
-                            const float  inv_rq = 1.0f / rq;
-                            const float3 rh     = rv * inv_rq;
-                            const float  rnq    = dot(rh, row_n) * dot(rh, pc_n);
-                            const float  c0q    = fma(-3.0f, rnq, ndot);
-                            const float  rn_r2  = rnq * (rq * rq);
-                            const float  ten_re = fma(c0q, fma(k_im_neg, rq, 1.0f), rn_r2 * kc2_re);
-                            const float  ten_im = fma(c0q, k_re * rq,               rn_r2 * kc2_im);
-                            const float  ws     = (wu * wv * jac * INV_4PI) * (inv_rq * inv_rq * inv_rq) * precise::exp(-k_im_neg * rq);
-
-                            float sv, cv;
-                            oscq_sincos_neg(rq + fma(gx_c, u_loc, gy_c * v_loc), k2pi_hi, k2pi_lo, sv, cv);
-                            sum_re = fma(ws, fma(ten_re, cv, -(ten_im * sv)), sum_re);
-                            sum_im = fma(ws, fma(ten_re, sv,   ten_im * cv),  sum_im);
-                        }
-                    }
-                    val_gl = float2(sum_re, sum_im);
-                }
-
-                float2 val_filon = float2(0.0f);
-                if (w_filon > 0.0f) {
-                    const uint  nb_u   = oscq_gpu_select_gl_order(d, pc_lu, neg_ln_tol, 0.0f);
-                    const uint  nb_v   = oscq_gpu_select_gl_order(d, pc_lv, neg_ln_tol, 0.0f);
-                    const uint  mu     = min(nb_u, 3u);
-                    const uint  mv     = min(nb_v, 3u);
-                    const float wu_mid = 2.0f / float(mu);
-                    const float wv_mid = 2.0f / float(mv);
-                    float f_re = 0.0f;
-                    float f_im = 0.0f;
-
-                    for (uint iu = 0u; iu < mu; ++iu) {
-                        const float xi = -1.0f + 0.5f * wu_mid * float(2u * iu + 1u);
-                        const float mx = 0.5f * (1.0f - xi);
-                        const float px = 0.5f * (1.0f + xi);
-
-                        for (uint iv = 0u; iv < mv; ++iv) {
-                            const float eta = -1.0f + 0.5f * wv_mid * float(2u * iv + 1u);
-                            const float my  = 0.5f * (1.0f - eta);
-                            const float py  = 0.5f * (1.0f + eta);
-
-                            const float u_loc = mx * my * bx.x + px * my * bx.y + px * py * bx.z + mx * py * bx.w;
-                            const float v_loc = mx * my * by.x + px * my * by.y + px * py * by.z + mx * py * by.w;
-
-                            const float dux = 0.5f * (my * (bx.y - bx.x) + py * (bx.z - bx.w));
-                            const float dvx = 0.5f * (my * (by.y - by.x) + py * (by.z - by.w));
-                            const float duy = 0.5f * (mx * (bx.w - bx.x) + px * (bx.z - bx.y));
-                            const float dvy = 0.5f * (mx * (by.w - by.x) + px * (by.z - by.y));
-                            const float jac = max(0.0f, fma(dux, dvy, -(duy * dvx)));
-
-                            const float3 y_pt   = pc_pos + u_loc * pc_tx + v_loc * pc_ty;
-                            const float3 rv     = row_pos - y_pt;
-                            const float  rq2    = dot(rv, rv);
-                            const float  rq     = (rq2 > 1.0e-12f) ? precise::sqrt(rq2) : 1.0e-6f;
-                            const float  inv_rq = 1.0f / rq;
-                            const float3 rh     = rv * inv_rq;
-                            const float  rnq    = dot(rh, row_n) * dot(rh, pc_n);
-                            const float  c0q    = fma(-3.0f, rnq, ndot);
-                            const float  rn_r2  = rnq * (rq * rq);
-                            const float  ten_re = fma(c0q, fma(k_im_neg, rq, 1.0f), rn_r2 * kc2_re);
-                            const float  ten_im = fma(c0q, k_re * rq,               rn_r2 * kc2_im);
-
-                            const float3 du_xi  = dux * pc_tx + dvx * pc_ty;
-                            const float3 dv_eta = duy * pc_tx + dvy * pc_ty;
-                            const float  len_u2 = dot(du_xi, du_xi);
-                            const float  len_v2 = dot(dv_eta, dv_eta);
-                            const float  len_u  = (len_u2 > 1.0e-20f) ? precise::sqrt(len_u2) : 0.0f;
-                            const float  len_v  = (len_v2 > 1.0e-20f) ? precise::sqrt(len_v2) : 0.0f;
-                            const float  gxr_q  = -dot(rh, pc_tx);
-                            const float  gyr_q  = -dot(rh, pc_ty);
-
-                            const float ws = (wu_mid * wv_mid * jac * INV_4PI) * (inv_rq * inv_rq * inv_rq)
-                                * precise::exp(-k_im_neg * rq)
-                                * oscq_sinc(0.5f * wu_mid * len_u * (gx_c + gxr_q), k_re, k2pi_hi, k2pi_lo)
-                                * oscq_sinc(0.5f * wv_mid * len_v * (gy_c + gyr_q), k_re, k2pi_hi, k2pi_lo);
-
-                            float sv, cv;
-                            oscq_sincos_neg(rq + fma(gx_c, u_loc, gy_c * v_loc), k2pi_hi, k2pi_lo, sv, cv);
-                            f_re = fma(ws, fma(ten_re, cv, -(ten_im * sv)), f_re);
-                            f_im = fma(ws, fma(ten_re, sv,   ten_im * cv),  f_im);
-                        }
-                    }
-                    val_filon = float2(f_re, f_im);
-                }
-
-                const float2 a_ij = mix(val_gl, val_filon, w_filon);
+                const float2 a_ij = oscq_eval_far_pair_gpu(
+                    row_pos, row_n,
+                    pc_pos, pc_lu, pc_tx, pc_lv, pc_ty, pc_n,
+                    tc.bx, tc.by,
+                    d, nb_u, nb_v,
+                    tc.inc_and_x.x, tc.inc_and_x.y,
+                    k_re, k_im_neg, eps_tol,
+                    k2pi_hi, k2pi_lo, kc2_re, kc2_im,
+                    glTable
+                );
                 acc = cfma(a_ij, x_col, acc);
             }
         }

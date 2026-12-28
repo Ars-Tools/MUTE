@@ -410,12 +410,13 @@ extension BEM {
                 serializer: solver.metalQueueSerializer,
                 with: solver.metalCompiler
             )
-            if let engine = MetalOpenScreenCQEngine(
+            if let gpuMu = MetalOpenScreenCQEngine.solvePooled(
                 plan: plan,
+                gmresConfig: gmresCfg,
                 on: solver.metalCommandQueue,
                 serializer: solver.metalQueueSerializer,
                 with: solver.metalCompiler
-            ), let gpuMu = engine.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg), gpuMu.count == totalElems {
+            ), gpuMu.count == totalElems {
                 let densities = Array<Complex128>(unsafeUninitializedCapacity: totalElems) { dst, initialized in
                     gpuMu.withUnsafeBufferPointer { src in
                         dst.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: totalElems) { dstC in

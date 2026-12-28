@@ -237,6 +237,15 @@ double  psp_open_screen_cq_plan_laplace_damping(const PSPOpenScreenCQPlan *plan)
 double  psp_open_screen_cq_plan_k_imag_neg(const PSPOpenScreenCQPlan *plan);
 const double *psp_open_screen_cq_plan_active_k_real(const PSPOpenScreenCQPlan *plan);
 
+/// Precomputed per-`(row, col)` geometric metadata (`8` bytes) for GPU matrix assembly (`N <= 256`).
+typedef struct {
+    float d;             ///< Exact 3D shortest distance `dist(x_row, patch_col)` [m]
+    uint8_t n_bern_u;    ///< Bernstein-ellipse Gauss-Legendre order along `u` (`1..10`)
+    uint8_t n_bern_v;    ///< Bernstein-ellipse Gauss-Legendre order along `v` (`1..10`)
+    uint8_t skip;        ///< `1` if diagonal (`row == col`) or CSR near-singular pair, `0` otherwise
+    uint8_t _pad;
+} PSPOpenScreenPairMetaGPU;
+
 /// Export general 3/4-vertex patch descriptors (`panel_count * 24` floats = `6 * float4` per patch),
 /// per-(source, patch) incident tangent cosines (`source_count * panel_count * 2` floats),
 /// per-(row, col) near/diagonal exclusion bitmask (`panel_count * mask_words` `uint32_t`s),
@@ -249,11 +258,23 @@ void psp_open_screen_cq_plan_export_gpu_tables(
     float *out_gl_table_f32
 );
 
+/// Export column-major `panel_count * panel_count` (`col * N + row`) geometric pair metadata for 1-pass GPU assembly.
+void psp_open_screen_cq_plan_export_pair_meta(
+    const PSPOpenScreenCQPlan *plan,
+    PSPOpenScreenPairMetaGPU *out_pair_meta
+);
+
 /// Allocate per-slot CPU batch workspace holding pre-assembled `fp64` near-singular CSR matrix entries
 /// for up to `max_batch_bins * source_count` systems.
 PSPOpenScreenCQBatchWorkspace * _Nullable psp_open_screen_cq_batch_workspace_create(
     const PSPOpenScreenCQPlan *plan,
     int32_t max_batch_bins
+);
+
+/// Grow-only ensure `ws` can hold `total_near` CSR near-singular entries per system for a rebound plan.
+bool psp_open_screen_cq_batch_workspace_rebind(
+    PSPOpenScreenCQBatchWorkspace *ws,
+    const PSPOpenScreenCQPlan *plan
 );
 
 void psp_open_screen_cq_batch_workspace_destroy(PSPOpenScreenCQBatchWorkspace * _Nullable ws);
@@ -292,6 +313,24 @@ void psp_open_screen_cq_batch_workspace_eval_diag_and_near(
     const DSPDoubleComplex *diag_batch,
     const DSPDoubleComplex *x_in,
     DSPDoubleComplex *y_out
+);
+
+/// Merge 1-pass GPU-assembled `float2` column-major `A_far` with exact `fp64` diagonals & CSR near-singular entries,
+/// solve all `batch_bin_count * source_count` linear systems in parallel across CPU cores using L1-resident `fp64`
+/// Right-Jacobi-Preconditioned GMRES(m) (with automatic in-place `zgesv_` fallback), and write `out_all_mu_chunk`.
+bool psp_open_screen_cq_solve_assembled_batch(
+    const PSPOpenScreenCQPlan *plan,
+    const PSPOpenScreenCQBatchWorkspace * _Nullable ws,
+    int32_t batch_bin_count,
+    const float * _Nullable gpu_far_col_major_f32,
+    const DSPDoubleComplex *diag_batch,
+    const DSPDoubleComplex *inv_diag_batch,
+    const DSPDoubleComplex *hat_rhs_batch,
+    const DSPDoubleComplex *epos_batch,
+    int32_t gmres_restart,
+    int32_t gmres_max_iter,
+    double gmres_rtol,
+    DSPDoubleComplex *out_all_mu_chunk
 );
 
 bool psp_open_screen_cq_plan_solve_bin_cpu(

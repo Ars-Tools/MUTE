@@ -32,8 +32,8 @@ bool oscq_build_rhs_and_near_pools(PSPOpenScreenCQPlan *p) {
             const OSCQPatch3D *pan = &p->patches[col];
             double xi0 = 0.0, eta0 = 0.0;
             double const d = oscq_patch_point_distance(pan, vz, &xi0, &eta0);
-            int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pan->lu, xi0,  neg_ln_tol, 0.0, 12, NULL, NULL);
-            int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pan->lv, eta0, neg_ln_tol, 0.0, 12, NULL, NULL);
+            int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pan->lu, xi0,  neg_ln_tol, 0.0, 12, NULL, NULL);
+            int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pan->lv, eta0, neg_ln_tol, 0.0, 12, NULL, NULL);
             int32_t const v4 = (nu * nv + 3) / 4;
             int32_t const idx = z * N + col;
             p->rhs_offset[idx] = rhs_tot_v4;
@@ -59,8 +59,8 @@ bool oscq_build_rhs_and_near_pools(PSPOpenScreenCQPlan *p) {
                 double const d = oscq_patch_point_distance(pan, vz, &xi0, &eta0);
                 double u_n[OSCQ_MAX_1D_PTS], u_w[OSCQ_MAX_1D_PTS];
                 double v_n[OSCQ_MAX_1D_PTS], v_w[OSCQ_MAX_1D_PTS];
-                int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pan->lu, xi0,  neg_ln_tol, 0.0, 12, u_n, u_w);
-                int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pan->lv, eta0, neg_ln_tol, 0.0, 12, v_n, v_w);
+                int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pan->lu, xi0,  neg_ln_tol, 0.0, 12, u_n, u_w);
+                int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pan->lv, eta0, neg_ln_tol, 0.0, 12, v_n, v_w);
 
                 int32_t const idx  = z * N + col;
                 int32_t const off4 = p->rhs_offset[idx];
@@ -158,8 +158,8 @@ bool oscq_build_rhs_and_near_pools(PSPOpenScreenCQPlan *p) {
             double const gamma_v = fmin(2.0, fabs(simd_dot(rc_vec, pc->ty)) / rc_len + max_gy[col] + 0.5 * pc->lv / fmax(d, 0.25 * pc->lv));
             double const k_build = fmin(k_max, 40.0);
 
-            int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pc->lu, xi0,  neg_ln_tol, gamma_u * k_build, 14, NULL, NULL);
-            int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pc->lv, eta0, neg_ln_tol, gamma_v * k_build, 14, NULL, NULL);
+            int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pc->lu, xi0,  neg_ln_tol, gamma_u * k_build, 14, NULL, NULL);
+            int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pc->lv, eta0, neg_ln_tol, gamma_v * k_build, 14, NULL, NULL);
             int32_t const v4 = (nu * nv + 3) / 4;
 
             double const kr_u = (nu > 1) ? ((1.35 * (double)(nu - 1)) / fmax(1.0e-6, gamma_u * pc->lu)) : 1.0e9;
@@ -213,8 +213,8 @@ bool oscq_build_rhs_and_near_pools(PSPOpenScreenCQPlan *p) {
 
         double u_n[OSCQ_MAX_1D_PTS], u_w[OSCQ_MAX_1D_PTS];
         double v_n[OSCQ_MAX_1D_PTS], v_w[OSCQ_MAX_1D_PTS];
-        int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pc->lu, xi0,  neg_ln_tol, gamma_u * k_build, 14, u_n, u_w);
-        int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, -1.0, 1.0, d, pc->lv, eta0, neg_ln_tol, gamma_v * k_build, 14, v_n, v_w);
+        int32_t const nu = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pc->lu, xi0,  neg_ln_tol, gamma_u * k_build, 14, u_n, u_w);
+        int32_t const nv = oscq_build_1d_windowed_rule(sinh_hook, p->gl_nodes, p->gl_weights, -1.0, 1.0, d, pc->lv, eta0, neg_ln_tol, gamma_v * k_build, 14, v_n, v_w);
 
         double const ndot = simd_dot(pr->n, pc->n);
 
@@ -342,8 +342,8 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
         return false;
     }
 
-    double gl5_t[5], gl5_w[5];
-    if (!psp_ksp_gauss_legendre_rule(5, gl5_t, gl5_w)) return false;
+    const double *gl5_t = p->gl_nodes   + (5 * 4) / 2;
+    const double *gl5_w = p->gl_weights + (5 * 4) / 2;
 
     for (int32_t z = 0; z < Z; ++z) {
         simd_double3 const vz = p->sources[z];
@@ -463,8 +463,8 @@ double _Complex oscq_eval_smooth_pair_raw(
     double const gyr_c = -simd_dot(r_hat_c, pc->ty);
     double const ndot  = simd_dot(pr->n, pc->n);
 
-    double const k_eff_u = k_real * fmin(2.0, fabs(gx_c + gxr_c) + 0.5 * pc->lu / fmax(d, 0.5 * pc->lu));
-    double const k_eff_v = k_real * fmin(2.0, fabs(gy_c + gyr_c) + 0.5 * pc->lv / fmax(d, 0.5 * pc->lv));
+    double const k_eff_u = k_real * fmin(2.0, fabs(gx_c + gxr_c) + 0.5 * pc->lu / fmax(R_c, 0.5 * pc->lu));
+    double const k_eff_v = k_real * fmin(2.0, fabs(gy_c + gyr_c) + 0.5 * pc->lv / fmax(R_c, 0.5 * pc->lv));
     double const kl_max  = fmax(k_eff_u * pc->lu, k_eff_v * pc->lv);
     double const w_filon = oscq_smoothstep(8.5, 11.5, kl_max);
 
@@ -487,8 +487,7 @@ double _Complex oscq_eval_smooth_pair_raw(
                 double u_loc, v_loc, jac;
                 simd_double3 du_xi, dv_eta;
                 oscq_patch_eval_bilinear(pc, u_n[iu], v_n[iv], &u_loc, &v_loc, &jac, &du_xi, &dv_eta);
-                simd_double3 const y_pt = pc->pos + u_loc * pc->tx + v_loc * pc->ty;
-                simd_double3 const rv   = pr->pos - y_pt;
+                simd_double3 const rv = rc_vec - u_loc * pc->tx - v_loc * pc->ty;
                 double const rq = fmax(1.0e-9, simd_length(rv));
                 double const inv_rq = 1.0 / rq;
                 simd_double3 const rh = rv * inv_rq;
@@ -524,8 +523,7 @@ double _Complex oscq_eval_smooth_pair_raw(
             double u_loc, v_loc, jac;
             simd_double3 du_xi, dv_eta;
             oscq_patch_eval_bilinear(pc, xi, eta, &u_loc, &v_loc, &jac, &du_xi, &dv_eta);
-            simd_double3 const y_pt = pc->pos + u_loc * pc->tx + v_loc * pc->ty;
-            simd_double3 const rv   = pr->pos - y_pt;
+            simd_double3 const rv = rc_vec - u_loc * pc->tx - v_loc * pc->ty;
             double const rq = fmax(1.0e-9, simd_length(rv));
             double const inv_rq = 1.0 / rq;
             simd_double3 const rh = rv * inv_rq;
