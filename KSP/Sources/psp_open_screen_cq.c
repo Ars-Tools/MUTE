@@ -648,10 +648,20 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
                     double const epos_re = e_pos_s * cp,  epos_im =  e_pos_s * sp;
                     double const eneg_re = e_neg_s * cp,  eneg_im = -e_neg_s * sp;
 
-                    double _Complex const diag = oscq_eval_diag_patch_zone(
+                    double _Complex diag = oscq_eval_diag_patch_zone(
                         p, col, k_real,
                         p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
                     );
+                    // Near-field spherical wavefront Fresnel curvature correction `-|cos(theta_inc)| / (2 * r_c)`
+                    {
+                        double const r_col = p->R_pz[z_pad + col];
+                        double const gx_c  = p->g_inc_x[z_pad + col];
+                        double const gy_c  = p->g_inc_y[z_pad + col];
+                        double const cos_i = sqrt(fmax(0.0, 1.0 - fmin(1.0, gx_c * gx_c + gy_c * gy_c)));
+                        double const ka2   = (k_real * k_real) * (p->patches[col].area * (1.0 / M_PI));
+                        double const w_fr  = ka2 / (2.0 + ka2);
+                        diag -= (0.5 * cos_i / fmax(1.0e-3, r_col)) * w_fr;
+                    }
                     double const dr = creal(diag), di = cimag(diag);
                     double const inv_d2 = 1.0 / fma(dr, dr, di * di);
 

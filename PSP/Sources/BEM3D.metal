@@ -569,7 +569,7 @@ static inline float2 oscq_eval_far_pair_gpu(
     const float k_eff_u = k_re * min(2.0f, fabs(gx_c + gxr_c) + 0.5f * pc_lu / max(R_c, 0.5f * pc_lu));
     const float k_eff_v = k_re * min(2.0f, fabs(gy_c + gyr_c) + 0.5f * pc_lv / max(R_c, 0.5f * pc_lv));
     const float kl_max  = max(k_eff_u * pc_lu, k_eff_v * pc_lv);
-    const float t_filon = clamp((kl_max - 8.5f) * (1.0f / 3.0f), 0.0f, 1.0f);
+    const float t_filon = clamp((kl_max - 12.0f) * 0.25f, 0.0f, 1.0f);
     const float w_filon = t_filon * t_filon * (3.0f - 2.0f * t_filon);
 
     float2 val_gl = float2(0.0f);

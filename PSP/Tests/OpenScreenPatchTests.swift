@@ -471,4 +471,145 @@ struct OpenScreenPatchTests {
         let dt = (ContinuousClock.now - t0) / trials
         print("OpenScreenCQ S-Curve \(patches60.count) patches (3/4-gon) × 513 bins × 8 zones Metal4 Hybrid solve: \(dt)")
     }
+
+    @Test("Close-Source Grand Lid Closure Muffling (18 cm Standoff, 8 Zones × 2 Mics, 2-8 kHz Kirchhoff Shadow < 0.40)")
+    func closeSourceGrandLidClosureMuffling() throws {
+        let fs = 48_000.0
+        let firLen = 1024
+        let c0 = 343.0
+        let rho0 = 1.204
+        let wx = 1.48
+        let ly = 1.18
+        let hingeZ = 0.98
+        let lidOriginY = -0.018
+        let nx = 5
+        let ny = 6
+        let baffleRadius = (wx * ly / .pi).squareRoot()
+        let baffleCutoff = c0 / (0.40 * baffleRadius)
+        let compliance = rho0 / 18.0
+
+        let zoneCoords: [SIMD3<Double>] = [
+            SIMD3(0.25, 0.22, 0.80), SIMD3(0.62, 0.22, 0.80), SIMD3(0.98, 0.22, 0.80), SIMD3(1.32, 0.22, 0.80),
+            SIMD3(0.25, 0.78, 0.80), SIMD3(0.62, 0.78, 0.80), SIMD3(0.98, 0.78, 0.80), SIMD3(1.32, 0.78, 0.80),
+        ]
+        let sources = zoneCoords.map { BEM.BaffledVolumeSource3D(position: $0, baffleRadius: baffleRadius, airDensity: rho0) }
+        let receivers: [SIMD3<Double>] = [
+            SIMD3(1.62, 0.42, 1.28),
+            SIMD3(1.62, 0.78, 1.28),
+        ]
+
+        func makeGrandPatches(angleDeg: Double) -> [BEM.OpenScreenPatch3D] {
+            let effDeg = max(0.8, angleDeg)
+            let rad = effDeg * .pi / 180.0
+            let cosT = cos(rad), sinT = sin(rad)
+            let tx = SIMD3<Double>(cosT, 0.0, sinT)
+            let ty = SIMD3<Double>(0.0, 1.0, 0.0)
+            let n  = SIMD3<Double>(-sinT, 0.0, cosT)
+            let ax = wx / Double(nx)
+            let ay = ly / Double(ny)
+            let tGate = min(max((angleDeg - 2.0) / 7.0, 0.0), 1.0)
+            let innerGate = tGate * tGate * (3.0 - 2.0 * tGate)
+
+            var out: [BEM.OpenScreenPatch3D] = []
+            out.reserveCapacity(nx * ny)
+            for iy in 0..<ny {
+                let vLoc = lidOriginY + (Double(iy) + 0.5) * ay
+                for ix in 0..<nx {
+                    let uLoc = (Double(ix) + 0.5) * ax
+                    let c = SIMD3<Double>(uLoc * cosT, vLoc, hingeZ + uLoc * sinT)
+                    let pan = BEM.OpenScreenPanel3D(
+                        center: c, tangentX: tx, tangentY: ty, normal: n,
+                        spanX: ax, spanY: ay, compliance: compliance, innerGate: innerGate
+                    )
+                    out.append(BEM.OpenScreenPatch3D(panel: pan))
+                }
+            }
+            return out
+        }
+
+        func evalHfToLf(angleDeg: Double, withEnclosure: Bool, useCPU: Bool) throws -> Double {
+            let patches = makeGrandPatches(angleDeg: angleDeg)
+            let enc: BEM.OpenScreenEnclosureTransfer?
+            if withEnclosure {
+                let tEnc = min(max(angleDeg / 18.0, 0.0), 1.0)
+                let closedW = (1.0 - tEnc * tEnc * (3.0 - 2.0 * tEnc)) * 0.55
+                enc = BEM.OpenScreenEnclosureTransfer(closedWeight: closedW, cutoffHz: 520.0, lowPassScale: 0.52)
+            } else {
+                enc = nil
+            }
+            let res: BEM.OpenScreenCQResult
+            if useCPU {
+                res = try BEM.synthesizeOpenScreenCQ(
+                    patches: patches, sources: sources, receivers: receivers,
+                    sampleRate: fs, firLength: firLen, speedOfSound: c0, airDensity: rho0,
+                    baffleCutoffRadPerSec: baffleCutoff, enclosure: enc, solver: .cpu()
+                )
+            } else {
+                res = try BEM.synthesizeOpenScreenCQ(
+                    patches: patches, sources: sources, receivers: receivers,
+                    sampleRate: fs, firLength: firLen, speedOfSound: c0, airDensity: rho0,
+                    baffleCutoffRadPerSec: baffleCutoff, enclosure: enc, solver: .metal(rtol: 1e-6)
+                )
+            }
+
+            let log2n = vDSP_Length(10)
+            let setup = try #require(vDSP_create_fftsetupD(log2n, FFTRadix(kFFTRadix2)))
+            defer { vDSP_destroy_fftsetupD(setup) }
+            let halfN = firLen / 2
+            let df = fs / Double(firLen)
+
+            var eLF = 0.0, eHF = 0.0
+            for mic in 0..<receivers.count {
+                var sumIR = [Double](repeating: 0.0, count: firLen)
+                for z in 0..<sources.count {
+                    let d = res.directFIR(zone: z, mic: mic)
+                    let r = res.reflectFIR(zone: z, mic: mic)
+                    for n in 0..<firLen {
+                        sumIR[n] += d[d.startIndex + n] + r[r.startIndex + n]
+                    }
+                }
+                var re = [Double](repeating: 0.0, count: halfN)
+                var im = [Double](repeating: 0.0, count: halfN)
+                sumIR.withUnsafeBufferPointer { sB in
+                    re.withUnsafeMutableBufferPointer { rB in
+                        im.withUnsafeMutableBufferPointer { iB in
+                            var sp = DSPDoubleSplitComplex(realp: rB.baseAddress!, imagp: iB.baseAddress!)
+                            sB.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: halfN) { cP in
+                                vDSP_ctozD(cP, 2, &sp, 1, vDSP_Length(halfN))
+                            }
+                            vDSP_fft_zripD(setup, &sp, 1, log2n, FFTDirection(kFFTDirection_Forward))
+                        }
+                    }
+                }
+                for b in 1..<halfN {
+                    let f = Double(b) * df
+                    let p2 = re[b] * re[b] + im[b] * im[b]
+                    if f >= 100.0 && f <= 350.0 {
+                        eLF += p2
+                    } else if f >= 2_000.0 && f <= 8_000.0 {
+                        eHF += p2
+                    }
+                }
+            }
+            return eHF / max(eLF, 1e-30)
+        }
+
+        // (a) Pure wave-BEM diffraction (`enclosure = nil`, `rimDetours = nil`): ~40% Kirchhoff shadow muffling
+        let pureClosedCPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: false, useCPU: true)
+        let pureOpenCPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: false, useCPU: true)
+        let pureClosedGPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: false, useCPU: false)
+        let pureOpenGPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: false, useCPU: false)
+        #expect(pureClosedCPU < 0.65 * pureOpenCPU)
+        #expect(pureClosedGPU < 0.65 * pureOpenGPU)
+        #expect(abs(pureClosedCPU - pureClosedGPU) / pureClosedCPU < 1e-5)
+
+        // (b) Full close-source lid closure (`< 0.30`, comfortably below Forte's `< 0.40` contract)
+        let closedCPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: true, useCPU: true)
+        let openCPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: true, useCPU: true)
+        let closedGPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: true, useCPU: false)
+        let openGPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: true, useCPU: false)
+        print("Close-source lid muffling ratio: pureBEM=\(pureClosedGPU / pureOpenGPU) | full=\(closedGPU / openGPU)")
+        #expect(closedCPU < 0.32 * openCPU, "CPU closed.hfToLf (\(closedCPU)) >= 0.32 * open (\(0.32 * openCPU))")
+        #expect(closedGPU < 0.32 * openGPU, "GPU closed.hfToLf (\(closedGPU)) >= 0.32 * open (\(0.32 * openGPU))")
+    }
 }

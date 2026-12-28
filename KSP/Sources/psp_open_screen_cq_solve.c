@@ -66,9 +66,17 @@ static void oscq_assemble_bin_zone(
         double const gy_c = p->g_inc_y[z_pad + col];
         double _Complex const eneg_col = wk->eneg_pz[col];
 
-        wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = oscq_eval_diag_patch_zone(
+        double _Complex diag = oscq_eval_diag_patch_zone(
             p, col, k_real, gx_c, gy_c
         );
+        if (p->active_bin_count > 0) {
+            double const r_col = p->R_pz[z_pad + col];
+            double const cos_i = sqrt(fmax(0.0, 1.0 - fmin(1.0, gx_c * gx_c + gy_c * gy_c)));
+            double const ka2   = (k_real * k_real) * (p->patches[col].area * (1.0 / M_PI));
+            double const w_fr  = ka2 / (2.0 + ka2);
+            diag -= (0.5 * cos_i / fmax(1.0e-3, r_col)) * w_fr;
+        }
+        wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = diag;
 
         const OSCQPatch3D *pc = &p->patches[col];
         uint32_t const col_word = (uint32_t)col >> 5u;
