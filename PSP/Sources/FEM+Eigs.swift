@@ -78,10 +78,16 @@ public func _pspMuteLinAlgEigsLowest(
 }
 
 extension FEM {
-    /// Register `MUTE.PSP`'s `MUSE.LinAlg.eigs` callback into `MUTE.KSP` (`psp_general_plate_register_eigs_hook`)
-    /// so static builds with `-dead_strip` retain and bind the eigensolver deterministically.
-    public static func installKSPHooks() {
+    @usableFromInline
+    static func registerEigsHook() {
         psp_general_plate_register_eigs_hook(_pspMuteLinAlgEigsLowest)
+    }
+
+    /// Register `MUTE.PSP`'s `MUSE.LinAlg.eigs` and `MUSE.Integrate` callbacks into `MUTE.KSP`
+    /// so static builds with `-dead_strip` retain and bind all numerical hooks deterministically.
+    public static func installKSPHooks() {
+        registerEigsHook()
+        BEM.registerQuadratureHooks()
     }
 
     /// Diagnostic status returned by `FEM.lowestEigenpairs`.

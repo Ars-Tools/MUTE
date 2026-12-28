@@ -75,19 +75,10 @@ internal func femAssembleLowerSymmetricCSC(
 	return (columnStarts, outRows, outK, outM)
 }
 
-// 4-point Gauss-Legendre quadrature mapped onto [0, 1] (exact up to polynomial degree 7)
-private let gl4Nodes01: [Float64] = [
-	0.5 * (1.0 - 0.86113631159405257522),
-	0.5 * (1.0 - 0.33998104358485626480),
-	0.5 * (1.0 + 0.33998104358485626480),
-	0.5 * (1.0 + 0.86113631159405257522)
-]
-private let gl4Weights01: [Float64] = [
-	0.5 * 0.34785484513745385737,
-	0.5 * 0.65214515486254614263,
-	0.5 * 0.65214515486254614263,
-	0.5 * 0.34785484513745385737
-]
+// 4-point Gauss-Legendre quadrature mapped onto [0, 1] via `MUSE.Integrate` (exact up to polynomial degree 7)
+private let gl4Rule = GaussLegendre(order: 4)
+private let gl4Nodes01: [Float64] = gl4Rule.nodes.map { fma(0.5, $0, 0.5) }
+private let gl4Weights01: [Float64] = gl4Rule.weights.map { 0.5 * $0 }
 
 // MARK: - 1. 1D Non-Uniform C¹ Cubic Hermite / Locking-Free Timoshenko Beam (`FEM.Beam1D`)
 

@@ -7,7 +7,7 @@
 import protocol DSP.Stream
 import protocol DSP.Frequency
 import Numerics
-import func ESP.GaussLegendre
+import Integrate
 import Signal
 import simd
 // Evaluate the Optimal-L characteristic without expanding powers of x or s.
@@ -25,7 +25,8 @@ struct PapoulisPrototype {
         degree = n.isMultiple(of: 2) ? (n - 2) / 2 : (n - 1) / 2
         // The integrand has degree n - 1 in u. An m-point Gauss rule
         // integrates through degree 2m - 1, including complex coefficients.
-        quadrature = GaussLegendre(order: (n + 1) / 2).map { .init(fma(0.5, $0.x, 0.5), 0.5 * $0.y) }
+        let gl = GaussLegendre(order: (n + 1) / 2)
+        quadrature = zip(gl.nodes, gl.weights).map { .init(fma(0.5, $0, 0.5), 0.5 * $1) }
     }
 
     @inlinable

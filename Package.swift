@@ -165,7 +165,10 @@ let package = Package(
         ),
         .testTarget(
             name: "ESPTests",
-            dependencies: ["ESP"],
+            dependencies: [
+                "ESP",
+                .product(name: "MUSE.Algorithms", package: "MUSE"),
+            ],
             path: "ESP/Tests",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
@@ -302,6 +305,7 @@ let package = Package(
             dependencies: [
                 "PSP",
                 .product(name: "MUSE.Primitives", package: "MUSE"),
+                .product(name: "MUSE.Algorithms", package: "MUSE"),
                 .product(name: "MUSE.Special", package: "MUSE"),
             ],
             path: "PSP/Tests",

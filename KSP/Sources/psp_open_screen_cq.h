@@ -50,6 +50,41 @@ typedef struct {
 /// Recommended power-of-two causal FIR length (~21.3 ms window: <=52k -> 1024, <=104k -> 2048, >104k -> 4096).
 int32_t psp_open_screen_cq_recommended_fir_length(double sample_rate_hz);
 
+/// External 1D Gauss-Legendre rule provider (`[-1, 1]` nodes & weights of length `order`, backed by `MUSE.Integrate`).
+typedef bool (*PSPGaussLegendreRuleHook)(
+    int32_t order,
+    double *out_nodes,
+    double *out_weights
+);
+
+/// External 1D Johnston-Elliott `sinh`-transformed quadrature mapper (`MUSE.Integrate.JohnstonSinh.map1DInto`).
+typedef void (*PSPJohnstonSinh1DMapHook)(
+    const double *gl_nodes,
+    const double *gl_weights,
+    int32_t count,
+    double lower,
+    double upper,
+    double projection,
+    double standoff,
+    double min_standoff,
+    double *out_nodes,
+    double *out_weights
+);
+
+/// Register `MUSE.Integrate` Gauss-Legendre and Johnston `sinh` quadrature hooks into `MUTE.KSP`
+/// (falls back automatically to `dlsym` symbols `psp_mute_integrate_gauss_legendre` / `psp_mute_integrate_johnston_sinh_1d`).
+void psp_open_screen_cq_register_quadrature_hooks(
+    PSPGaussLegendreRuleHook _Nullable gl_hook,
+    PSPJohnstonSinh1DMapHook _Nullable sinh_hook
+);
+
+/// Populate `[-1, 1]` Gauss-Legendre `nodes` and `weights` of length `order` via the registered `MUSE.Integrate` hook.
+bool psp_ksp_gauss_legendre_rule(
+    int32_t order,
+    double * _Nullable out_nodes,
+    double * _Nullable out_weights
+);
+
 /// Solve full-band phase-extracted 3D panel CQ-BEM on CPU (parallel Accelerate LAPACK `zgesv_` + NEON SIMD)
 /// and synthesize causal separated `(out_h_direct, out_h_reflect)` FIRs of shape `[source_count * receiver_count * fir_length]`.
 bool psp_open_screen_cq_solve(

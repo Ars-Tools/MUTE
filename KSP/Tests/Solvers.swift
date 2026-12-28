@@ -11,25 +11,6 @@ import Accelerate
 //@Suite
 //struct SolverTestCases {
 //    @Test
-//    func GL() {
-//        guard let object = gl_quadrature_create(8) else {
-//            Issue.record()
-//            return
-//        }
-//        defer {
-//            gl_quadrature_destroy(object)
-//        }
-//        let x = [1,2,3]
-//        bem2_create(3.5, 3, 3) {
-//            _ = $1
-//            print(x)
-//            return.init(position: .zero,
-//                        gradient: .zero)
-//        }
-////        #expect(result == 72 - 9)
-//        //SIMD2<Double>(-0.3825, -0.8249999999999998)
-//    }
-//    @Test
 //    func lu() {
 //        let solver = lu_solver_create(4, 4) {
 //            for k in 0..<4 {

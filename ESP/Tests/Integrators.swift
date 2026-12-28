@@ -1,13 +1,14 @@
-import Testing
+import Integrate
 import Numerics
 import simd
+import Testing
 @testable import ESP
 
 @Suite
 struct GaussLegendreTestCase {
     @Test(arguments: Array(1...16) + [32, 64])
     func standardMoments(count: Int) {
-        let rule = Integrators.GaussLegendre(count: count)
+        let rule = GaussLegendre(order: count)
         #expect(rule.anchor.count == count)
         #expect(rule.weight.count == count)
         #expect(rule.anchor.allSatisfy { $0 > -1 && $0 < 1 })
@@ -22,7 +23,7 @@ struct GaussLegendreTestCase {
 
     @Test
     func onePointAndIntervalMapping() {
-        let rule = Integrators.GaussLegendre(count: 1)
+        let rule = GaussLegendre(order: 1)
         #expect(rule.anchor == [0])
         #expect(rule.weight == [2])
         let constant: Double = rule.integrate(over: -2...3) { _ in 1 }
@@ -33,7 +34,7 @@ struct GaussLegendreTestCase {
 
     @Test
     func complexAndZeroLengthInterval() {
-        let rule = Integrators.GaussLegendre(count: 3)
+        let rule = GaussLegendre(order: 3)
         let value: Complex128 = rule.integrate(over: -2...3) { x in
             .init(real: x * x, imag: x)
         }
@@ -44,22 +45,10 @@ struct GaussLegendreTestCase {
     }
 
     @Test
-    func batchAndNestedIntegration() {
-        let rule = Integrators.GaussLegendre(count: 3)
-        let real: Double = rule.integrate(over: -2...3) { x, y in
-            for i in x.indices { y[i] = x[i] * x[i] }
-        }
-        #expect(abs(real - 35.0 / 3) < 2e-14)
-        let complex: Complex128 = rule.integrate(over: -2...3) { x, y in
-            #expect(x.count == y.count)
-            for i in x.indices { y[i] = .init(real: x[i] * x[i], imag: x[i]) }
-        }
-        #expect(abs(complex.real - real) < 2e-14)
-        #expect(abs(complex.imag - 2.5) < 2e-14)
-        let nested: Complex128 = rule.integrate(over: 0...1) { x, y in
-            for i in x.indices {
-                y[i] = rule.integrate(over: 0...1) { u in Complex128(real: x[i] * u, imag: 1) }
-            }
+    func nestedIntegration() {
+        let rule = GaussLegendre(order: 3)
+        let nested: Complex128 = rule.integrate(over: 0...1) { x in
+            rule.integrate(over: 0...1) { u in Complex128(real: x * u, imag: 1) }
         }
         #expect(abs(nested.real - 0.25) < 2e-14)
         #expect(abs(nested.imag - 1) < 2e-14)

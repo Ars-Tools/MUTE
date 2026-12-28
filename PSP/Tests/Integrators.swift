@@ -1,69 +1,70 @@
 //
-//  Gauss-Legendre.swift
-//  MUTE
+//  Integrators.swift
+//  MUTE — Verification of `MUSE.Integrate` & `MUSE.Geometry` Re-exports and KSP C Quadrature Hooks
 //
-//  Created by Kota on 6/4/26.
-//
-import Testing
 import Accelerate
+import Acoustica
 import Numerics
 import simd
-@testable import ESP
+import Testing
 @testable import PSP
+
 @Suite
 struct IntegratorsTestCases {
-    @Test
-    func le() {
-        print(Legendre(n: 12, x: 0.3))
-    }
     @Test
     func euler() {
         #expect((0.577215664901532860606512090082 - BEM.γ).magnitude < .ulpOfOne.squareRoot())
     }
-    @Test
-    func pₙ() {
-        print(Legendre(n: 1, x: 0.3))
-        print(Legendre(n: 1, x: 0.6))
+
+    @Test(arguments: [5, 4, 12])
+    func kspQuadratureHookMatchesMUSEIntegrate(count: Int) {
+        BEM.installKSPHooks()
+        let rule = GaussLegendre(order: count)
+        var cNodes = [Double](repeating: 0.0, count: count)
+        var cWeights = [Double](repeating: 0.0, count: count)
+        let ok = psp_ksp_gauss_legendre_rule(Int32(count), &cNodes, &cWeights)
+        #expect(ok)
+        #expect(cNodes == rule.nodes)
+        #expect(cWeights == rule.weights)
     }
-    @Test(arguments: [5, 4])
-    func gsi(count: Int) {
-        let integrator = Integrators.GaussLegendre(count: count)
-        print(Array(zip(integrator.anchor, integrator.weight).map(SIMD2<Float64>.init(x:y:))))
-        print(GaussLegendre(order: count))
-    }
+
     @Test
-    func point_weight() {
-        print(GaussLegendre(order: 1))
-        print(GaussLegendre(order: 2))
-        print(GaussLegendre(order: 3))
-        print(GaussLegendre(order: 4))
-        print(GaussLegendre(order: 5))
-        print(GaussLegendre(order: 6))
-        print(GaussLegendre(order: 7))
-    }
-    @Test
-    func arc() async throws {
-        func tangent(θ: Float64) -> SIMD2<Float64> {
-            switch __sincospi_stret(θ) {
-            case let e:
-                .init(-e.__sinval, e.__cosval)
-            }
+    func johnstonSinhHookAndReExportedGeometry() {
+        // Verify `Geometry2D` / `Geometry3D` & `JohnstonSinh` are transparently re-exported by `import PSP`
+        let arc = Geometry2D.Arc(x: 0, y: 0, r: 1, θ: 0...0.25)
+        let gl = GaussLegendre(order: 8)
+        let arcLen = gl.integrate(over: 0...1) { arc.sample(at: $0).jacobian }
+        #expect(abs(arcLen - 0.5 * .pi) < 1e-12)
+
+        let gl5 = GaussLegendre(order: 5)
+        let lo = -0.25, hi = 0.25, u0 = 0.05, b = 0.04
+        var outU = [Double](repeating: 0.0, count: 5)
+        var outW = [Double](repeating: 0.0, count: 5)
+        gl5.withUnsafePointers { nPtr, wPtr, cnt in
+            _pspMuteIntegrateJohnstonSinh1D(
+                nPtr, wPtr, Int32(cnt),
+                lo, hi, u0, b, 1.0e-3,
+                &outU, &outW
+            )
         }
-        let Γ = 0.5 * GaussLegendre(order: 3).reduce(0) {
-            fma(length(tangent(θ: fma($1.x, 0.5, 0.5))), $1.y, $0)
+        // Johnston-Elliott `sinh` map analytically regularizes `1 / sqrt((u - u0)^2 + b^2)` to a constant in `eta`,
+        // so even 5-point GL achieves `< 1e-14` machine precision!
+        var nearSing = 0.0
+        for q in 0..<5 {
+            nearSing += outW[q] / hypot(outU[q] - u0, b)
         }
-        let γ = Quadrature(integrator: .qng).integrate(over: 0...1) {
-            length(tangent(θ: $0))
-        }
-        print(Γ)
-        print(γ)
+        let exactNearSing = asinh((hi - u0) / b) - asinh((lo - u0) / b)
+        #expect(abs(nearSing - exactNearSing) < 1e-14)
     }
+
     @Test
-    func x2() {
-        let integrator = Integrators.GaussLegendre(count: 4)
-        let y = integrator.integrate(over: 1...6) {
+    func complexIntegration() {
+        let integrator = GaussLegendre(order: 4)
+        let y: Complex128 = integrator.integrate(over: 1...6) {
             Complex128(real: exp($0), imag: 1.0 / $0)
         }
-        print(y)
+        let exactReal = exp(6.0) - exp(1.0)
+        #expect(abs(y.real - exactReal) / exactReal < 1e-3)
+        #expect(y.imag > 0.0)
     }
 }

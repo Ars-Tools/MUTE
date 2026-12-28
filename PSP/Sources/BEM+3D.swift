@@ -4,7 +4,7 @@
 //
 //  Created by Kota on 7/23/26.
 //
-import ESP
+import Integrate
 import func simd.cos
 import func simd.dot
 import func simd.length
@@ -16,7 +16,7 @@ import Numerics
 
 extension BEM {
     public struct Solver3D<Elements: RandomAccessCollection<any Geometry3D.Face>, Solver: PSP.Solver.`Protocol`> where Elements.Index: Strideable, Elements.Index.Stride == Int {
-        @usableFromInline let quadrature: Integrators.GaussLegendre
+        @usableFromInline let quadrature: GaussLegendre
         @usableFromInline let number: Float64
         @usableFromInline let elements: Elements
         @usableFromInline let solver: Solver
@@ -58,7 +58,7 @@ extension BEM.Solver3D {
 extension BEM.Solver3D {
     @inlinable
     static func integrate(over face: any Geometry3D.Face,
-                          quadrature q: Integrators.GaussLegendre,
+                          quadrature q: GaussLegendre,
                           body: (Geometry3D.Sample) -> Complex128) -> Complex128 {
         q.integrate(over: 0...1) { ξ in
             let span = 1 - ξ
@@ -71,7 +71,7 @@ extension BEM.Solver3D {
 
     @inlinable@inline(__always)@_transparent
     static func Layer₂(number: Float64,
-                       target: any Geometry3D.Face, quadrature qₜ: Integrators.GaussLegendre,
+                       target: any Geometry3D.Face, quadrature qₜ: GaussLegendre,
                        tolerance: Float64 = .ulpOfOne) -> Complex128 {
         integrate(over: target, quadrature: qₜ) { sampleₜ in
             integrate(over: target, quadrature: qₜ) { sampleₛ in
@@ -83,8 +83,8 @@ extension BEM.Solver3D {
 
     @inlinable@inline(__always)@_transparent
     static func Layer₂(number: Float64,
-                       target: any Geometry3D.Face, quadrature qₜ: Integrators.GaussLegendre,
-                       source: any Geometry3D.Face, quadrature qₛ: Integrators.GaussLegendre) -> Complex128 {
+                       target: any Geometry3D.Face, quadrature qₜ: GaussLegendre,
+                       source: any Geometry3D.Face, quadrature qₛ: GaussLegendre) -> Complex128 {
         integrate(over: target, quadrature: qₜ) { sampleₜ in
             integrate(over: source, quadrature: qₛ) { sampleₛ in
                 Self.Kernel₁(k: number, x: sampleₜ.position, y: sampleₛ.position, n: sampleₛ.normal)
@@ -96,7 +96,7 @@ extension BEM.Solver3D {
 extension BEM.Solver3D where Solver == PSP.Solver.LU {
     @inlinable
     init(number wavelength: Float64, quadrature order: Int = 4, boundaries: Elements) throws {
-        quadrature = .init(count: order)
+        quadrature = .init(order: order)
         number = wavelength
         elements = boundaries
         solver = try Solver(count: elements.count) { [number, quadrature, elements] matrix, leading in

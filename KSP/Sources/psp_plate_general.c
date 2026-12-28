@@ -4,7 +4,6 @@
 //         + Passive 2-Port Foster Above-Band Continuum Completion
 //
 #include "psp_plate_general.h"
-#include "gl_quadrature.h"
 #include <Accelerate/Accelerate.h>
 #include <dlfcn.h>
 #include <simd/simd.h>

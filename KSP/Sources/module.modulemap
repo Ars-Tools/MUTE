@@ -32,7 +32,6 @@ module KSP {
 	export *
 }
 module Acoustica {
-    header "gl_quadrature.h"
     header "bem.h"
     header "psp_direct_bem.h"
     header "psp_fem_helmholtz.h"
@@ -45,11 +44,6 @@ module Acoustica {
     header "psp_ga_fdn.h"
     export *
 }
-//module ComplexSolvers {
-//    header "lu_solver.h"
-//    header "gl_quadrature.h"
-//    export *
-//}
 module AUExtension {
 	header "AUParameterNode+.h"
 	export *

@@ -4,54 +4,69 @@
 //         and Scaled Diagonal/RHS Batch Preparation for Phase-Extracted 3D Panel CQ-BEM
 //
 #include "psp_open_screen_cq_priv.h"
-#include "gl_quadrature.h"
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <float.h>
+#include <stdatomic.h>
 
-static void oscq_map_sinh_1d_gl5(const double *gl_t,
-                                 const double *gl_w,
-                                 double lo, double hi,
-                                 double u0, double b_raw,
-                                 double out_u[OSCQ_GL2D_ORDER],
-                                 double out_w[OSCQ_GL2D_ORDER]) {
-    double const b = fmax(1.0e-3, b_raw);
-    double const eta_lo = asinh((lo - u0) / b);
-    double const eta_hi = asinh((hi - u0) / b);
-    double const mu  = 0.5 * (eta_hi - eta_lo);
-    double const mid = 0.5 * (eta_hi + eta_lo);
+static _Atomic(PSPGaussLegendreRuleHook) g_oscq_gl_hook = NULL;
+static _Atomic(PSPJohnstonSinh1DMapHook) g_oscq_sinh_hook = NULL;
 
-    double tau[OSCQ_GL2D_ORDER];
-    double sh[OSCQ_GL2D_ORDER];
-    double ch[OSCQ_GL2D_ORDER];
-    int const n_i = OSCQ_GL2D_ORDER;
-
-    vDSP_vsmsaD(gl_t, 1, &mu, &mid, tau, 1, OSCQ_GL2D_ORDER);
-    vvsinh(sh, tau, &n_i);
-    vvcosh(ch, tau, &n_i);
-
-    vDSP_vsmsaD(sh, 1, &b, &u0, out_u, 1, OSCQ_GL2D_ORDER);
-    double const jac_scale = b * mu;
-    vDSP_vmulD(gl_w, 1, ch, 1, out_w, 1, OSCQ_GL2D_ORDER);
-    vDSP_vsmulD(out_w, 1, &jac_scale, out_w, 1, OSCQ_GL2D_ORDER);
+void psp_open_screen_cq_register_quadrature_hooks(
+    PSPGaussLegendreRuleHook _Nullable gl_hook,
+    PSPJohnstonSinh1DMapHook _Nullable sinh_hook
+) {
+    atomic_store_explicit(&g_oscq_gl_hook, gl_hook, memory_order_release);
+    atomic_store_explicit(&g_oscq_sinh_hook, sinh_hook, memory_order_release);
 }
 
-static void oscq_build_sinh_2d_gl5(const gl_quadrature_t *gl5,
+static PSPGaussLegendreRuleHook _Nullable oscq_resolve_gl_hook(void) {
+    PSPGaussLegendreRuleHook hook = atomic_load_explicit(&g_oscq_gl_hook, memory_order_acquire);
+    if (hook) return hook;
+    hook = (PSPGaussLegendreRuleHook)dlsym(RTLD_DEFAULT, "psp_mute_integrate_gauss_legendre");
+    if (hook) {
+        atomic_store_explicit(&g_oscq_gl_hook, hook, memory_order_release);
+    }
+    return hook;
+}
+
+static PSPJohnstonSinh1DMapHook _Nullable oscq_resolve_sinh_hook(void) {
+    PSPJohnstonSinh1DMapHook hook = atomic_load_explicit(&g_oscq_sinh_hook, memory_order_acquire);
+    if (hook) return hook;
+    hook = (PSPJohnstonSinh1DMapHook)dlsym(RTLD_DEFAULT, "psp_mute_integrate_johnston_sinh_1d");
+    if (hook) {
+        atomic_store_explicit(&g_oscq_sinh_hook, hook, memory_order_release);
+    }
+    return hook;
+}
+
+bool psp_ksp_gauss_legendre_rule(
+    int32_t order,
+    double * _Nullable out_nodes,
+    double * _Nullable out_weights
+) {
+    if (order < 1 || !out_nodes || !out_weights) return false;
+    PSPGaussLegendreRuleHook const hook = oscq_resolve_gl_hook();
+    return hook ? hook(order, out_nodes, out_weights) : false;
+}
+
+static void oscq_build_sinh_2d_gl5(const double gl_t[OSCQ_GL2D_ORDER],
+                                   const double gl_w[OSCQ_GL2D_ORDER],
+                                   PSPJohnstonSinh1DMapHook sinh_map,
                                    double ax, double ay,
                                    simd_double2 proj, double standoff,
                                    simd_double2 out_pts[OSCQ_GL2D_PTS],
                                    double out_w2d[OSCQ_GL2D_PTS],
                                    double out_du[OSCQ_GL2D_PTS],
                                    double out_dv[OSCQ_GL2D_PTS]) {
-    const double *gl_t = gl5->factor;
-    const double *gl_w = gl5->factor + OSCQ_GL2D_ORDER;
     double u[OSCQ_GL2D_ORDER], wu[OSCQ_GL2D_ORDER];
     double v[OSCQ_GL2D_ORDER], wv[OSCQ_GL2D_ORDER];
 
     double const px = oscq_clampd(proj.x, -0.65 * ax, +0.65 * ax);
     double const py = oscq_clampd(proj.y, -0.65 * ay, +0.65 * ay);
 
-    oscq_map_sinh_1d_gl5(gl_t, gl_w, -0.5 * ax, +0.5 * ax, px, standoff, u, wu);
-    oscq_map_sinh_1d_gl5(gl_t, gl_w, -0.5 * ay, +0.5 * ay, py, standoff, v, wv);
+    sinh_map(gl_t, gl_w, OSCQ_GL2D_ORDER, -0.5 * ax, +0.5 * ax, px, standoff, 1.0e-3, u, wu);
+    sinh_map(gl_t, gl_w, OSCQ_GL2D_ORDER, -0.5 * ay, +0.5 * ay, py, standoff, 1.0e-3, v, wv);
 
     for (int ix = 0; ix < OSCQ_GL2D_ORDER; ix++) {
         for (int iy = 0; iy < OSCQ_GL2D_ORDER; iy++) {
@@ -338,8 +353,9 @@ static PSPOpenScreenCQPlan * _Nullable oscq_plan_create_internal(
     }
 
     if (build_radiation) {
-        gl_quadrature_t const * const gl5 = gl_quadrature_create(OSCQ_GL2D_ORDER);
-        if (!gl5) {
+        double gl5_t[OSCQ_GL2D_ORDER], gl5_w[OSCQ_GL2D_ORDER];
+        PSPJohnstonSinh1DMapHook const sinh_hook = oscq_resolve_sinh_hook();
+        if (!sinh_hook || !psp_ksp_gauss_legendre_rule(OSCQ_GL2D_ORDER, gl5_t, gl5_w)) {
             psp_open_screen_cq_plan_destroy(p);
             return NULL;
         }
@@ -367,7 +383,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_plan_create_internal(
                     simd_double2 const proj = (h_m * p_s + h_s * p_m) / (h_s + h_m);
                     double const h_eff = fmax(0.02, (h_s * h_m) / (h_s + h_m));
 
-                    oscq_build_sinh_2d_gl5(gl5, pan->ax, pan->ay, proj, h_eff, pts_2d, w_2d, du_2d, dv_2d);
+                    oscq_build_sinh_2d_gl5(gl5_t, gl5_w, sinh_hook, pan->ax, pan->ay, proj, h_eff, pts_2d, w_2d, du_2d, dv_2d);
 
                     OSCQRadQuad *rq = &p->rad_quad[zm_idx * (size_t)N + (size_t)e];
                     double w_in = 0.0;
@@ -425,21 +441,18 @@ static PSPOpenScreenCQPlan * _Nullable oscq_plan_create_internal(
                 p->max_r_lid[zm_idx] = max_path;
             }
         }
-        gl_quadrature_destroy(gl5);
     }
 
     if (!build_operator) {
         return p;
     }
 
-    gl_quadrature_t const * const gl12 = gl_quadrature_create(OSCQ_DIAG_GL_ORDER);
-    if (!gl12) {
+    double gl12_t[OSCQ_DIAG_GL_ORDER], gl12_w[OSCQ_DIAG_GL_ORDER];
+    if (!psp_ksp_gauss_legendre_rule(OSCQ_DIAG_GL_ORDER, gl12_t, gl12_w)) {
         psp_open_screen_cq_plan_destroy(p);
         return NULL;
     }
 
-    const double *gl12_t = gl12->factor;
-    const double *gl12_w = gl12->factor + OSCQ_DIAG_GL_ORDER;
     for (int32_t col = 0; col < N; ++col) {
         double const a_eq = p->panels[col].a_eq;
         double const half_a = 0.5 * a_eq;
@@ -459,7 +472,6 @@ static PSPOpenScreenCQPlan * _Nullable oscq_plan_create_internal(
         }
         memcpy(p->diag_w_damp_v + (size_t)col * OSCQ_DIAG_VEC4, wd_s, sizeof(wd_s));
     }
-    gl_quadrature_destroy(gl12);
 
     int32_t near_cap = 0;
     for (int32_t col = 0; col < N; ++col) {

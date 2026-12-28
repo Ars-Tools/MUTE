@@ -241,6 +241,7 @@ extension BEM {
         key: OpenScreenSolvedDensities.Key,
         solver: Solver
     ) throws -> OpenScreenSolvedDensities {
+        BEM.installKSPHooks()
         assert(MemoryLayout<Complex128>.stride == MemoryLayout<DSPDoubleComplex>.stride)
         let cPanels = key.panels.map(\.cPanel)
         let cSources = key.sources.map(\.position)
@@ -347,6 +348,7 @@ extension BEM {
         rimDetours: Array<Float64>? = nil,
         enclosure: OpenScreenEnclosureTransfer? = nil
     ) throws -> OpenScreenCQResult {
+        BEM.installKSPHooks()
         precondition(!receivers.isEmpty && !solved.sources.isEmpty)
         let key = solved.key
         let zCount = solved.numSources
