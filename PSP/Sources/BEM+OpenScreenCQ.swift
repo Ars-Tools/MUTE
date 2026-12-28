@@ -1,8 +1,8 @@
 //
 //  BEM+OpenScreenCQ.swift
 //  MUTE — Instrument-Agnostic Finite-Baffle Volume-Acceleration Source, Reusable Multi-Frequency
-//         Boundary Sweeper, Batched/SIMD Laplace-Shifted CQ-BEM Open-Screen FIR Synthesizer (`H_dir` / `H_refl` Split),
-//         and Lock-Free Zero-Latency Dual-Path MIMO Convolver (`DSP.DualPathMIMOConvolver`).
+//         Boundary Sweeper, Full-Band Phase-Extracted 3D Panel CQ-BEM FIR Synthesizer (`H_dir` / `H_refl` Split,
+//         CPU `zgesv_` + Metal 4 Batched GMRES), and Lock-Free Zero-Latency Dual-Path MIMO Convolver.
 //
 import Accelerate
 import Acoustica
@@ -64,8 +64,6 @@ extension BEM {
                 return (G, dGdn)
             }
 
-            // Causal minimum-phase transition weights (poles at k = -i * k_b, strictly in Im(k) < 0):
-            //   w_m(k) = k / (k + i k_b),   w_d(k) = (i k_b / (k + i k_b))^2
             let aDip = 0.40 * baffleRadius
             let kb = 1.0 / aDip
             let denom = Complex128(real: k.real, imag: k.imag + kb)
@@ -92,6 +90,69 @@ extension BEM {
         /// Evaluate incident pressure `p_inc(x)` alone at receiver `x`.
         public func pressure(at x: SIMD3<Float64>, wavenumber k: Complex128) -> Complex128 {
             evaluate(at: x, normal: .zero, wavenumber: k).pressure
+        }
+    }
+
+    /// Oriented 3D diffraction & reflection panel for full-band phase-extracted CQ-BEM (`0 .. fs/2`).
+    /// `+normal` points toward the outer/shadow side; `-normal` is the inner reflective face.
+    public struct OpenScreenPanel3D: Sendable, Hashable {
+        public var center: SIMD3<Float64>
+        public var tangentX: SIMD3<Float64>
+        public var tangentY: SIMD3<Float64>
+        public var normal: SIMD3<Float64>
+        public var spanX: Float64
+        public var spanY: Float64
+        /// Low-bass mass-law compliance `ρ_0 / areal_mass` [1/m] (`0.0` = rigid).
+        public var compliance: Float64
+        /// `[0, 1]` gate multiplying `smoothstep(0.005, 0.08, (-cos_m)*(-cos_s))` when splitting `H_refl` from `H_dir`.
+        public var innerGate: Float64
+
+        public init(center: SIMD3<Float64>,
+                    tangentX: SIMD3<Float64>,
+                    tangentY: SIMD3<Float64>,
+                    normal: SIMD3<Float64>,
+                    spanX: Float64,
+                    spanY: Float64,
+                    compliance: Float64 = 0.0,
+                    innerGate: Float64 = 1.0) {
+            self.center = center
+            self.tangentX = tangentX
+            self.tangentY = tangentY
+            self.normal = normal
+            self.spanX = max(1e-3, spanX)
+            self.spanY = max(1e-3, spanY)
+            self.compliance = max(0.0, compliance)
+            self.innerGate = min(max(innerGate, 0.0), 1.0)
+        }
+
+        @usableFromInline
+        internal var cPanel: PSPOpenScreenPanel3D {
+            PSPOpenScreenPanel3D(
+                center: center,
+                tangent_x: tangentX,
+                tangent_y: tangentY,
+                normal: normal,
+                span_x: spanX,
+                span_y: spanY,
+                compliance: compliance,
+                inner_gate: innerGate
+            )
+        }
+    }
+
+    /// Optional causal 1-pole enclosure low-pass transfer `(1 - w) + w * (s_lp * ω_c / (s + ω_c))`
+    /// modeling partial/closed sub-chamber or louver enclosure transmission.
+    public struct OpenScreenEnclosureTransfer: Sendable, Hashable {
+        public var closedWeight: Float64
+        public var cutoffHz: Float64
+        public var lowPassScale: Float64
+
+        public init(closedWeight: Float64,
+                    cutoffHz: Float64 = 520.0,
+                    lowPassScale: Float64 = 0.52) {
+            self.closedWeight = min(max(closedWeight, 0.0), 1.0)
+            self.cutoffHz = max(20.0, cutoffHz)
+            self.lowPassScale = max(0.0, lowPassScale)
         }
     }
 
@@ -193,23 +254,351 @@ extension BEM {
         }
     }
 
-    /// Synthesize causal, separated `(H_dir, H_refl)` FIR filters for an arbitrary 3D zero-thickness rigid open screen
-    /// (`Geometry3D.Mesh` with outward/shadow normals `+n` and reflective inner faces `-n`) via multi-wavenumber
-    /// batched Laplace-shifted CQ-BEM (`PreparedBoundary3D.solveIndirectSweep`) and NEON-SIMD 7-point Dunavant
-    /// split scattered-field evaluation (`psp_indirect_bem_3d_evaluate_split_3d`).
-    ///
-    /// - Parameters:
-    ///   - screen: 3D open-screen triangle mesh (normals `+n` point toward the shadow/outer side; `-n` is the inner reflective face).
-    ///   - sources: Volume-acceleration emitters (`Z` zones, up to `MIMOConvolver.maxInputs` = 64 for real-time convolution).
-    ///   - receivers: Receiver 3D coordinates (`M` mics, up to `MIMOConvolver.maxOutputs` = 32 for real-time convolution).
-    ///   - sampleRate: Audio sample rate [Hz].
-    ///   - firLength: Power-of-two FIR length in `[64, 65536]` (default `512`).
-    ///   - speedOfSound: Speed of sound `c_0` [m/s].
-    ///   - advanceSeconds: Optional phase advance subtracted from all paths; `nil` auto-aligns `minDist / c_0 - 8 / fs`.
-    ///   - laplaceDamping: Laplace contour shift `σ` [1/s]; `nil` picks `1.5 / (firLength / sampleRate)`.
-    ///   - maxFrequencyHz: Optional upper frequency ceiling for BEM solve (defaults to Nyquist `0.5 * sampleRate`).
-    ///   - options: Indirect BEM options (defaults to `.doubleLayer` with `.outwardFromDomain`).
-    ///   - solver: Any `BEM.SolverStrategy` (`.gmres`, `.hybrid`, `.cpu()`, `.metal()`, `.lu`).
+    /// Recommended power-of-two causal FIR length (~21.3 ms: `1024` @ <=52 kHz, `2048` @ <=104 kHz, `4096` @ >104 kHz).
+    @inlinable
+    public static func recommendedOpenScreenFIRLength(sampleRate: Float64) -> Int {
+        Int(psp_open_screen_cq_recommended_fir_length(sampleRate))
+    }
+
+    /// Extract oriented `OpenScreenPanel3D` panels from an arbitrary `Geometry3D.Mesh`:
+    /// - Coalesces adjacent coplanar quad triangle pairs `(i, i + 1)` sharing 2 vertices with matching normals
+    ///   (`dot(n0, n1) > 0.9999`, e.g. from `Geometry3D.Mesh.quad(...)` or `appendQuad(...)`) into exact rectangular panels.
+    /// - Converts any remaining standalone triangle into an area-preserving tangent-frame panel (`spanX = longestEdge`,
+    ///   `spanY = area / spanX`, `center = centroid`).
+    public static func extractPanels(
+        from mesh: Geometry3D.Mesh,
+        compliance: Float64 = 0.0,
+        innerGate: Float64 = 1.0
+    ) -> Array<OpenScreenPanel3D> {
+        let tris = mesh.triangles
+        let nTris = tris.count
+        guard nTris > 0 else { return [] }
+
+        @inline(__always)
+        func sameVertex(_ a: SIMD3<Float64>, _ b: SIMD3<Float64>) -> Bool {
+            simd.length_squared(a - b) <= 1e-18
+        }
+
+        var panels: Array<OpenScreenPanel3D> = []
+        panels.reserveCapacity((nTris + 1) / 2)
+
+        var idx = 0
+        while idx < nTris {
+            let t0 = tris[idx]
+            let cr0 = simd.cross(t0.v1 - t0.v0, t0.v2 - t0.v0)
+            let doubleArea0 = simd.length(cr0)
+            guard doubleArea0 > 1e-12 else {
+                idx += 1
+                continue
+            }
+            let n0 = cr0 / doubleArea0
+            let area0 = 0.5 * doubleArea0
+            let verts0 = [t0.v0, t0.v1, t0.v2]
+
+            // Attempt to coalesce adjacent coplanar quad pair (idx, idx + 1)
+            if idx + 1 < nTris {
+                let t1 = tris[idx + 1]
+                let cr1 = simd.cross(t1.v1 - t1.v0, t1.v2 - t1.v0)
+                let doubleArea1 = simd.length(cr1)
+                if doubleArea1 > 1e-12 {
+                    let n1 = cr1 / doubleArea1
+                    if simd.dot(n0, n1) > 0.9999 {
+                        let verts1 = [t1.v0, t1.v1, t1.v2]
+                        var shared0: Array<Int> = []
+                        var shared1: Array<Int> = []
+                        for a in 0..<3 {
+                            for b in 0..<3 where !shared1.contains(b) && sameVertex(verts0[a], verts1[b]) {
+                                shared0.append(a)
+                                shared1.append(b)
+                                break
+                            }
+                        }
+
+                        if shared0.count == 2,
+                           let u0Idx = (0..<3).first(where: { !shared0.contains($0) }),
+                           let u1Idx = (0..<3).first(where: { !shared1.contains($0) }) {
+                            let s0 = verts0[shared0[0]]
+                            let s1 = verts0[shared0[1]]
+                            var u0 = verts0[u0Idx]
+                            var u1 = verts1[u1Idx]
+                            let nAvg = simd.normalize(n0 + n1)
+                            let diagVec = s1 - s0
+                            let diagPerp = simd.cross(nAvg, diagVec)
+
+                            // Ensure `u0` and `u1` lie on opposite sides of the shared diagonal (convex quad, not folded)
+                            if simd.length_squared(diagPerp) > 1e-18,
+                               simd.dot(u0 - s0, diagPerp) * simd.dot(u1 - s0, diagPerp) < -1e-18 {
+                                // Order corners CCW around `+nAvg` as `(c0, c1, c2, c3) = (s0, u0, s1, u1)`
+                                if simd.dot(simd.cross(u0 - s0, s1 - u0), nAvg) < 0.0 {
+                                    swap(&u0, &u1)
+                                }
+                                let area1 = 0.5 * doubleArea1
+                                let totalArea = area0 + area1
+                                let cent0 = (t0.v0 + t0.v1 + t0.v2) / 3.0
+                                let cent1 = (t1.v0 + t1.v1 + t1.v2) / 3.0
+                                let center = (area0 * cent0 + area1 * cent1) / totalArea
+
+                                let vecU = 0.5 * ((u0 - s0) + (s1 - u1))
+                                let vecUProj = vecU - simd.dot(vecU, nAvg) * nAvg
+                                let spanX = max(1e-3, simd.length(vecUProj))
+                                let tx = vecUProj / spanX
+                                let ty = simd.cross(nAvg, tx)
+                                let spanY = max(1e-3, totalArea / spanX)
+
+                                panels.append(OpenScreenPanel3D(
+                                    center: center,
+                                    tangentX: tx,
+                                    tangentY: ty,
+                                    normal: nAvg,
+                                    spanX: spanX,
+                                    spanY: spanY,
+                                    compliance: compliance,
+                                    innerGate: innerGate
+                                ))
+                                idx += 2
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: single triangle -> equivalent area-preserving tangent-frame panel
+            let e01 = t0.v1 - t0.v0
+            let e12 = t0.v2 - t0.v1
+            let e20 = t0.v0 - t0.v2
+            let l01 = simd.length_squared(e01)
+            let l12 = simd.length_squared(e12)
+            let l20 = simd.length_squared(e20)
+            let longestVec: SIMD3<Float64>
+            if l01 >= l12 && l01 >= l20 {
+                longestVec = e01
+            } else if l12 >= l20 {
+                longestVec = e12
+            } else {
+                longestVec = e20
+            }
+            let proj = longestVec - simd.dot(longestVec, n0) * n0
+            let spanX = max(1e-3, simd.length(proj))
+            let tx = proj / spanX
+            let ty = simd.cross(n0, tx)
+            let spanY = max(1e-3, area0 / spanX)
+            let center = (t0.v0 + t0.v1 + t0.v2) / 3.0
+
+            panels.append(OpenScreenPanel3D(
+                center: center,
+                tangentX: tx,
+                tangentY: ty,
+                normal: n0,
+                spanX: spanX,
+                spanY: spanY,
+                compliance: compliance,
+                innerGate: innerGate
+            ))
+            idx += 1
+        }
+
+        return panels
+    }
+
+    /// Synthesize full-band (`0 .. fs/2`) causal separated `(H_dir, H_refl)` FIRs from oriented 3D panels
+    /// via Phase-Extracted 3D Panel CQ-BEM (using Metal 4 Batched GMRES when `solver.gpuTolerance > 0`,
+    /// or parallel Accelerate LAPACK `zgesv_` when `solver` is `.cpu` / `.lu`).
+    public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
+        panels: Array<OpenScreenPanel3D>,
+        sources: Array<BaffledVolumeSource3D>,
+        receivers: Array<SIMD3<Float64>>,
+        sampleRate: Float64 = 48_000.0,
+        firLength: Int? = nil,
+        speedOfSound: Float64 = 343.0,
+        airDensity: Float64? = nil,
+        advanceSeconds: Float64? = nil,
+        laplaceDamping: Float64? = nil,
+        maxFrequencyHz: Float64? = nil,
+        baffleCutoffRadPerSec: Float64? = nil,
+        rimDetours: Array<Float64>? = nil,
+        enclosure: OpenScreenEnclosureTransfer? = nil,
+        solver: Solver
+    ) throws -> OpenScreenCQResult {
+        precondition(!sources.isEmpty && !receivers.isEmpty)
+        let resolvedFIR = firLength ?? recommendedOpenScreenFIRLength(sampleRate: sampleRate)
+        precondition(resolvedFIR >= MIMOConvolver.minFIRLength
+                     && resolvedFIR <= MIMOConvolver.maxSupportedFIRLength
+                     && (resolvedFIR & (resolvedFIR - 1)) == 0)
+
+        let zCount = sources.count
+        let mCount = receivers.count
+        let c0 = max(1.0, speedOfSound)
+        let rho0 = max(1e-6, airDensity ?? sources.first?.airDensity ?? 1.204)
+
+        let resolvedBaffleCutoff: Float64
+        if let baffleCutoffRadPerSec {
+            resolvedBaffleCutoff = max(0.0, baffleCutoffRadPerSec)
+        } else if let rBaf = sources.first?.baffleRadius, rBaf > 1e-5 {
+            resolvedBaffleCutoff = c0 / (0.40 * rBaf)
+        } else {
+            resolvedBaffleCutoff = 0.0
+        }
+
+        var cfg = PSPOpenScreenCQConfig(
+            sample_rate_hz: sampleRate,
+            fir_length: Int32(resolvedFIR),
+            speed_of_sound_m_s: c0,
+            air_density_kg_m3: rho0,
+            advance_seconds: advanceSeconds.map { max(0.0, $0) } ?? -1.0,
+            laplace_damping_s_inv: laplaceDamping ?? 0.0,
+            max_frequency_hz: maxFrequencyHz ?? 0.0,
+            baffle_cutoff_rad_s: resolvedBaffleCutoff,
+            enclosure_closed_weight: enclosure?.closedWeight ?? 0.0,
+            enclosure_cutoff_rad_s: enclosure.map { 2.0 * .pi * $0.cutoffHz } ?? 0.0,
+            enclosure_lp_scale: enclosure?.lowPassScale ?? 0.52
+        )
+
+        let cPanels = panels.map(\.cPanel)
+        let cSources = sources.map(\.position)
+        let validDetours: Array<Float64>? = (rimDetours?.count == zCount * mCount) ? rimDetours : nil
+
+        let totalSamples = zCount * mCount * resolvedFIR
+        var hDirOut = Array<Float64>(repeating: 0.0, count: totalSamples)
+        var hReflOut = Array<Float64>(repeating: 0.0, count: totalSamples)
+
+        // Metal 4 Batched Phase-Extracted GMRES path when `gpuTolerance > 0` and panels are non-empty
+        if solver.gpuTolerance > 0.0 && !cPanels.isEmpty {
+            let planOpt: OpaquePointer? = cPanels.withUnsafeBufferPointer { panBuf in
+                cSources.withUnsafeBufferPointer { srcBuf in
+                    receivers.withUnsafeBufferPointer { recBuf in
+                        if let validDetours {
+                            return validDetours.withUnsafeBufferPointer { detBuf in
+                                psp_open_screen_cq_plan_create(
+                                    &cfg,
+                                    panBuf.baseAddress, Int32(cPanels.count),
+                                    srcBuf.baseAddress.unsafelyUnwrapped, Int32(zCount),
+                                    recBuf.baseAddress.unsafelyUnwrapped, Int32(mCount),
+                                    detBuf.baseAddress
+                                )
+                            }
+                        } else {
+                            return psp_open_screen_cq_plan_create(
+                                &cfg,
+                                panBuf.baseAddress, Int32(cPanels.count),
+                                srcBuf.baseAddress.unsafelyUnwrapped, Int32(zCount),
+                                recBuf.baseAddress.unsafelyUnwrapped, Int32(mCount),
+                                nil
+                            )
+                        }
+                    }
+                }
+            }
+
+            if let plan = planOpt {
+                defer { psp_open_screen_cq_plan_destroy(plan) }
+                let adv = psp_open_screen_cq_plan_advance_seconds(plan)
+                let sigma = psp_open_screen_cq_plan_laplace_damping(plan)
+
+                let gmresCfg = (solver as? BEM.GMRES) ?? BEM.GMRES(
+                    tolerance: solver.gpuTolerance,
+                    on: solver.metalCommandQueue,
+                    serializer: solver.metalQueueSerializer,
+                    with: solver.metalCompiler
+                )
+                if let engine = MetalOpenScreenCQEngine(
+                    plan: plan,
+                    on: solver.metalCommandQueue,
+                    serializer: solver.metalQueueSerializer,
+                    with: solver.metalCompiler
+                ), let allMu = engine.solveAllActiveBins(plan: plan, gmresConfig: gmresCfg) {
+                    let synthOK = allMu.withUnsafeBufferPointer { muBuf in
+                        hDirOut.withUnsafeMutableBufferPointer { dirBuf in
+                            hReflOut.withUnsafeMutableBufferPointer { reflBuf in
+                                psp_open_screen_cq_synthesize_from_densities(
+                                    plan,
+                                    muBuf.baseAddress,
+                                    dirBuf.baseAddress.unsafelyUnwrapped,
+                                    reflBuf.baseAddress.unsafelyUnwrapped
+                                )
+                            }
+                        }
+                    }
+                    if synthOK {
+                        return OpenScreenCQResult(
+                            zoneCount: zCount,
+                            micCount: mCount,
+                            firLength: resolvedFIR,
+                            sampleRate: sampleRate,
+                            advanceSeconds: adv,
+                            laplaceDamping: sigma,
+                            hDirect: hDirOut,
+                            hReflect: hReflOut
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pure CPU parallel fp64 LAPACK `zgesv_` path (also serves as fallback when Metal is unavailable / panelCount == 0)
+        var resolvedAdv = 0.0
+        let cpuOK: Bool = cSources.withUnsafeBufferPointer { srcBuf in
+            let srcPtr = srcBuf.baseAddress.unsafelyUnwrapped
+            return receivers.withUnsafeBufferPointer { recBuf in
+                let recPtr = recBuf.baseAddress.unsafelyUnwrapped
+                return hDirOut.withUnsafeMutableBufferPointer { dirBuf in
+                    let dirPtr = dirBuf.baseAddress.unsafelyUnwrapped
+                    return hReflOut.withUnsafeMutableBufferPointer { reflBuf in
+                        let reflPtr = reflBuf.baseAddress.unsafelyUnwrapped
+                        func runWithPanels(_ panPtr: UnsafePointer<PSPOpenScreenPanel3D>?, _ panCnt: Int32) -> Bool {
+                            if let validDetours {
+                                return validDetours.withUnsafeBufferPointer { detBuf in
+                                    psp_open_screen_cq_solve(
+                                        &cfg, panPtr, panCnt,
+                                        srcPtr, Int32(zCount),
+                                        recPtr, Int32(mCount),
+                                        detBuf.baseAddress,
+                                        dirPtr, reflPtr,
+                                        &resolvedAdv
+                                    )
+                                }
+                            } else {
+                                return psp_open_screen_cq_solve(
+                                    &cfg, panPtr, panCnt,
+                                    srcPtr, Int32(zCount),
+                                    recPtr, Int32(mCount),
+                                    nil,
+                                    dirPtr, reflPtr,
+                                    &resolvedAdv
+                                )
+                            }
+                        }
+                        if cPanels.isEmpty {
+                            return runWithPanels(nil, 0)
+                        } else {
+                            return cPanels.withUnsafeBufferPointer { panBuf in
+                                runWithPanels(panBuf.baseAddress, Int32(cPanels.count))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard cpuOK else {
+            throw BEM.Error.internalError
+        }
+        let sigmaOut = laplaceDamping ?? (1.5 * sampleRate / Float64(resolvedFIR))
+        return OpenScreenCQResult(
+            zoneCount: zCount,
+            micCount: mCount,
+            firLength: resolvedFIR,
+            sampleRate: sampleRate,
+            advanceSeconds: resolvedAdv,
+            laplaceDamping: sigmaOut,
+            hDirect: hDirOut,
+            hReflect: hReflOut
+        )
+    }
+
+    /// Synthesize causal, separated `(H_dir, H_refl)` FIR filters for an arbitrary 3D zero-thickness open screen mesh
+    /// (`Geometry3D.Mesh` with outward/shadow normals `+n` and reflective inner faces `-n`) by extracting rectangular
+    /// / equivalent `OpenScreenPanel3D`s and solving full-band Phase-Extracted 3D Panel CQ-BEM.
     public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
         screen: Geometry3D.Mesh,
         sources: Array<BaffledVolumeSource3D>,
@@ -223,310 +612,25 @@ extension BEM {
         options: BEM.IndirectOptions = .init(formulation: .doubleLayer, normalOrientation: .outwardFromDomain),
         solver: Solver
     ) throws -> OpenScreenCQResult {
-        precondition(!sources.isEmpty && !receivers.isEmpty)
-        precondition(firLength >= MIMOConvolver.minFIRLength
-                     && firLength <= MIMOConvolver.maxSupportedFIRLength
-                     && (firLength & (firLength - 1)) == 0)
-
-        let zCount = sources.count
-        let mCount = receivers.count
-        let c0 = max(1.0, speedOfSound)
-        let T = Float64(firLength) / sampleRate
-        let sigma = laplaceDamping ?? (1.5 / T)
-
-        let advance: Float64
-        if let advanceSeconds {
-            advance = max(0.0, advanceSeconds)
-        } else {
-            var minDist = Float64.infinity
-            for s in sources {
-                for r in receivers {
-                    minDist = min(minDist, simd.distance(s.position, r))
-                }
+        var panels = extractPanels(from: screen)
+        if options.normalOrientation == .intoDomain {
+            for i in panels.indices {
+                panels[i].tangentY = -panels[i].tangentY
+                panels[i].normal = -panels[i].normal
             }
-            advance = max(0.0, minDist / c0 - 8.0 / sampleRate)
         }
-
-        let nBins = firLength / 2 + 1
-        let fNyq = 0.5 * sampleRate
-        let maxFreq = min(fNyq, maxFrequencyHz ?? fNyq)
-        let fAALo = 0.85 * maxFreq
-        let df = sampleRate / Float64(firLength)
-
-        // Convert screen triangles ONCE into `PSPDirectBEMElement3D`
-        let kDummy = Complex128(real: 0.0, imag: max(sigma / c0, 1e-6))
-        let (elements, _) = buildElements3D(
-            wavenumber: kDummy,
-            boundaries: screen.triangles.lazy.map { ($0, BEM.BoundaryCondition.rigid) },
-            normalOrientation: options.normalOrientation,
-            quadrature: options.quadrature,
-            beta: 1,
-            gpuTolerance: solver.gpuTolerance
+        return try synthesizeOpenScreenCQ(
+            panels: panels,
+            sources: sources,
+            receivers: receivers,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            speedOfSound: speedOfSound,
+            advanceSeconds: advanceSeconds,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            solver: solver
         )
-        let nElem = elements.count
-
-        @inline(__always)
-        func smoothstep(_ edge0: Float64, _ edge1: Float64, _ x: Float64) -> Float64 {
-            let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
-            return t * t * (3.0 - 2.0 * t)
-        }
-
-        // Coordinate-free inner-vs-shadow separation weight wInner[(z * mCount + m) * nElem + j]:
-        // 1 only when BOTH source z and receiver m lie on the inner (-n) reflective face of panel j;
-        // 0 on the outer (+n) shadow side so destructive interference p_inc + p_scat stays 100% in H_dir.
-        var wInner = Array<Float64>(repeating: 0.0, count: zCount * mCount * nElem)
-        var maxScatDist = Array<Float64>(repeating: 0.0, count: zCount * mCount)
-        for z in 0..<zCount {
-            let xs = sources[z].position
-            for m in 0..<mCount {
-                let xm = receivers[m]
-                var maxR = simd.distance(xs, xm)
-                for j in 0..<nElem {
-                    let cj = elements[j].centroid
-                    let nj = elements[j].normal
-                    let relS = xs - cj
-                    let relM = xm - cj
-                    let rS = max(1e-3, simd.length(relS))
-                    let rM = max(1e-3, simd.length(relM))
-                    maxR = max(maxR, rS + rM)
-                    let cosS = simd.dot(relS, nj) / rS
-                    let cosM = simd.dot(relM, nj) / rM
-                    if cosS < 0.0 && cosM < 0.0 {
-                        wInner[(z * mCount + m) * nElem + j] = smoothstep(0.005, 0.08, (-cosS) * (-cosM))
-                    }
-                }
-                maxScatDist[z * mCount + m] = maxR
-            }
-        }
-
-        // Identify active frequency bins (`aaWin > 0`) for batched multi-wavenumber sweep
-        var activeBins = Array<Int>()
-        var activeAAWins = Array<Float64>()
-        var activeKs = Array<Complex128>()
-        activeBins.reserveCapacity(nBins)
-        activeAAWins.reserveCapacity(nBins)
-        activeKs.reserveCapacity(nBins)
-
-        for b in 0..<nBins {
-            let freq = Float64(b) * df
-            let aaWin: Float64
-            if b == nBins - 1 || freq >= maxFreq {
-                aaWin = 0.0
-            } else if freq > fAALo {
-                aaWin = 0.5 * (1.0 + cos(.pi * (freq - fAALo) / (maxFreq - fAALo)))
-            } else {
-                aaWin = 1.0
-            }
-            if aaWin <= 0.0 { continue }
-
-            let omega = 2.0 * .pi * freq
-            activeBins.append(b)
-            activeAAWins.append(aaWin)
-            activeKs.append(Complex128(real: omega / c0, imag: sigma / c0))
-        }
-
-        let sweepSolutions: Array<BEM.Indirect3D<Solver>.Solution>
-        if nElem > 0 && !activeKs.isEmpty {
-            let prepared = PreparedBoundary3D(mesh: screen, solver: solver)
-            sweepSolutions = try prepared.solveIndirectSweep(
-                wavenumbers: activeKs,
-                rhsCount: zCount,
-                condition: .rigid,
-                options: options,
-                batchSize: 16
-            ) { k, z, x, n in
-                sources[z].evaluate(at: x, normal: n, wavenumber: k)
-            }
-        } else {
-            sweepSolutions = []
-        }
-
-        // Frequency-domain spectra [z][m][nBins] assembled in parallel via NEON-SIMD `psp_indirect_bem_3d_evaluate_split_3d`
-        var specDir = Array<Complex128>(repeating: .zero, count: zCount * mCount * nBins)
-        var specRefl = Array<Complex128>(repeating: .zero, count: zCount * mCount * nBins)
-
-        if !activeBins.isEmpty {
-            let binsSnap = activeBins
-            let winsSnap = activeAAWins
-            let ksSnap = activeKs
-            let activeCount = binsSnap.count
-            let expSigmaAdv = exp(sigma * advance)
-
-            specDir.withUnsafeMutableBufferPointer { dirAllBuf in
-                specRefl.withUnsafeMutableBufferPointer { reflAllBuf in
-                    elements.withUnsafeBufferPointer { elBuf in
-                        receivers.withUnsafeBufferPointer { recBuf in
-                            wInner.withUnsafeBufferPointer { wBuf in
-                                nonisolated(unsafe) let dirBase = dirAllBuf.baseAddress.unsafelyUnwrapped
-                                nonisolated(unsafe) let reflBase = reflAllBuf.baseAddress.unsafelyUnwrapped
-                                nonisolated(unsafe) let elPtr = elBuf.baseAddress
-                                nonisolated(unsafe) let recPtr = recBuf.baseAddress.unsafelyUnwrapped
-                                nonisolated(unsafe) let wPtr = wBuf.baseAddress
-
-                                DispatchQueue.concurrentPerform(iterations: activeCount) { aIdx in
-                                    let b = binsSnap[aIdx]
-                                    let aaWin = winsSnap[aIdx]
-                                    let k = ksSnap[aIdx]
-                                    let omega = 2.0 * .pi * Float64(b) * df
-
-                                    let advScale = aaWin * expSigmaAdv
-                                    let advPhase = -omega * advance
-                                    let phaseShift = Complex128(real: advScale * cos(advPhase), imag: advScale * sin(advPhase))
-
-                                    var pScatDir = Array<Complex128>(repeating: .zero, count: mCount * zCount)
-                                    var pScatRefl = Array<Complex128>(repeating: .zero, count: mCount * zCount)
-
-                                    if nElem > 0, let elValid = elPtr, let wValid = wPtr {
-                                        let sol = sweepSolutions[aIdx]
-                                        let kC = PSPDirectBEMComplex(re: k.real, im: k.imag)
-                                        sol.density.withUnsafeBufferPointer { densBuf in
-                                            pScatDir.withUnsafeMutableBufferPointer { sdBuf in
-                                                pScatRefl.withUnsafeMutableBufferPointer { srBuf in
-                                                    densBuf.baseAddress.unsafelyUnwrapped.withMemoryRebound(
-                                                        to: PSPDirectBEMComplex.self, capacity: nElem * zCount
-                                                    ) { densPtr in
-                                                        sdBuf.baseAddress.unsafelyUnwrapped.withMemoryRebound(
-                                                            to: PSPDirectBEMComplex.self, capacity: mCount * zCount
-                                                        ) { sdPtr in
-                                                            srBuf.baseAddress.unsafelyUnwrapped.withMemoryRebound(
-                                                                to: PSPDirectBEMComplex.self, capacity: mCount * zCount
-                                                            ) { srPtr in
-                                                                psp_indirect_bem_3d_evaluate_split_3d(
-                                                                    elValid, nElem, kC,
-                                                                    densPtr, zCount,
-                                                                    recPtr, mCount,
-                                                                    wValid, sdPtr, srPtr
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    for z in 0..<zCount {
-                                        for m in 0..<mCount {
-                                            let pInc = sources[z].pressure(at: receivers[m], wavenumber: k)
-                                            let pair = z * mCount + m
-                                            let outIdx = pair * nBins + b
-                                            var hD = (pInc + pScatDir[pair]) * phaseShift
-                                            var hR = pScatRefl[pair] * phaseShift
-                                            if b == 0 {
-                                                hD = Complex128(real: hD.real, imag: 0.0)
-                                                hR = Complex128(real: hR.real, imag: 0.0)
-                                            }
-                                            dirBase[outIdx] = hD
-                                            reflBase[outIdx] = hR
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Inverse real FFT + Laplace un-weighting exp(+sigma * n / fs) / N_FFT
-        let log2n = vDSP_Length(Int(round(log2(Float64(firLength)))))
-        guard let fftSetup = vDSP_create_fftsetupD(log2n, FFTRadix(kFFTRadix2)) else {
-            throw BEM.Error.internalError
-        }
-        defer { vDSP_destroy_fftsetupD(fftSetup) }
-
-        let halfN = firLength / 2
-        var unweight = Array<Float64>(repeating: 0.0, count: firLength)
-        let invN = 1.0 / Float64(firLength)
-        for n in 0..<firLength {
-            unweight[n] = exp(sigma * Float64(n) / sampleRate) * invN
-        }
-
-        var hDirOut = Array<Float64>(repeating: 0.0, count: zCount * mCount * firLength)
-        var hReflOut = Array<Float64>(repeating: 0.0, count: zCount * mCount * firLength)
-        var splitRe = Array<Float64>(repeating: 0.0, count: halfN)
-        var splitIm = Array<Float64>(repeating: 0.0, count: halfN)
-        var timeBuf = Array<Float64>(repeating: 0.0, count: firLength)
-
-        func synthesizeFIR(from spectrum: Array<Complex128>,
-                           pairIdx: Int,
-                           nGuardEnd: Int,
-                           tailStart: Int,
-                           tailEnd: Int,
-                           into dest: inout Array<Float64>) {
-            let sBase = pairIdx * nBins
-            splitRe[0] = spectrum[sBase].real
-            splitIm[0] = spectrum[sBase + halfN].real
-            for b in 1..<halfN {
-                let h = spectrum[sBase + b]
-                splitRe[b] = h.real
-                splitIm[b] = -h.imag // conj(H[b]) for e^{-iωt} delay convention
-            }
-            splitRe.withUnsafeMutableBufferPointer { reBuf in
-                splitIm.withUnsafeMutableBufferPointer { imBuf in
-                    var split = DSPDoubleSplitComplex(realp: reBuf.baseAddress.unsafelyUnwrapped,
-                                                      imagp: imBuf.baseAddress.unsafelyUnwrapped)
-                    vDSP_fft_zripD(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Inverse))
-                    timeBuf.withUnsafeMutableBufferPointer { tBuf in
-                        tBuf.baseAddress.unsafelyUnwrapped.withMemoryRebound(to: DSPDoubleComplex.self, capacity: halfN) { cPtr in
-                            vDSP_ztocD(&split, 1, cPtr, 2, vDSP_Length(halfN))
-                        }
-                    }
-                }
-            }
-            let dBase = pairIdx * firLength
-            for n in 0..<firLength {
-                dest[dBase + n] = timeBuf[n] * unweight[n]
-            }
-
-            // 1) Fermat causal silence ahead of compact anti-aliasing mainlobe (t < r_min / c_0)
-            if nGuardEnd > 0 {
-                let fadeStart = max(0, nGuardEnd - 3)
-                let clearCount = min(fadeStart, firLength)
-                for n in 0..<clearCount { dest[dBase + n] = 0.0 }
-                let fadeLen = max(1, nGuardEnd - fadeStart)
-                for k in 0..<fadeLen where (fadeStart + k) < firLength {
-                    let w = 0.5 * (1.0 - cos(.pi * Float64(k) / Float64(fadeLen)))
-                    dest[dBase + fadeStart + k] *= w
-                }
-            }
-
-            // 2) Smooth 3D Huygens open-space tail completion taper
-            if tailStart < firLength {
-                let fadeLen = max(1, tailEnd - tailStart)
-                for n in tailStart..<min(tailEnd, firLength) {
-                    let u = Float64(n - tailStart) / Float64(fadeLen)
-                    dest[dBase + n] *= 0.5 * (1.0 + cos(.pi * u))
-                }
-                if tailEnd < firLength {
-                    for n in tailEnd..<firLength { dest[dBase + n] = 0.0 }
-                }
-            }
-        }
-
-        for z in 0..<zCount {
-            for m in 0..<mCount {
-                let pair = z * mCount + m
-                let rFirst = simd.distance(sources[z].position, receivers[m])
-                let nArrival = (rFirst / c0 - advance) * sampleRate
-                let nGuardEnd = Int(floor(max(0.0, nArrival - 6.0)))
-                let nLastScat = (maxScatDist[pair] / c0 - advance) * sampleRate
-                let tailEnd = min(firLength, max(nGuardEnd + 16, Int(ceil(nLastScat + 0.0075 * sampleRate))))
-                let tailStart = max(0, min(tailEnd - 8, Int(ceil(nLastScat + 0.0045 * sampleRate))))
-
-                synthesizeFIR(from: specDir, pairIdx: pair, nGuardEnd: nGuardEnd, tailStart: tailStart, tailEnd: tailEnd, into: &hDirOut)
-                synthesizeFIR(from: specRefl, pairIdx: pair, nGuardEnd: nGuardEnd, tailStart: tailStart, tailEnd: tailEnd, into: &hReflOut)
-            }
-        }
-
-        return OpenScreenCQResult(zoneCount: zCount,
-                                  micCount: mCount,
-                                  firLength: firLength,
-                                  sampleRate: sampleRate,
-                                  advanceSeconds: advance,
-                                  laplaceDamping: sigma,
-                                  hDirect: hDirOut,
-                                  hReflect: hReflOut)
     }
 
     /// Lock-free, 100% RT-safe zero-latency dual-path partitioned MIMO convolver (`DSP.DualPathMIMOConvolver`,

@@ -41,8 +41,8 @@ module Acoustica {
     textual header "psp_stiff_string_contact.h"
     header "psp_plate_fem.h"
     header "psp_plate_general.h"
-    header "psp_screen_bem.h"
-    header "psp_room.h"
+    header "psp_open_screen_cq.h"
+    textual header "psp_open_screen_cq_priv.h"
     header "psp_ga_fdn.h"
     export *
 }

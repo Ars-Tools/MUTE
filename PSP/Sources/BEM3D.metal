@@ -1,6 +1,6 @@
 //
-//  BEMDirect3D.metal
-//  MUTE — Metal 4 fp32 & Hybrid Far-Field 3D Direct & Indirect Helmholtz BEM Kernels
+//  BEM3D.metal
+//  MUTE — Metal 4 fp32, Hybrid Far-Field, & Full-Band Phase-Extracted Panel CQ-BEM Kernels
 //         Guarded with `#pragma clang fp` + `precise::` transcendentals so offline Xcode `default.metallib`
 //         compilation preserves Dekkers hi-lo phase reduction (`turns = fma(k2pi_hi, r, k2pi_lo * r)`).
 //
@@ -390,4 +390,214 @@ kernel void indirect_bem_3d_matvec_batch(device const Element3Pt* elems    [[buf
     float2 acc = run_indirect_matvec_col(elems, diagBatch + b * n, X + item.xOffset + col * n, n, hdr.tileSize, hdr.includeDiag != 0u,
                                          item.k_re, item.k_im, item.k_over_2pi_hi, item.k_over_2pi_lo, item.paramA, item.paramB, item.flags, i, activeRow, tid, tile);
     if (activeRow) Y[item.yOffset + col * n + i] = acc;
+}
+
+// ============================================================================
+//  Full-Band Phase-Extracted 3D Open-Screen Panel CQ-BEM Batched Matvec Kernel
+// ============================================================================
+
+struct OpenScreenPanelGPU {
+    float4 pos_ax;    // xyz = center [m], w = span_x [m]
+    float4 tx_ay;     // xyz = tangent_x,  w = span_y [m]
+    float4 ty_area;   // xyz = tangent_y,  w = area [m^2]
+    float4 n_near;    // xyz = normal,     w = near_thresh (> 0 if high-aspect, else -1)
+};
+
+struct OpenScreenCQHeaderGPU {
+    uint  panelCount;
+    uint  sourceCount;
+    uint  batchBinCount;
+    uint  tileSize;
+    float k_im_neg;
+    float _pad0;
+    float _pad1;
+    float _pad2;
+};
+
+struct OpenScreenCQBinGPU {
+    float k_re;
+    float k_over_2pi_hi;
+    float k_over_2pi_lo;
+    uint  active;
+};
+
+struct TileOpenScreenGPU {
+    float4 pos_ax;
+    float4 tx_ay;
+    float4 ty_area;
+    float4 n_near;
+    float4 inc_and_x; // xy = (g_inc_x, g_inc_y), zw = x[sys * N + col]
+};
+
+static inline void oscq_sincos_neg(float r, float k2pi_hi, float k2pi_lo, thread float& sv, thread float& cv) {
+    float turns = fma(k2pi_hi, r, k2pi_lo * r);
+    float frac = turns - rint(turns);
+    float s_pos = precise::sincos(frac * TWO_PI, cv);
+    sv = -s_pos;
+}
+
+static inline float oscq_sinc(float d, float k_re, float k2pi_hi, float k2pi_lo) {
+    float x = k_re * d;
+    if (fabs(x) <= 1.0e-4f) {
+        return fma(x * x, -(1.0f / 6.0f), 1.0f);
+    }
+    float turns = fma(k2pi_hi, d, k2pi_lo * d);
+    float frac = turns - rint(turns);
+    float c_unused;
+    float s = precise::sincos(frac * TWO_PI, c_unused);
+    return s / x;
+}
+
+kernel void bem_open_screen_cq_batch_matvec(
+    device const OpenScreenPanelGPU* panels    [[buffer(0)]],
+    device const float2*             sourceInc [[buffer(1)]],
+    device const float2*             diagBatch [[buffer(2)]],
+    device const float2*             X         [[buffer(3)]],
+    device float2*                   Y         [[buffer(4)]],
+    constant OpenScreenCQHeaderGPU&  hdr       [[buffer(5)]],
+    constant OpenScreenCQBinGPU*     bins      [[buffer(6)]],
+    threadgroup TileOpenScreenGPU*   tile      [[threadgroup(0)]],
+    uint3                            tgid      [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]]
+) {
+    const uint z    = tgid.y;
+    const uint bLoc = tgid.z;
+    if (bLoc >= hdr.batchBinCount || z >= hdr.sourceCount) return;
+
+    const uint N        = hdr.panelCount;
+    const uint tileSize = hdr.tileSize;
+    const uint row      = tgid.x * tileSize + tid;
+    const bool activeRow = (row < N);
+    const uint sys      = bLoc * hdr.sourceCount + z;
+    const uint sysBase  = sys * N;
+
+    const OpenScreenCQBinGPU binItem = bins[bLoc];
+    if (binItem.active == 0u) {
+        if (activeRow) Y[sysBase + row] = float2(0.0f);
+        return;
+    }
+
+    const float k_re     = binItem.k_re;
+    const float k_im_neg = hdr.k_im_neg;
+    const float k2pi_hi  = binItem.k_over_2pi_hi;
+    const float k2pi_lo  = binItem.k_over_2pi_lo;
+    const float kc2_re   = fma(k_re, k_re, -(k_im_neg * k_im_neg));
+    const float kc2_im   = -2.0f * k_re * k_im_neg;
+
+    float3 row_pos = float3(0.0f);
+    float3 row_n   = float3(0.0f);
+    float2 acc     = float2(0.0f);
+    if (activeRow) {
+        OpenScreenPanelGPU pr = panels[row];
+        row_pos = pr.pos_ax.xyz;
+        row_n   = pr.n_near.xyz;
+        acc     = cmul(diagBatch[sysBase + row], X[sysBase + row]);
+    }
+
+    const uint zIncBase = z * N;
+    for (uint base = 0u; base < N; base += tileSize) {
+        const uint col = base + tid;
+        if (col < N) {
+            OpenScreenPanelGPU pc = panels[col];
+            float2 inc = sourceInc[zIncBase + col];
+            float2 xv  = X[sysBase + col];
+            tile[tid].pos_ax    = pc.pos_ax;
+            tile[tid].tx_ay     = pc.tx_ay;
+            tile[tid].ty_area   = pc.ty_area;
+            tile[tid].n_near    = pc.n_near;
+            tile[tid].inc_and_x = float4(inc.x, inc.y, xv.x, xv.y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint tileEnd = min(tileSize, N - base);
+        if (activeRow) {
+            for (uint t = 0u; t < tileEnd; ++t) {
+                const uint colIdx = base + t;
+                if (colIdx == row) continue;
+
+                const TileOpenScreenGPU tc = tile[t];
+                const float2 x_col = tc.inc_and_x.zw;
+                if (x_col.x == 0.0f && x_col.y == 0.0f) continue;
+
+                const float3 pc_pos  = tc.pos_ax.xyz;
+                const float  pc_ax   = tc.pos_ax.w;
+                const float3 pc_tx   = tc.tx_ay.xyz;
+                const float  pc_ay   = tc.tx_ay.w;
+                const float3 pc_ty   = tc.ty_area.xyz;
+                const float  pc_area = tc.ty_area.w;
+                const float3 pc_n    = tc.n_near.xyz;
+                const float  pc_near = tc.n_near.w;
+                const float  gx_c    = tc.inc_and_x.x;
+                const float  gy_c    = tc.inc_and_x.y;
+
+                const float3 r_vec = row_pos - pc_pos;
+                const float  R     = max(1.0e-3f, length(r_vec));
+                const float  ndot  = dot(row_n, pc_n);
+
+                float2 a_ij = float2(0.0f);
+                if (pc_near > 0.0f && R < pc_near) {
+                    const float sub_ax = pc_ax * (1.0f / 3.0f);
+                    const float sub_ay = pc_ay * (1.0f / 3.0f);
+                    const float sub_area_4pi = (pc_area * (1.0f / 9.0f)) * INV_4PI;
+                    float sub_re = 0.0f;
+                    float sub_im = 0.0f;
+                    for (int ix = -1; ix <= 1; ++ix) {
+                        const float u = float(ix) * sub_ax;
+                        for (int iy = -1; iy <= 1; ++iy) {
+                            const float v = float(iy) * sub_ay;
+                            const float3 y_pt = pc_pos + u * pc_tx + v * pc_ty;
+                            const float3 rv   = row_pos - y_pt;
+                            const float  rq   = max(1.0e-3f, length(rv));
+                            const float  inv_rq = 1.0f / rq;
+                            const float3 rh   = rv * inv_rq;
+                            const float  rnq  = dot(rh, row_n) * dot(rh, pc_n);
+                            const float  c0q  = fma(-3.0f, rnq, ndot);
+                            const float  gxr_q = -dot(rv, pc_tx) * inv_rq;
+                            const float  gyr_q = -dot(rv, pc_ty) * inv_rq;
+
+                            const float w_sq = sub_area_4pi * (inv_rq * inv_rq * inv_rq) * precise::exp(-k_im_neg * rq);
+                            const float rnq_r2 = rnq * (rq * rq);
+                            const float ten_re = fma(c0q, fma(k_im_neg, rq, 1.0f), rnq_r2 * kc2_re);
+                            const float ten_im = fma(c0q, k_re * rq,               rnq_r2 * kc2_im);
+
+                            float sv, cv;
+                            oscq_sincos_neg(rq + fma(u, gx_c, v * gy_c), k2pi_hi, k2pi_lo, sv, cv);
+                            const float ws = w_sq
+                                * oscq_sinc(0.5f * sub_ax * (gx_c + gxr_q), k_re, k2pi_hi, k2pi_lo)
+                                * oscq_sinc(0.5f * sub_ay * (gy_c + gyr_q), k_re, k2pi_hi, k2pi_lo);
+                            sub_re = fma(ws, fma(ten_re, cv, -(ten_im * sv)), sub_re);
+                            sub_im = fma(ws, fma(ten_re, sv,   ten_im * cv),  sub_im);
+                        }
+                    }
+                    a_ij = float2(sub_re, sub_im);
+                } else {
+                    const float  inv_R   = 1.0f / R;
+                    const float3 r_hat   = r_vec * inv_R;
+                    const float  rn_prod = dot(r_hat, row_n) * dot(r_hat, pc_n);
+                    const float  c0_v    = fma(-3.0f, rn_prod, ndot);
+                    const float  gxr     = -dot(r_vec, pc_tx) * inv_R;
+                    const float  gyr     = -dot(r_vec, pc_ty) * inv_R;
+
+                    const float w_stat = (pc_area * INV_4PI) * (inv_R * inv_R * inv_R) * precise::exp(-k_im_neg * R);
+                    const float rn_r2  = rn_prod * (R * R);
+                    const float ten_re = fma(c0_v, fma(k_im_neg, R, 1.0f), rn_r2 * kc2_re);
+                    const float ten_im = fma(c0_v, k_re * R,               rn_r2 * kc2_im);
+
+                    float sv, cv;
+                    oscq_sincos_neg(R, k2pi_hi, k2pi_lo, sv, cv);
+                    const float ws = w_stat
+                        * oscq_sinc(0.5f * pc_ax * (gx_c + gxr), k_re, k2pi_hi, k2pi_lo)
+                        * oscq_sinc(0.5f * pc_ay * (gy_c + gyr), k_re, k2pi_hi, k2pi_lo);
+                    a_ij = float2(ws * fma(ten_re, cv, -(ten_im * sv)),
+                                  ws * fma(ten_re, sv,   ten_im * cv));
+                }
+                acc = cfma(a_ij, x_col, acc);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (activeRow) {
+        Y[sysBase + row] = acc;
+    }
 }

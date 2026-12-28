@@ -291,7 +291,6 @@ let package = Package(
                 .product(name: "MUCE.Auxiliary", package: "MUCE"),
             ],
             path: "PSP/Sources",
-            exclude: ["CIP2D.metal", "Raytrace.metal"],
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
                 .define("ACCELERATE_LAPACK_ILP64")

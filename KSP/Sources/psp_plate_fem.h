@@ -95,39 +95,6 @@ typedef struct {
     double rayleigh_ds2_dk[PSP_PLATE_MAX_MODES] __attribute__((aligned(16)));
 } PSPPlateFEM;
 
-/// Assemble 2D Bogner-Fox-Schmit C1 plate FEM & solve generalized eigenproblem via LAPACK `dsygvd_`.
-/// If `custom_zones` is NULL, automatically partitions `[0, width_x_m] x [0, length_y_m]` into `num_zones` at `default_plane_z_m`.
-bool psp_plate_fem_init(PSPPlateFEM *plate,
-                        const PSPPlateParamsSI *params,
-                        int32_t nx,
-                        int32_t ny,
-                        int32_t num_pins,
-                        const double * _Nullable pin_norm_x,
-                        const double * _Nullable pin_norm_y,
-                        int32_t num_zones,
-                        const PSPPlateZoneBounds * _Nullable custom_zones,
-                        double default_plane_z_m,
-                        double max_modal_freq_hz,
-                        double fs_sim);
-
-/// Reset modal displacements, velocities, and coincidence filters to silence
-void psp_plate_fem_reset_state(PSPPlateFEM *plate);
-
-/// Update modal damping/rotation coefficients without re-solving FEM
-void psp_plate_fem_update_damping(PSPPlateFEM *plate, double loss_factor);
-
-/// Block-vectorized stepping in chunks of at most 32 samples via AMX `cblas_dgemm` + `simd_double2`
-/// `pin_forces_block` has shape `[frame_count x num_pins]`; `out_zone_vol_accel_block` has shape `[frame_count x num_zones]`.
-void psp_plate_fem_step_block(PSPPlateFEM *plate,
-                              const double *pin_forces_block,
-                              double *out_zone_vol_accel_block,
-                              int32_t frame_count);
-
-/// Single-sample feedback path with one frame of scratch storage
-void psp_plate_fem_step_sample(PSPPlateFEM *plate,
-                               const double *pin_forces_N,
-                               double *out_zone_vol_accel_m3_s2);
-
 #ifdef __cplusplus
 }
 #endif

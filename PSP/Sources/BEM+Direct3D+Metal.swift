@@ -90,7 +90,7 @@ internal final class Metal4BEM3DPipelineCache: @unchecked Sendable {
     }
 }
 
-// MARK: - GPU Struct Layouts (Exact Match with `BEMDirect3D.metal`)
+// MARK: - GPU Struct Layouts (Exact Match with `BEM3D.metal`)
 
 internal struct BEMParamsGPU {
     var k_re: Float32

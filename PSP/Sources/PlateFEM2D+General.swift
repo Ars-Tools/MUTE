@@ -11,6 +11,10 @@ import Darwin
 import Foundation
 import simd
 
+@_exported import struct Acoustica.PSPPlateParamsSI
+@_exported import struct Acoustica.PSPPlateZoneBounds
+@_exported import struct Acoustica.PSPPlateFEM
+
 extension FEM {
     /// 2D plate planform specification (pure geometry; completely instrument-agnostic).
     public enum PlatePlanform: Sendable {

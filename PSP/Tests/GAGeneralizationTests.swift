@@ -735,5 +735,18 @@ struct GAGeneralizationTestCases {
         mimoNil.render(acceleration: imp, pressure: &outNil, frames: nFrames, channels: 2, stride: nFrames, accumulate: false)
         let maxFallbackDiff = zip(outZero, outNil).map { abs($0 - $1) }.max() ?? 1.0
         #expect(maxFallbackDiff < 1e-15, "Zero tail echogram must fall back identically to rx.diffuseFieldGain: diff=\(maxFallbackDiff)")
+
+        // Verify `RoomDesign` / `GA.RoomDesign` presets, clamping, and monotonic RT60 decay progression
+        let anechoicPreset = GA.RoomDesign()
+        #expect(!anechoicPreset.enabled && anechoicPreset.decaySeconds == 0.0 && anechoicPreset.name == "Anechoic")
+        let studio = try #require(RoomDesign.presets.first(where: { $0.name == "Recording Studio" })?.design)
+        let hall = try #require(RoomDesign.presets.first(where: { $0.name == "Concert Hall" })?.design)
+        let cathedral = try #require(RoomDesign.presets.first(where: { $0.name == "Cathedral" })?.design)
+        #expect(studio.decaySeconds > 0.15 && studio.decaySeconds < hall.decaySeconds)
+        #expect(hall.decaySeconds < cathedral.decaySeconds)
+        var outOfBounds = cathedral
+        outOfBounds.width = 500.0
+        outOfBounds.walls = 0.0
+        #expect(outOfBounds.limited.width == 36.0 && outOfBounds.limited.walls == 0.03)
     }
 }
