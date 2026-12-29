@@ -42,6 +42,10 @@ let package = Package(
             targets: ["KSP"]
         ),
         .library(
+            name: "MUTE.MSP",
+            targets: ["MSP"]
+        ),
+        .library(
             name: "MUTE.PSP",
             targets: ["PSP"]
         ),
@@ -255,6 +259,30 @@ let package = Package(
                 "KSP",
             ],
             path: "ISP/Tests",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK"),
+                .define("ACCELERATE_LAPACK_ILP64")
+            ]
+        ),
+		// Musical Symbol Processing
+        .target(
+            name: "MSP",
+            dependencies: [
+                .product(name: "MUSE.Primitives", package: "MUSE"),
+            ],
+            path: "MSP/Sources",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK"),
+                .define("ACCELERATE_LAPACK_ILP64")
+            ]
+        ),
+        .testTarget(
+            name: "MSPTests",
+            dependencies: [
+                "MSP",
+                .product(name: "MUSE.Primitives", package: "MUSE"),
+            ],
+            path: "MSP/Tests",
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK"),
                 .define("ACCELERATE_LAPACK_ILP64")
