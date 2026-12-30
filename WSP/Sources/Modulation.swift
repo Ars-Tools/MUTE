@@ -7,6 +7,11 @@ import Foundation
 
 /// Standard MIDI control source for arbitrary synth/instrument modulation matrices.
 public enum MIDIModulationSource: Codable, Equatable, Hashable, Sendable {
+	public enum MessageScope: String, Codable, CaseIterable, Sendable {
+		case channel
+		case note
+	}
+
 	case pitchBend
 	case channelPressure
 	case noteVelocity
@@ -35,6 +40,19 @@ public enum MIDIModulationSource: Codable, Equatable, Hashable, Sendable {
 		default:      return nil
 		}
 	}
+
+	public var messageScope: MessageScope {
+		switch self {
+		case .pitchBend, .channelPressure, .cc:
+			return .channel
+		case .noteVelocity, .noteKeyTrack:
+			return .note
+		}
+	}
+
+	public var isChannelMessage: Bool { messageScope == .channel }
+
+	public var isNoteMessage: Bool { messageScope == .note }
 
 	public var isNaturallyBipolar: Bool {
 		self == .pitchBend
@@ -110,6 +128,25 @@ public enum MIDIModulationSource: Codable, Equatable, Hashable, Sendable {
 		default: return nil
 		}
 	}
+
+	public static let channelFeaturedSources: [MIDIModulationSource] = [
+		.pitchBend,
+		.cc(11),
+		.cc(1),
+		.cc(4),
+		.cc(2),
+		.channelPressure,
+		.cc(74),
+		.cc(71),
+		.cc(67),
+		.cc(64),
+		.cc(69),
+	]
+
+	public static let noteFeaturedSources: [MIDIModulationSource] = [
+		.noteVelocity,
+		.noteKeyTrack,
+	]
 
 	public static let featuredSources: [MIDIModulationSource] = [
 		.pitchBend,
