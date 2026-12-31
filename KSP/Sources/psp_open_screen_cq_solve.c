@@ -663,9 +663,38 @@ bool psp_open_screen_cq_synthesize_from_densities(
                                  / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
                     }
                     double _Complex const p_free = ((p->p_free_amp_zm[zm_idx] * free_dki) * (c_dir + I * s_dir)) * rim_diff;
+                    double _Complex p_dir_tot = p_free + p_scat_dir;
+
+                    if (p->shadow_zm != NULL && p->shadow_zm[zm_idx].omega_cross > 0.0) {
+                        const OSCQDirectShadowZM *sh = &p->shadow_zm[zm_idx];
+                        double const wx = sh->omega_cross;
+                        double const wx2 = wx * wx;
+                        double _Complex const s2 = s_lap * s_lap;
+                        double _Complex const b2 = s2 + (1.4142135623730950488 * wx) * s_lap + wx2;
+                        double _Complex const inv_b4 = 1.0 / (b2 * b2);
+                        double _Complex const w_lp = (wx2 * wx2) * inv_b4;
+                        double _Complex const w_hp = (s2 * s2) * inv_b4;
+                        double _Complex const t_mass = (sh->omega_mass > 0.0)
+                            ? (sh->omega_mass / (s_lap + sh->omega_mass))
+                            : 0.0;
+                        double _Complex d_edge = 0.0;
+                        if (sh->spread_ratio > 0.0) {
+                            double s_edg = 0.0, c_edg = 1.0;
+                            if (sh->detour_m > 0.0) {
+                                sincos(-k_real * sh->detour_m, &s_edg, &c_edg);
+                            }
+                            double const edg_dki = (has_dki && sh->detour_m > 0.0) ? exp(-dki * sh->detour_m) : 1.0;
+                            double _Complex const pi_s_dr = M_PI * I * k_c * sh->detour_m;
+                            double _Complex const denom_erfc = csqrt(pi_s_dr) + csqrt(pi_s_dr + 4.0);
+                            d_edge = ((sh->detour_damp * edg_dki * sh->spread_ratio) * (c_edg + I * s_edg)) / denom_erfc;
+                        }
+                        double _Complex const p_occ = p_free * (t_mass + d_edge);
+                        double _Complex const p_asymp = (1.0 - sh->shadow_blend) * p_free + sh->shadow_blend * p_occ;
+                        p_dir_tot = w_lp * p_dir_tot + w_hp * p_asymp;
+                    }
 
                     size_t const out_idx = zm_idx * (size_t)N_BINS + (size_t)bin;
-                    H_dir[out_idx]  = (p_free + p_scat_dir) * phase_advance;
+                    H_dir[out_idx]  = p_dir_tot * phase_advance;
                     H_refl[out_idx] = p_scat_refl * phase_advance;
                 }
             }
@@ -700,7 +729,7 @@ bool psp_open_screen_cq_synthesize_from_densities(
             size_t const zm_idx = (size_t)z * (size_t)M + (size_t)ch;
             double const r_first = simd_distance(p->sources[z], p->receivers[ch]) + p->dR_rim[zm_idx];
             double const n_arrival = ((r_first / c0) - t_pre_offset) * fs;
-            int32_t const n_guard_end = (int32_t)floor(fmax(0.0, n_arrival - 6.0));
+            int32_t const n_guard_end = (int32_t)floor(fmax(0.0, n_arrival - 2.0));
 
             const double _Complex *specs[2] = {
                 H_dir  + zm_idx * (size_t)N_BINS,
@@ -723,7 +752,7 @@ bool psp_open_screen_cq_synthesize_from_densities(
                 vDSP_vmulD(fir_work, 1, unweight_buf, 1, fir_work, 1, (vDSP_Length)N_FFT);
 
                 if (n_guard_end > 0) {
-                    int32_t const fade_start = (n_guard_end > 3) ? (n_guard_end - 3) : 0;
+                    int32_t const fade_start = (n_guard_end > 2) ? (n_guard_end - 2) : 0;
                     if (fade_start > 0) {
                         vDSP_vclrD(fir_work, 1, (vDSP_Length)(fade_start < N_FFT ? fade_start : N_FFT));
                     }

@@ -591,15 +591,16 @@ extension GA {
             withUnsafeMutableBytes(of: &cFDN.output_gain) { ogBytes in
                 let ogBuf = ogBytes.bindMemory(to: Double.self)
                 let strideL = Int(PSP_GA_FDN_MAX_LINES)
-                // Exact Sabine/Eyring diffuse-field power calibration:
-                // Injection carries `||b||_2^2 = 1 - alphaMean` (`wallRefl^2`), and unitary recirculation multiplies
-                // energy by `(1 / L) * meanG2 / (1 - meanG2)`. Using `fdnModel.outputGain / sqrt(1 - alphaMean)`
-                // (where `fdnModel.outputGain = sqrt(targetLateEnergy / ((meanG2 / L) / (1 - meanG2)))`) makes total
-                // diffuse power strictly invariant to `lineCount` L in {4, 8, 16} AND compensates 100% for `[15 ms, 72 ms]`
-                // mean-free-path clamping so cathedrals obey Eyring steady-state energy `(1 - alpha) / (pi * S * -ln(1 - alpha))`.
-                let invWallRefl = 1.0 / max((1.0 - alphaMean).squareRoot(), 1e-6)
+                // Exact 3D scalar Green's function `1 / (4π)` monopole-to-diffuse normalization + Sabine wall factor
+                // `sqrt((1 - alphaMean) / S)` + `[15 ms, 72 ms]` mean-free-path clamping compensation `mfpClampComp`
+                // + `sqrt(0.5 * L / sumSq)` tap normalization (`lineCount`-invariant across `L in {4, 8, 16}`).
+                let invFourPi = 1.0 / (4.0 * .pi)
+                let sabineWallFactor = ((1.0 - alphaMean) / max(imageSource.surfaceArea, 1.0)).squareRoot()
+                let mfpPhysSec = fallbackDist / c0
+                let gPhys = min(max(pow(10.0, -3.0 * mfpPhysSec / max(fdnModel.t60Low, 1e-3)), 0.0), 0.999999)
+                let mfpClampComp = (max(1.0 - meanG2, 1e-6) / max(1.0 - gPhys * gPhys, 1e-6)).squareRoot()
                 for (ch, rx) in receivers.enumerated() {
-                    let targetNorm = rho0 * rx.diffuseFieldGain * tailModulation[ch] * fdnModel.outputGain * invWallRefl
+                    let diffGain = invFourPi * rho0 * rx.diffuseFieldGain * tailModulation[ch] * sabineWallFactor * mfpClampComp
                     let basePh = 0.71 + simd.dot(rx.position, SIMD3<Float64>(1.7, 2.1, 0.8))
                     var rawWeights = Array<Float64>(repeating: 0.0, count: lineCount)
                     var sumSq = 0.0
@@ -609,7 +610,8 @@ extension GA {
                         rawWeights[k] = w
                         sumSq += w * w
                     }
-                    let scale = sumSq > 1e-12 ? (targetNorm / sumSq.squareRoot()) : 0.0
+                    let norm = sumSq > 1e-12 ? ((0.5 * Float64(lineCount)) / sumSq).squareRoot() : 1.0
+                    let scale = diffGain * norm
                     for k in 0..<lineCount {
                         ogBuf[ch * strideL + k] = scale * rawWeights[k]
                     }

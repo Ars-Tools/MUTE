@@ -746,5 +746,33 @@ struct PhysicalAcousticsTests {
         let catE = catFDN.renderImpulseResponse(duration: 8.0).samples.reduce(0.0) { $0 + $1 * $1 }
         let exactCatE = (1.0 - 0.18) / (.pi * 5_200.0 * (-log(1.0 - 0.18)))
         #expect(abs(catE - exactCatE) / exactCatE < 0.20, "Cathedral FDN energy \(catE) vs Eyring \(exactCatE)")
+
+        // 4. MIMORoomProcessor Cathedral (22×34×16 m, alpha = 0.08) 1/(4π) D/R balance & lineCount (8 vs 16) invariance:
+        let mimoCatRoom = GA.ImageSource3D(
+            roomSize: SIMD3(22.0, 34.0, 16.0),
+            medium: .init(speedOfSound: 343.0, airDensity: 1.204, airAbsorption: .standard),
+            options: .init(maxOrder: 2, includeDirect: true)
+        ) { _ in GA.Material(absorption: 0.08) }
+        let emCat = [GA.Transducer3D.omni(position: SIMD3(11.0, 10.0, 1.2))]
+        let rxCat = [GA.Transducer3D.omni(position: SIMD3(11.0, 12.2, 1.5))] // r = 2.22 m concert mic
+        let nCat = 24_000
+        var impCat = [Double](repeating: 0.0, count: nCat); impCat[0] = 1.0
+
+        func evalMIMOCat(lines: Int) throws -> (earlyE: Double, lateE: Double) {
+            let mimo = try #require(GA.MIMORoomProcessor(sampleRate: 48_000.0, emitterCount: 1, maxReceiverCount: 1))
+            let fdnL = mimoCatRoom.makeFDN(sampleRate: 48_000.0, lineCount: lines)
+            #expect(mimo.prepare(imageSource: mimoCatRoom, emitters: emCat, receivers: rxCat, directPath: .freeField, includeFDN: true, fdn: fdnL))
+            var out = [Double](repeating: 0.0, count: nCat)
+            mimo.render(acceleration: impCat, pressure: &out, frames: nCat, channels: 1, stride: nCat, accumulate: false)
+            let early = out[0..<8_000].reduce(0.0) { $0 + $1 * $1 }
+            let late  = out[9_600..<nCat].reduce(0.0) { $0 + $1 * $1 }
+            return (early, late)
+        }
+        let cat8  = try evalMIMOCat(lines: 8)
+        let cat16 = try evalMIMOCat(lines: 16)
+        #expect(cat16.lateE > 0.0 && cat16.lateE < 0.25 * cat16.earlyE,
+                "Cathedral MIMO diffuse tail (\(cat16.lateE)) must not overpower direct+early (\(cat16.earlyE))")
+        #expect(abs(cat8.lateE - cat16.lateE) / max(cat16.lateE, 1e-30) < 0.35,
+                "Cathedral MIMO lineCount=8 (\(cat8.lateE)) vs 16 (\(cat16.lateE)) diverged!")
     }
 }

@@ -483,6 +483,177 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
         }
     }
     free(inv_eta_zn);
+
+    // Populate geometric ray-screen occlusion + Fermat exterior-rim detour metadata (`p->shadow_zm`)
+    // for causal holomorphic Sommerfeld/mass-law completion above the P0 patch Nyquist (`k * h_patch > ~2.2`).
+    if (p->shadow_zm != NULL && N > 0 && M > 0) {
+        typedef struct { simd_double3 a, b; } OSCQEdgeSeg3D;
+        OSCQEdgeSeg3D *rim_edges = (OSCQEdgeSeg3D *)calloc((size_t)(4 * N), sizeof(OSCQEdgeSeg3D));
+        int32_t rim_cnt = 0;
+        if (rim_edges != NULL) {
+            double const seam_tol = 6.0e-3; // 6 mm: > curved quad twist (~1.5 mm), < louver slit gaps (15 mm)
+            for (int32_t e = 0; e < N; ++e) {
+                const OSCQPatch3D *pan = &p->patches[e];
+                int32_t const vc = pan->vertex_count;
+                for (int32_t m = 0; m < vc; ++m) {
+                    int32_t const m1 = (m + 1) % vc;
+                    simd_double3 const va = pan->pos + pan->bx[m]  * pan->tx + pan->by[m]  * pan->ty;
+                    simd_double3 const vb = pan->pos + pan->bx[m1] * pan->tx + pan->by[m1] * pan->ty;
+                    if (simd_distance_squared(va, vb) <= 1.0e-12) continue;
+
+                    simd_double3 const q1 = 0.75 * va + 0.25 * vb;
+                    simd_double3 const qm = 0.50 * (va + vb);
+                    simd_double3 const q3 = 0.25 * va + 0.75 * vb;
+                    bool shared = false;
+                    for (int32_t j = 0; j < N; ++j) {
+                        if (j == e) continue;
+                        const OSCQPatch3D *other = &p->patches[j];
+                        if (oscq_patch_point_distance(other, qm, NULL, NULL) <= seam_tol &&
+                            oscq_patch_point_distance(other, q1, NULL, NULL) <= seam_tol &&
+                            oscq_patch_point_distance(other, q3, NULL, NULL) <= seam_tol) {
+                            shared = true;
+                            break;
+                        }
+                    }
+                    if (!shared) {
+                        rim_edges[rim_cnt++] = (OSCQEdgeSeg3D){ va, vb };
+                    }
+                }
+            }
+        }
+
+        double const poly_seam_tol = 2.0e-3;
+        for (int32_t z = 0; z < Z; ++z) {
+            simd_double3 const vz = p->sources[z];
+            for (int32_t ch = 0; ch < M; ++ch) {
+                size_t const zm_idx = (size_t)z * (size_t)M + (size_t)ch;
+                if (p->dR_rim != NULL && p->dR_rim[zm_idx] > 1.0e-5) {
+                    continue; // Explicit caller rim_detour_m already handles diffraction
+                }
+                simd_double3 const vm = p->receivers[ch];
+                simd_double3 const ray = vm - vz;
+                double const r_seg = simd_length(ray);
+                if (r_seg <= 1.0e-6) continue;
+
+                int32_t hit_patch = -1;
+                double best_t = 2.0;
+                simd_double3 best_hit = vz;
+
+                for (int32_t e = 0; e < N; ++e) {
+                    const OSCQPatch3D *pan = &p->patches[e];
+                    double const denom = simd_dot(ray, pan->n);
+                    if (fabs(denom) <= 1.0e-9) continue;
+                    double const t = simd_dot(pan->pos - vz, pan->n) / denom;
+                    if (t <= 1.0e-4 || t >= 1.0 - 1.0e-4 || t >= best_t) continue;
+
+                    simd_double3 const x_hit = vz + t * ray;
+                    simd_double3 const rel = x_hit - pan->pos;
+                    double const px = simd_dot(rel, pan->tx);
+                    double const py = simd_dot(rel, pan->ty);
+                    int32_t const vc = pan->vertex_count;
+                    bool inside = true;
+                    for (int32_t m = 0; m < vc; ++m) {
+                        int32_t const m1 = (m + 1) % vc;
+                        double const ex = pan->bx[m1] - pan->bx[m];
+                        double const ey = pan->by[m1] - pan->by[m];
+                        double const elen = hypot(ex, ey);
+                        if (elen <= 1.0e-12) continue;
+                        double const signed_d = fma(ex, py - pan->by[m], -(ey * (px - pan->bx[m]))) / elen;
+                        if (signed_d < -poly_seam_tol) {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if (inside) {
+                        best_t = t;
+                        hit_patch = e;
+                        best_hit = x_hit;
+                    }
+                }
+
+                if (hit_patch < 0) continue;
+
+                const OSCQPatch3D *hp = &p->patches[hit_patch];
+                double const h_eff = sqrt(fmax(1.0e-8, hp->area));
+                double const cos_inc = fmax(0.05, fabs(simd_dot(ray, hp->n)) / r_seg);
+                double const omega_x = (0.95 * M_PI * p->c0) / h_eff;
+                double const omega_m = (hp->compliance > 0.0) ? ((2.0 * p->c0 * hp->compliance) / cos_inc) : 0.0;
+                double const r_dir = p->R_dir_zm[zm_idx];
+
+                double detour_m = 0.0;
+                double spread_ratio = 0.0;
+                double shadow_blend = 1.0;
+
+                if (rim_edges != NULL && rim_cnt > 0) {
+                    double min_fermat = DBL_MAX;
+                    double min_rim_dist = DBL_MAX;
+                    simd_double3 best_q = best_hit;
+                    for (int32_t k = 0; k < rim_cnt; ++k) {
+                        simd_double3 const a = rim_edges[k].a;
+                        simd_double3 const b_pt = rim_edges[k].b;
+                        simd_double3 const ev = b_pt - a;
+                        double const elen2 = simd_length_squared(ev);
+                        if (elen2 <= 1.0e-14) continue;
+
+                        double const u_hit = oscq_clampd(simd_dot(best_hit - a, ev) / elen2, 0.0, 1.0);
+                        double const d_rim = simd_distance(best_hit, a + u_hit * ev);
+                        if (d_rim < min_rim_dist) min_rim_dist = d_rim;
+
+                        double u = u_hit;
+                        for (int it = 0; it < 6; ++it) {
+                            simd_double3 const q = a + u * ev;
+                            simd_double3 const ds = q - vz;
+                            simd_double3 const dm = q - vm;
+                            double const rs = fmax(1.0e-9, simd_length(ds));
+                            double const rm = fmax(1.0e-9, simd_length(dm));
+                            double const gs = simd_dot(ds, ev) / rs;
+                            double const gm = simd_dot(dm, ev) / rm;
+                            double const fp = gs + gm;
+                            double const fpp = (elen2 - gs * gs) / rs + (elen2 - gm * gm) / rm;
+                            if (fpp <= 1.0e-18) break;
+                            double const u_next = oscq_clampd(u - fp / fpp, 0.0, 1.0);
+                            if (fabs(u_next - u) <= 1.0e-12) { u = u_next; break; }
+                            u = u_next;
+                        }
+                        simd_double3 q_cand = a + u * ev;
+                        double l_cand = simd_distance(q_cand, vz) + simd_distance(q_cand, vm);
+                        double const l_0 = simd_distance(a, vz) + simd_distance(a, vm);
+                        if (l_0 < l_cand) { l_cand = l_0; q_cand = a; }
+                        double const l_1 = simd_distance(b_pt, vz) + simd_distance(b_pt, vm);
+                        if (l_1 < l_cand) { l_cand = l_1; q_cand = b_pt; }
+                        if (l_cand < min_fermat) {
+                            min_fermat = l_cand;
+                            best_q = q_cand;
+                        }
+                    }
+                    detour_m = fmax(0.0, min_fermat - r_seg);
+                    simd_double3 const ds_q = best_q - vz;
+                    simd_double3 const dm_q = vm - best_q;
+                    double const rs_q = fmax(OSCQ_MIN_FIELD_DIST_M, simd_length(ds_q));
+                    double const rm_q = fmax(OSCQ_MIN_FIELD_DIST_M, simd_length(dm_q));
+                    double const cos_s_q = fabs(simd_dot(ds_q, hp->n)) / rs_q;
+                    double const cos_m_q = fabs(simd_dot(dm_q, hp->n)) / rm_q;
+                    double const obliq = sqrt(cos_s_q * cos_m_q);
+                    spread_ratio = (r_dir / fmax(OSCQ_MIN_FIELD_DIST_M, r_dir + detour_m)) * obliq;
+                    shadow_blend = oscq_smoothstep(0.0, 5.0e-3, min_rim_dist);
+                    if (r_seg + detour_m > p->max_r_lid[zm_idx]) {
+                        p->max_r_lid[zm_idx] = r_seg + detour_m;
+                    }
+                }
+
+                p->shadow_zm[zm_idx] = (OSCQDirectShadowZM){
+                    .omega_cross  = omega_x,
+                    .omega_mass   = omega_m,
+                    .detour_m     = detour_m,
+                    .detour_damp  = exp(-ki * detour_m),
+                    .spread_ratio = spread_ratio,
+                    .shadow_blend = shadow_blend
+                };
+            }
+        }
+        free(rim_edges);
+    }
+
     return true;
 }
 

@@ -200,6 +200,15 @@ typedef struct {
     double kcap_v;            ///< Spectral GL/Sinh resolution limit along v
 } OSCQRadSlice;
 
+typedef struct {
+    double omega_cross;       ///< P0 patch Nyquist crossover `2.2 * c0 / sqrt(area_hit)` [rad/s] (0 = unoccluded)
+    double omega_mass;        ///< Panel mass-law cutoff `2 * c0 * compliance / |cos_inc|` [rad/s] (0 = rigid)
+    double detour_m;          ///< Minimum Fermat detour around exterior screen boundary `dR_edge >= 0` [m]
+    double detour_damp;       ///< Base `exp(-k_imag_neg * detour_m)`
+    double spread_ratio;      ///< `R_dir / (R_dir + detour_m)` along diffracted path (`0` if closed surface)
+    double shadow_blend;      ///< Smooth `[0..1]` transition across `5 mm` exterior rim seam
+} OSCQDirectShadowZM;
+
 struct PSPOpenScreenCQPlan {
     double fs;
     int32_t fir_len;
@@ -256,6 +265,7 @@ struct PSPOpenScreenCQPlan {
     double * _Nullable p_free_amp_zm;
     double * _Nullable rim_damp_zm;
     double * _Nullable max_r_lid;
+    OSCQDirectShadowZM * _Nullable shadow_zm;
 
     /// Diagonal Duffy + JohnstonSinh quadrature pool (`diag_total_vec4` elements).
     int32_t diag_total_vec4;

@@ -64,7 +64,7 @@ void psp_open_screen_cq_plan_destroy(PSPOpenScreenCQPlan *p) {
     free(p->R_pz); free(p->exp_pos_ki_pz); free(p->exp_neg_ki_pz);
     free(p->g_inc_x); free(p->g_inc_y);
     free(p->dR_rim); free(p->R_dir_zm); free(p->p_free_amp_zm);
-    free(p->rim_damp_zm); free(p->max_r_lid);
+    free(p->rim_damp_zm); free(p->max_r_lid); free(p->shadow_zm);
 
     free(p->diag_offset); free(p->diag_vec4);
     free(p->diag_ux_v); free(p->diag_uy_v);
@@ -127,13 +127,21 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         ? cfg->laplace_damping_s_inv
         : (-0.5 * log(eps_cq) / t_fft);
     double const cq_rho = exp(-sigma_lap / fs);
-    int32_t const bdf2_K = (cfg->cq_bdf2_oversample >= 1)
-        ? ((cfg->cq_bdf2_oversample > 64) ? 64 : cfg->cq_bdf2_oversample)
-        : 32;
-    double const rho_sub = pow(cq_rho, 1.0 / (double)bdf2_K);
-    double const fs_sub  = fs * (double)bdf2_K;
-    // Genuine Lubich BDF2 operational symbol `s(zeta) = fs_sub * (1.5 - 2*zeta + 0.5*zeta^2)` at DC (`m = 0`)
-    double const sigma_base = fs_sub * (0.5 * (1.0 - rho_sub) * (3.0 - rho_sub));
+    int32_t bdf2_K = 1;
+    if (cfg->cq_bdf2_oversample != 1) {
+        int32_t const base_K = (cfg->cq_bdf2_oversample >= 2) ? cfg->cq_bdf2_oversample : 32;
+        int32_t const sr_mul = (int32_t)ceil(fmax(1.0, fs / 48000.0));
+        int32_t const disp_K = (int32_t)ceil(sqrt(256.0 * (double)fir_len));
+        int64_t const scaled = (int64_t)base_K * (int64_t)sr_mul;
+        int64_t const chosen = (scaled > (int64_t)disp_K) ? scaled : (int64_t)disp_K;
+        bdf2_K = (chosen > 65536) ? 65536 : (int32_t)chosen;
+    }
+    double const fs_sub = fs * (double)bdf2_K;
+    double const neg_ln_rho_sub = sigma_lap / fs_sub;
+    double const rho_sub = exp(-neg_ln_rho_sub);
+    double const one_minus_rho_sub = -expm1(-neg_ln_rho_sub);
+    // Genuine Lubich BDF2 operational symbol `s(zeta) = fs_sub * u * (1 + 0.5 * u)` (`u = 1 - zeta`) at DC (`m = 0`)
+    double const sigma_base = fs_sub * (one_minus_rho_sub * (1.0 + 0.5 * one_minus_rho_sub));
     double const k_imag_neg = sigma_base / c0;
 
     PSPOpenScreenCQPlan *p = (PSPOpenScreenCQPlan *)calloc(1, sizeof(PSPOpenScreenCQPlan));
@@ -202,7 +210,9 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         p->p_free_amp_zm = (double *)calloc(zm_cnt, sizeof(double));
         p->rim_damp_zm   = (double *)calloc(zm_cnt, sizeof(double));
         p->max_r_lid     = (double *)calloc(zm_cnt, sizeof(double));
-        if (!p->receivers || !p->dR_rim || !p->R_dir_zm || !p->p_free_amp_zm || !p->rim_damp_zm || !p->max_r_lid) {
+        p->shadow_zm     = (OSCQDirectShadowZM *)calloc(zm_cnt, sizeof(OSCQDirectShadowZM));
+        if (!p->receivers || !p->dR_rim || !p->R_dir_zm || !p->p_free_amp_zm ||
+            !p->rim_damp_zm || !p->max_r_lid || !p->shadow_zm) {
             psp_open_screen_cq_plan_destroy(p);
             return NULL;
         }
@@ -213,8 +223,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
     double const f_max = (isfinite(cfg->max_frequency_hz) && cfg->max_frequency_hz > 0.0)
         ? fmin(cfg->max_frequency_hz, f_nyq)
         : f_nyq;
-    double const f_aa_lo = 0.85 * f_max;
-    double const rho_sub2 = rho_sub * rho_sub;
+    double const f_aa_lo = 0.88 * f_max;
 
     // Kolmogorov real-cepstrum minimum-phase anti-aliasing filter `W_min(zeta_m)` evaluated on `|zeta| = cq_rho`:
     // strictly holomorphic & zero-free inside `|zeta| <= 1`, eliminating all non-causal zero-phase wrap-around precursors!
@@ -231,7 +240,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         }
         vDSP_Length const half_n = (vDSP_Length)(fir_len / 2);
         DSPDoubleSplitComplex sp = { cep_split, cep_split + half_n };
-        double const min_aa_mag = 1.0e-9;
+        double const min_aa_mag = 1.0e-6;
         for (int32_t bin = 0; bin < n_bins; ++bin) {
             double const freq = ((double)bin * fs) / (double)fir_len;
             double mag = 1.0;
@@ -292,13 +301,14 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         double const freq = ((double)bin * fs) / (double)fir_len;
         if (bin == n_bins - 1 || freq >= f_max) continue;
 
-        // Genuine Lubich BDF2 generating polynomial `gamma(zeta) = 1.5 - 2*zeta + 0.5*zeta^2`
-        // evaluated on `zeta_{bin, K} = rho_sub * exp(-2*pi*i*bin / (K * fir_len))`
+        // Cancellation-free Lubich BDF2 polynomial `gamma(zeta) = u * (1 + 0.5 * u)`, `u = 1 - zeta`
         double const turns_sub = (2.0 * (double)bin) / ((double)bdf2_K * (double)fir_len);
-        double s1 = sinpi(turns_sub), c1 = cospi(turns_sub);
-        double s2 = sinpi(2.0 * turns_sub), c2 = cospi(2.0 * turns_sub);
-        double const gamma_re = 1.5 - 2.0 * rho_sub * c1 + 0.5 * rho_sub2 * c2;
-        double const gamma_im = 2.0 * rho_sub * s1 - 0.5 * rho_sub2 * s2;
+        double const s_half = sinpi(0.5 * turns_sub);
+        double const s_full = sinpi(turns_sub);
+        double const u_re = fma(2.0 * rho_sub, s_half * s_half, one_minus_rho_sub);
+        double const u_im = rho_sub * s_full;
+        double const gamma_re = u_re + 0.5 * (u_re * u_re - u_im * u_im);
+        double const gamma_im = u_im * (1.0 + u_re);
         double const kr = fmax(0.0, (fs_sub * gamma_im) / c0);
         double const ki_bin = fmax(k_imag_neg, (fs_sub * gamma_re) / c0);
 

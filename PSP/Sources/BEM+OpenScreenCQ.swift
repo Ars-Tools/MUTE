@@ -737,6 +737,9 @@ extension BEM {
         maxFrequencyHz: Float64? = nil,
         maxPatchSpan: Float64? = nil,
         quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
         options: BEM.IndirectOptions = .init(formulation: .doubleLayer, normalOrientation: .outwardFromDomain),
         solver: Solver,
         cache: OpenScreenCQCache? = nil
@@ -758,6 +761,9 @@ extension BEM {
             laplaceDamping: laplaceDamping,
             maxFrequencyHz: maxFrequencyHz,
             quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            radiationQuadratureOrder: radiationQuadratureOrder,
+            cqBDF2Oversample: cqBDF2Oversample,
             solver: solver,
             cache: cache
         )
