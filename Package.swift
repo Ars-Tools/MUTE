@@ -56,7 +56,7 @@ let package = Package(
     ],
 	dependencies: [
 		.package(url: "https://github.com/ars-tools/muce", branch: "release"),
-        .package(url: "https://github.com/ars-tools/muse", branch: "experimental"),
+        .package(url: "https://github.com/ars-tools/muse", branch: "release"),
     ],
     targets: [
 		.target(
