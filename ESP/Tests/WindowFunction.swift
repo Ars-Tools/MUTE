@@ -10,7 +10,12 @@ import Testing
 struct WindowFunction {
     @Test
     func chebyshev() {
-        let window = ESP.WindowFunction.Chebyshev(α: 0.5).generate(count: 256)
-        print(window)
+        let window = ESP.WindowFunction.Chebyshev(α: 2.5).generate(count: 256)
+        #expect(window.count == 256)
+        #expect(abs((window.max() ?? 0.0) - 1.0) < 1e-12)
+        for i in 0..<128 {
+            #expect(abs(window[i] - window[255 - i]) < 1e-14)
+            #expect(window[i] > 0.0)
+        }
     }
 }

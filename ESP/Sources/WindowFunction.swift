@@ -8,6 +8,7 @@ import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
 import typealias Accelerate.vForce
 import func simd.__exp10
+import func simd.__cospi
 import func simd.cos
 import func simd.cosh
 import func simd.acos
@@ -73,7 +74,53 @@ extension WindowFunction {
                 assert(eof == $0.endIndex)
             }
         case.Chebyshev(let α):
-            fatalError("not implemented")
+            buffer.withUnsafeMutableBufferPointer { buf in
+                let N = buf.count
+                guard N > 1 else {
+                    if N == 1 { buf[0] = 1.0 }
+                    return
+                }
+                let atten = Swift.abs(α)
+                guard atten > 0 else {
+                    buf.update(repeating: 1.0)
+                    return
+                }
+                let M = Float64(N - 1)
+                let invN = 1.0 / Float64(N)
+                let R = __exp10(atten)
+                let x0 = cosh(acosh(R) / M)
+                let halfK = (N - 1) / 2
+                let chebTerms = [Float64](unsafeUninitializedCapacity: halfK) { tk, initialized in
+                    for idx in 0..<halfK {
+                        let u = x0 * __cospi(Float64(idx + 1) * invN)
+                        if Swift.abs(u) <= 1.0 {
+                            tk[idx] = cos(M * acos(u))
+                        } else if u > 1.0 {
+                            tk[idx] = cosh(M * acosh(u))
+                        } else {
+                            let sign: Float64 = (N - 1).isMultiple(of: 2) ? 1.0 : -1.0
+                            tk[idx] = sign * cosh(M * acosh(-u))
+                        }
+                    }
+                    initialized = halfK
+                }
+                let center = 0.5 * M
+                let symEnd = (N + 1) / 2
+                var maxVal: Float64 = 0.0
+                for n in 0..<symEnd {
+                    let m = Float64(n) - center
+                    var sum = R
+                    for idx in 0..<halfK {
+                        sum += 2.0 * chebTerms[idx] * __cospi(2.0 * Float64(idx + 1) * m * invN)
+                    }
+                    buf[n] = sum
+                    buf[N - 1 - n] = sum
+                    if sum > maxVal { maxVal = sum }
+                }
+                if maxVal > 0 {
+                    vDSP.divide(buf, maxVal, result: &buf)
+                }
+            }
         }
     }
     @inlinable@_transparent

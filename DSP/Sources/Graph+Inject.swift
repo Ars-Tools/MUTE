@@ -8,6 +8,7 @@ import CoreMedia
 import Foundation
 
 public enum Inject {
+	/// Stateless / side-tap in-place block node (`Inject.Ne`).
 	public struct Ne<Source: Stream>: Stream, _GraphRewrite {
 		public typealias Element = Source.Element
 		public let source: Source
@@ -47,6 +48,74 @@ public enum Inject {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), body: body)
 		}
 	}
+
+	/// Per-`Kernel` stateful in-place block processor (`Inject.StatefulNe`) with isolated per-instance state & optional scratch workspace.
+	public struct StatefulNe<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let makeKernelStage: @Sendable (
+			_ sampleRate: Float64,
+			_ capacity: Int,
+			_ channelCount: Int
+		) throws -> (
+			workspaceByteCount: Int,
+			process: @Sendable (RenderContext<Element>, PlanarMutableBuffer<Element>) -> Void
+		)
+
+		public init(
+			source: Source,
+			makeKernelStage: @escaping @Sendable (
+				_ sampleRate: Float64,
+				_ capacity: Int,
+				_ channelCount: Int
+			) throws -> (
+				workspaceByteCount: Int,
+				process: @Sendable (RenderContext<Element>, PlanarMutableBuffer<Element>) -> Void
+			)
+		) {
+			self.source = source
+			self.makeKernelStage = makeKernelStage
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+			let stage = try makeKernelStage(sampleRate, capacity, upstream.count)
+			let stageBytes = align64(stage.workspaceByteCount)
+			let proc = stage.process
+			if stageBytes == 0 {
+				return Kernel(
+					count: upstream.count,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: upstream.workspaceByteCount
+				) { ctx, out in
+					upstream.render(ctx, out)
+					proc(ctx, out)
+				}
+			}
+			return Kernel(
+				count: upstream.count,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: max(upstream.workspaceByteCount, stageBytes)
+			) { ctx, out in
+				upstream.render(ctx, out)
+				proc(ctx, out)
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), makeKernelStage: makeKernelStage)
+		}
+	}
 }
 
 public func inject<S: Stream>(
@@ -56,22 +125,63 @@ public func inject<S: Stream>(
 	Inject.Ne(source: source, body: body)
 }
 
-/// Legacy signature overload taking `(CMTime, Int, UnsafeMutablePointer<Float64>, Int)` for seamless migration.
+public func inject<S: Stream>(
+	_ source: S,
+	makeProcessor: @escaping @Sendable (
+		_ sampleRate: Float64,
+		_ capacity: Int,
+		_ channelCount: Int
+	) throws -> @Sendable (RenderContext<S.Element>, PlanarMutableBuffer<S.Element>) -> Void
+) -> Inject.StatefulNe<S> {
+	Inject.StatefulNe(source: source) { sr, cap, ch in
+		(workspaceByteCount: 0, process: try makeProcessor(sr, cap, ch))
+	}
+}
+
+public func inject<S: Stream>(
+	_ source: S,
+	makeKernelStage: @escaping @Sendable (
+		_ sampleRate: Float64,
+		_ capacity: Int,
+		_ channelCount: Int
+	) throws -> (
+		workspaceByteCount: Int,
+		process: @Sendable (RenderContext<S.Element>, PlanarMutableBuffer<S.Element>) -> Void
+	)
+) -> Inject.StatefulNe<S> {
+	Inject.StatefulNe(source: source, makeKernelStage: makeKernelStage)
+}
+
+/// Legacy signature overload taking `(CMTime, Int, UnsafeMutablePointer<Float64>, Int)` with true runtime `sampleRate`.
 public func inject<S: Stream>(
 	_ source: S,
 	body: @escaping @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void
-) -> Inject.Ne<S> where S.Element == Float64 {
-	Inject.Ne(source: source) { ctx, out in
-		let sr = Int32(clamping: 48_000)
-		let t = CMTime(value: ctx.sampleTime, timescale: sr)
-		switch out.storage {
-		case .strided(let base, let stride):
-			body(t, ctx.frameCount, base, stride)
-		default:
-			if out.channelCount > 0 {
-				body(t, ctx.frameCount, out.channelPointer(0), ctx.frameCount)
+) -> Inject.StatefulNe<S> where S.Element == Float64 {
+	Inject.StatefulNe(source: source) { sampleRate, capacity, chCount in
+		let srScale = Int32(clamping: max(1, Int(sampleRate.rounded())))
+		let scratchBytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+		return (
+			workspaceByteCount: scratchBytes,
+			process: { ctx, out in
+				let n = ctx.frameCount
+				let t = CMTime(value: ctx.sampleTime, timescale: srScale)
+				switch out.storage {
+				case .strided(let base, let stride):
+					body(t, n, base, stride)
+				case .planes:
+					if chCount == 1 {
+						body(t, n, out.channelPointer(0), n)
+					} else if let ws = ctx.workspace {
+						let contig = PlanarMutableBuffer<Float64>.fromWorkspace(ws, byteOffset: 0, channelCount: chCount, frameCount: n, stride: n)
+						contig.copy(from: PlanarBuffer(out), frames: n)
+						body(t, n, contig.channelPointer(0), n)
+						out.copy(from: PlanarBuffer(contig), frames: n)
+					}
+				case .empty:
+					break
+				}
 			}
-		}
+		)
 	}
 }
 
