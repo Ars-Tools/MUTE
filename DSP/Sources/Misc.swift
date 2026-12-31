@@ -13,7 +13,7 @@ func copy(
 	y: UnsafeMutablePointer<Float64>, ldy: Int,
 	rows: Int, cols: Int
 ) {
-	Float64.copyPlanar(from: x, srcStride: ldx, to: y, dstStride: ldy, channels: rows, frames: cols)
+	copyPlanar(from: x, srcStride: ldx, to: y, dstStride: ldy, channels: rows, frames: cols)
 }
 
 @inlinable

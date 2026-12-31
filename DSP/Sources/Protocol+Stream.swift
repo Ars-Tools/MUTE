@@ -3,12 +3,17 @@
 //  MUTE.DSP — Stream Protocol, Kernel, RenderContext, RenderFlags, Workspace & Back-Edge Rewriting
 //
 
+@_exported import protocol AltVec.RealElement
 @_exported import enum Auxiliary.Autorelease
 import Auxiliary
 @_exported import Signal
 @_exported import typealias CoreMedia.CMTime
 import Darwin
 import Synchronization
+
+/// Scalar floating-point element supported by `DSP.Stream` (`Float32` and `Float64`),
+/// backed directly by `MUSE.AltVec.RealElement`.
+public typealias DSPScalar = AltVec.RealElement
 
 @usableFromInline
 typealias SignalProtocol = Signal

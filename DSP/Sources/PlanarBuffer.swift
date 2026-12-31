@@ -5,6 +5,29 @@
 
 import Foundation
 
+/// Copies `channels × frames` planar samples, handling `srcStride == 0` broadcast and in-place aliasing.
+@usableFromInline
+@inlinable
+@inline(__always)
+@_transparent
+func copyPlanar<Element: DSPScalar>(
+	from src: UnsafePointer<Element>, srcStride: Int,
+	to dst: UnsafeMutablePointer<Element>, dstStride: Int,
+	channels: Int, frames: Int
+) {
+	guard channels > 0, frames > 0 else { return }
+	if srcStride == 0 {
+		let step = channels == 1 ? Swift.max(1, dstStride) : dstStride
+		for dstRow in stride(from: 0, to: channels * step, by: step).lazy.map(dst.advanced(by:)) where dstRow != src {
+			Element.Copy(x: src, inc: 1, y: dstRow, inc: 1, length: frames)
+		}
+	} else if dst == src && srcStride == dstStride {
+		return
+	} else {
+		Element.Move2D(columns: frames, rows: channels, source: src, srcStride: srcStride, destination: dst, dstStride: dstStride)
+	}
+}
+
 /// Immutable non-interleaved planar audio buffer view supporting both contiguous strided memory
 /// (including `stride == 0` zero-copy 1-channel broadcast) and pointer-table plane arrays (`.planes`,
 /// e.g. CoreAudio non-interleaved `AudioBufferList`).
@@ -266,7 +289,7 @@ public struct PlanarMutableBuffer<Element: DSPScalar>: @unchecked Sendable {
 		case (.strided(let srcBase, let srcStride), .strided(let dstBase, let dstStride))
 			where source.channelCount == channelCount || source.channelCount == 1:
 			let effSrcStride = (source.channelCount == 1 && channelCount > 1) ? 0 : srcStride
-			Element.copyPlanar(
+			copyPlanar(
 				from: srcBase, srcStride: effSrcStride,
 				to: dstBase, dstStride: dstStride,
 				channels: channelCount, frames: n
@@ -276,7 +299,7 @@ public struct PlanarMutableBuffer<Element: DSPScalar>: @unchecked Sendable {
 				let srcPtr = source.channelPointer(0)
 				for ch in 0..<channelCount {
 					let dstPtr = channelPointer(ch)
-					if UnsafePointer(dstPtr) != srcPtr {
+					if dstPtr != srcPtr {
 						Element.Copy(x: srcPtr, inc: 1, y: dstPtr, inc: 1, length: n)
 					}
 				}
@@ -285,7 +308,7 @@ public struct PlanarMutableBuffer<Element: DSPScalar>: @unchecked Sendable {
 				for ch in 0..<c {
 					let srcPtr = source.channelPointer(ch)
 					let dstPtr = channelPointer(ch)
-					if UnsafePointer(dstPtr) != srcPtr {
+					if dstPtr != srcPtr {
 						Element.Copy(x: srcPtr, inc: 1, y: dstPtr, inc: 1, length: n)
 					}
 				}
