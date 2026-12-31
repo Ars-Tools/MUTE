@@ -29,10 +29,12 @@ public enum WaveshapeTrig {
 			Element.atan2(lhs, 1, rhs, 1, out, 1, count)
 		}
 		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs[i].float64, rhs.float64)) }
+			guard count > 0 else { return }
+			KSPDispatch.atan2VS(yVec: lhs, xScalar: rhs, out: out, length: count)
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs.float64, rhs[i].float64)) }
+			guard count > 0 else { return }
+			KSPDispatch.atan2SV(yScalar: lhs, xVec: rhs, out: out, length: count)
 		}
 	}
 }

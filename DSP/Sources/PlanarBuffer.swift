@@ -6,7 +6,6 @@
 import Foundation
 
 /// Copies `channels × frames` planar samples, handling `srcStride == 0` broadcast and in-place aliasing.
-@usableFromInline
 @inlinable
 @inline(__always)
 @_transparent

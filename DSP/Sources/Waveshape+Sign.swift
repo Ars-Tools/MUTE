@@ -35,8 +35,8 @@ public enum SignOps {
 			}
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-			let m = Swift.abs(lhs)
-			for i in 0..<count { out[i] = rhs[i] < .zero ? -m : m }
+			guard count > 0 else { return }
+			KSPDispatch.copysignSV(mag: lhs, signs: rhs, y: out, length: count)
 		}
 	}
 }

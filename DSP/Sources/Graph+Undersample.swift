@@ -1,6 +1,6 @@
 //
 //  Graph+Undersample.swift
-//  MUTE.DSP — Rational-Factor Sub-Rate Evaluation & Interpolation (`Undersample.Ne`)
+//  MUTE.DSP — Rational-Factor Sub-Rate Evaluation & Vectorized Interpolation (`Undersample.Ne`)
 //
 
 import Foundation
@@ -46,19 +46,21 @@ public enum Undersample {
 				throw DSPError.invalidConfiguration("Undersample factor must be positive")
 			}
 			let subRate = sampleRate * ratio
-			let subCap = max(4, Int((Float64(capacity) * ratio).rounded(.up)) + 8)
+			let subCap = max(8, Int((Float64(capacity) * ratio).rounded(.up)) + 8)
 			let upstream = try source(sampleRate: subRate, capacity: subCap)
 			let chCount = upstream.count
 			let ringPeriod = max(32, subCap * 4)
 			let state = try SubRateState<Element>(channels: chCount, period: ringPeriod)
-			let scratchBytes = align64(chCount * subCap * MemoryLayout<Element>.stride)
+			let subScratchBytes = align64(chCount * subCap * MemoryLayout<Element>.stride)
+			let idxScratchBytes = align64(capacity * MemoryLayout<Element>.stride)
+			let totalScratch = subScratchBytes + idxScratchBytes
 			let mode = smooth
 
 			return Kernel(
 				count: chCount,
 				sampleRate: sampleRate,
 				capacity: capacity,
-				workspaceByteCount: scratchBytes + upstream.workspaceByteCount
+				workspaceByteCount: totalScratch + upstream.workspaceByteCount
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				if ctx.flags.contains(.reset) {
@@ -66,12 +68,15 @@ public enum Undersample {
 					state.nextSubSample = .min
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let subStartExact = Float64(ctx.sampleTime) * ratio
 				let subEndExact = Float64(ctx.sampleTime + Int64(n)) * ratio
 				let neededMin = Int64(subStartExact.rounded(.down)) - 1
 				let neededMax = Int64(subEndExact.rounded(.up)) + 2
 
-				if state.nextSubSample == .min || neededMin < state.nextSubSample - Int64(ringPeriod) || neededMin > state.nextSubSample {
+				if state.nextSubSample == .min {
+					state.nextSubSample = (ctx.sampleTime >= 0) ? max(0, neededMin) : neededMin
+				} else if neededMin < state.nextSubSample - Int64(ringPeriod) || neededMin > state.nextSubSample {
 					state.nextSubSample = neededMin
 				}
 				while state.nextSubSample <= neededMax {
@@ -82,41 +87,56 @@ public enum Undersample {
 						frameCount: countToGen,
 						flags: ctx.flags.subtracting(.reset),
 						inputs: .empty,
-						workspace: ws.advanced(by: scratchBytes)
+						workspace: ws.advanced(by: totalScratch)
 					)
 					upstream.render(subCtx, subBuf)
 					state.ring.writeWindow(startSample: state.nextSubSample, from: PlanarBuffer(subBuf), frameCount: countToGen)
 					state.nextSubSample += Int64(countToGen)
 				}
 
-				let p = state.ring.period
-				for ch in 0..<chCount {
-					let table = UnsafePointer(state.ring.base.advanced(by: ch * p))
-					let dst = out.channelPointer(ch)
-					for i in 0..<n {
-						let pos = Float64(ctx.sampleTime + Int64(i)) * ratio
-						let fl = pos.rounded(.down)
-						let frac = Element(pos - fl)
-						let idx0 = state.ring.positiveMod(Int64(fl))
-						switch mode {
-						case .none:
-							dst[i] = table[idx0]
-						case .linear:
-							let idx1 = (idx0 + 1 == p) ? 0 : (idx0 + 1)
-							let s0 = table[idx0]
-							let s1 = table[idx1]
-							dst[i] = s0 + frac * (s1 - s0)
-						case .quadratic:
-							let idxM1 = (idx0 == 0) ? (p - 1) : (idx0 - 1)
-							let idx1 = (idx0 + 1 == p) ? 0 : (idx0 + 1)
-							let ym1 = table[idxM1]
-							let y0 = table[idx0]
-							let y1 = table[idx1]
-							let c0 = y0
-							let c1 = Element(0.5) * (y1 - ym1)
-							let c2 = Element(0.5) * (y1 + ym1) - y0
-							dst[i] = c0 + frac * (c1 + frac * c2)
-						}
+				let winCount = Int(neededMax - neededMin + 1)
+				let winBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: chCount, frameCount: winCount, stride: winCount)
+				state.ring.readWindow(startSample: neededMin, into: winBuf, frameCount: winCount)
+
+				let idxScratch = ws.advanced(by: subScratchBytes).assumingMemoryBound(to: Element.self)
+				let initialOffset = Element(subStartExact - Float64(neededMin))
+				let step = Element(ratio)
+				Element.Ramp(initial: initialOffset, increment: step, result: idxScratch, inc: 1, length: n)
+
+				switch mode {
+				case .none:
+					Element.floor(UnsafePointer(idxScratch), 1, idxScratch, 1, n)
+					for ch in 0..<chCount {
+						KSPDispatch.undersampleNearest(
+							table: UnsafePointer(winBuf.channelPointer(ch)),
+							indices: UnsafePointer(idxScratch),
+							y: out.channelPointer(ch),
+							length: n
+						)
+					}
+				case .linear:
+					for ch in 0..<chCount {
+						Element.LinearInterpolate(
+							table: UnsafePointer(winBuf.channelPointer(ch)),
+							tableLength: winCount,
+							indices: UnsafePointer(idxScratch),
+							inc: 1,
+							result: out.channelPointer(ch),
+							inc: 1,
+							length: n
+						)
+					}
+				case .quadratic:
+					for ch in 0..<chCount {
+						Element.QuadraticInterpolate(
+							table: UnsafePointer(winBuf.channelPointer(ch)),
+							tableLength: winCount,
+							indices: UnsafePointer(idxScratch),
+							inc: 1,
+							result: out.channelPointer(ch),
+							inc: 1,
+							length: n
+						)
 					}
 				}
 			}

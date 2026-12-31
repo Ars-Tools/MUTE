@@ -78,7 +78,7 @@ extension DSP.Filter {
 					let n = ctx.frameCount
 					let stPtr = state.start.assumingMemoryBound(to: SIMD2<Float64>.self)
 					if ctx.flags.contains(.reset) {
-						for i in 0..<(chCount * stages) { stPtr[i] = .zero }
+						Darwin.memset(stPtr, 0, chCount * stages * MemoryLayout<SIMD2<Float64>>.stride)
 					}
 					let coefPtr = withExtendedLifetime(bag) { coefBox.readPointer() }
 					let abVal = abBox.readPointer()[0]

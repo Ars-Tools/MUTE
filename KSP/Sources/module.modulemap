@@ -27,6 +27,8 @@ module KSP {
     header "mix.h"
     header "var.h"
     header "ctf.h"
+    header "generator_waveshape.h"
+    header "resample.h"
     header "ksp_mimo_convolver.h"
     header "ksp_modal_bank.h"
 	export *

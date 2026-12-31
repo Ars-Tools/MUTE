@@ -8,7 +8,6 @@ import CoreMedia
 import DSP
 import Foundation
 import Numerics
-import func vFORCE.vvsincos
 
 public enum Timestretch {
 	private final class FFTSetupHolder: @unchecked Sendable {
@@ -110,9 +109,10 @@ public enum Timestretch {
 					winConst.withUnsafeBufferPointer { winBuf in
 						let wp = winBuf.baseAddress!
 						for ch in 0..<chCount {
-							let s = elemFrameBuf.channelPointer(ch)
+							let s = UnsafePointer(elemFrameBuf.channelPointer(ch))
 							let d = z.realp.advanced(by: ch * frame)
-							for k in 0..<frame { d[k] = s[k].float64 * wp[k] }
+							Element.Copy(x: s, inc: 1, y: d, inc: 1, length: frame)
+							Float64.Mul(x: UnsafePointer(d), inc: 1, y: wp, inc: 1, z: d, inc: 1, length: frame)
 						}
 					}
 					vDSP_vclrD(z.imagp, 1, vDSP_Length(chCount * frame))
@@ -124,21 +124,20 @@ public enum Timestretch {
 						let wp = winBuf.baseAddress!
 						for ch in 0..<chCount {
 							let d = z.realp.advanced(by: ch * frame)
-							vDSP_vmulD(d, 1, wp, 1, d, 1, vDSP_Length(frame))
+							Float64.Mul(x: UnsafePointer(d), inc: 1, y: wp, inc: 1, z: d, inc: 1, length: frame)
 						}
 					}
 					vDSP_vclrD(z.imagp, 1, vDSP_Length(chCount * frame))
 					vDSP_fftm_ziptD(dft.setup, &z, 1, vDSP_Stride(frame), &w, dft.log2n, vDSP_Length(chCount), FFTDirection(kFFTDirection_Forward))
 					vDSP_zvphasD(&z, 1, z.imagp, 1, vDSP_Length(chCount * frame))
 
-					var countFrameI32 = Int32(chCount * frame)
-					vvsincos(z.imagp, z.realp, z.imagp, &countFrameI32)
-					vDSP_vmulD(lambda, 1, z.realp, 1, z.realp, 1, vDSP_Length(chCount * frame))
-					vDSP_vmulD(lambda, 1, z.imagp, 1, z.imagp, 1, vDSP_Length(chCount * frame))
+					let totalBins = chCount * frame
+					Float64.sincos(UnsafePointer(z.imagp), 1, z.imagp, 1, z.realp, 1, totalBins)
+					Float64.Mul(x: UnsafePointer(lambda), inc: 1, y: UnsafePointer(z.realp), inc: 1, z: z.realp, inc: 1, length: totalBins)
+					Float64.Mul(x: UnsafePointer(lambda), inc: 1, y: UnsafePointer(z.imagp), inc: 1, z: z.imagp, inc: 1, length: totalBins)
 					vDSP_fftm_ziptD(dft.setup, &z, 1, vDSP_Stride(frame), &w, dft.log2n, vDSP_Length(chCount), FFTDirection(kFFTDirection_Inverse))
 
-					var divScale = Float64(frame)
-					vDSP_vsdivD(z.realp, 1, &divScale, z.realp, 1, vDSP_Length(chCount * frame))
+					Float64.Scale(x: UnsafePointer(z.realp), inc: 1, y: 1.0 / Float64(frame), z: z.realp, inc: 1, length: totalBins)
 					winConst.withUnsafeBufferPointer { winBuf in
 						target.blend(cursor: off, length: frame, weight: winBuf.baseAddress!, source: UnsafePointer(z.realp), stride: frame)
 					}
@@ -235,13 +234,12 @@ extension Buffer {
 				vDSP_fftm_ziptD(dft, &x, 1, vDSP_Stride(frame), &y, vDSP_Length(log2n), vDSP_Length(chCount), FFTDirection(kFFTDirection_Forward))
 				vDSP_zvphasD(&x, 1, x.imagp, 1, vDSP_Length(chCount * frame))
 
-				var nI32 = Int32(chCount * frame)
-				vvsincos(x.imagp, x.realp, x.imagp, &nI32)
-				vDSP_vmulD(z, 1, x.realp, 1, x.realp, 1, vDSP_Length(chCount * frame))
-				vDSP_vmulD(z, 1, x.imagp, 1, x.imagp, 1, vDSP_Length(chCount * frame))
+				let totalBins = chCount * frame
+				Float64.sincos(UnsafePointer(x.imagp), 1, x.imagp, 1, x.realp, 1, totalBins)
+				Float64.Mul(x: UnsafePointer(z), inc: 1, y: UnsafePointer(x.realp), inc: 1, z: x.realp, inc: 1, length: totalBins)
+				Float64.Mul(x: UnsafePointer(z), inc: 1, y: UnsafePointer(x.imagp), inc: 1, z: x.imagp, inc: 1, length: totalBins)
 				vDSP_fftm_ziptD(dft, &x, 1, vDSP_Stride(frame), &y, vDSP_Length(log2n), vDSP_Length(chCount), FFTDirection(kFFTDirection_Inverse))
-				var fScale = Float64(frame)
-				vDSP_vsdivD(x.realp, 1, &fScale, x.realp, 1, vDSP_Length(chCount * frame))
+				Float64.Scale(x: UnsafePointer(x.realp), inc: 1, y: 1.0 / Float64(frame), z: x.realp, inc: 1, length: totalBins)
 				target.blend(cursor: cursor, length: frame, weight: UnsafePointer(w), source: UnsafePointer(x.realp), stride: frame)
 			}
 		}

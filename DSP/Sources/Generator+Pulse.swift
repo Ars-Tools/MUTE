@@ -25,7 +25,7 @@ public enum Pulse {
 			let chCount = pk.count
 			let state = Phasor.PhaseAccumulator(count: chCount)
 			// Initialize previous phase to `1.0` so `phase == 0.0` at Sample 0 emits a clean initial unit impulse:
-			for c in 0..<chCount { state.phases[c] = 1.0 }
+			Float64.Fill(x: 1.0, y: state.phases, inc: 1, length: chCount)
 
 			return Kernel(
 				count: chCount,
@@ -34,19 +34,19 @@ public enum Pulse {
 				workspaceByteCount: pk.workspaceByteCount
 			) { ctx, out in
 				if ctx.flags.contains(.reset) {
-					for c in 0..<chCount { state.phases[c] = 1.0 }
+					Float64.Fill(x: 1.0, y: state.phases, inc: 1, length: chCount)
 				}
 				pk.render(ctx, out)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				for ch in 0..<chCount {
 					let p = out.channelPointer(ch)
-					var prev = state.phases[ch]
-					for i in 0..<n {
-						let cur = p[i].float64
-						p[i] = (cur < prev) ? 1 : .zero
-						prev = cur
-					}
-					state.phases[ch] = prev
+					KSPDispatch.pulseFromPhasor(
+						prev: state.phases.advanced(by: ch),
+						phase: UnsafePointer(p),
+						y: p,
+						length: n
+					)
 				}
 			}
 		}

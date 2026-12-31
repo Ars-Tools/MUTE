@@ -753,3 +753,131 @@ int32_t ksp_mimo_convolver_active_tail_partitions(const KSPMIMOConvolver *conv) 
     uint32_t s = atomic_load_explicit(&conv->slot_state, memory_order_acquire);
     return unpack_has_act(s) ? conv->slots[unpack_active(s)].active_tail_count : 0;
 }
+
+void ksp_mimo_interleave_planar(const double *input_planar,
+                                intptr_t input_stride,
+                                intptr_t offset,
+                                double *dst_interleaved,
+                                int32_t num_inputs,
+                                int32_t chunk) {
+    if (chunk <= 0 || num_inputs <= 0) return;
+    intptr_t const n = (intptr_t)chunk;
+    intptr_t const inc_src = 1;
+    intptr_t const inc_dst = (intptr_t)num_inputs;
+    for (int32_t u = 0; u < num_inputs; ++u) {
+        const double *src_row = input_planar + (intptr_t)u * input_stride + offset;
+        dcopy_(&n, src_row, &inc_src, dst_interleaved + u, &inc_dst);
+    }
+}
+
+void ksp_mimo_dual_modulate_chunk(KSPDPMIMOModState *state,
+                                  const double *src_interleaved,
+                                  double *aux_interleaved,
+                                  double *filter_states,
+                                  double *g_vec,
+                                  double *p_vec,
+                                  double *hf_vec,
+                                  int32_t num_inputs,
+                                  int32_t chunk) {
+    if (chunk <= 0 || num_inputs <= 0) return;
+    int32_t const U = num_inputs;
+    bool const slewing = (state->gain_slew_remaining > 0)
+                      || (state->pole_slew_remaining > 0)
+                      || (state->hf_slew_remaining > 0);
+
+    if (!slewing) {
+        double const g = state->current_gain;
+        double const p = state->current_pole;
+        double const one_minus_p = 1.0 - p;
+        double const hf = state->current_hf_gain;
+
+        for (int32_t u = 0; u < U; ++u) {
+            double s = filter_states[u];
+            const double *src_ptr = src_interleaved + u;
+            double *dst_ptr = aux_interleaved + u;
+            if (p == 0.0) {
+                for (int32_t f = 0; f < chunk; ++f) {
+                    double const x = *src_ptr;
+                    s = x;
+                    *dst_ptr = g * x;
+                    src_ptr += U;
+                    dst_ptr += U;
+                }
+            } else if (hf == 0.0) {
+                for (int32_t f = 0; f < chunk; ++f) {
+                    double const x = *src_ptr;
+                    s = fma(one_minus_p, x, p * s);
+                    *dst_ptr = g * s;
+                    src_ptr += U;
+                    dst_ptr += U;
+                }
+            } else {
+                for (int32_t f = 0; f < chunk; ++f) {
+                    double const x = *src_ptr;
+                    s = fma(one_minus_p, x, p * s);
+                    *dst_ptr = g * fma(hf, x - s, s);
+                    src_ptr += U;
+                    dst_ptr += U;
+                }
+            }
+            filter_states[u] = s;
+        }
+    } else {
+        double cur_g = state->current_gain;
+        double const step_g = state->gain_step;
+        double const tgt_g = state->last_target_gain;
+        intptr_t rem_g = state->gain_slew_remaining;
+
+        double cur_p = state->current_pole;
+        double const step_p = state->pole_step;
+        double const tgt_p = state->last_target_pole;
+        intptr_t rem_p = state->pole_slew_remaining;
+
+        double cur_hf = state->current_hf_gain;
+        double const step_hf = state->hf_gain_step;
+        double const tgt_hf = state->last_target_hf_gain;
+        intptr_t rem_hf = state->hf_slew_remaining;
+
+        for (int32_t f = 0; f < chunk; ++f) {
+            if (rem_g > 0) {
+                rem_g -= 1;
+                cur_g = (rem_g == 0) ? tgt_g : (cur_g + step_g);
+            }
+            if (rem_p > 0) {
+                rem_p -= 1;
+                cur_p = (rem_p == 0) ? tgt_p : (cur_p + step_p);
+            }
+            if (rem_hf > 0) {
+                rem_hf -= 1;
+                cur_hf = (rem_hf == 0) ? tgt_hf : (cur_hf + step_hf);
+            }
+            g_vec[f] = cur_g;
+            p_vec[f] = cur_p;
+            hf_vec[f] = cur_hf;
+        }
+
+        state->current_gain = cur_g;
+        state->gain_slew_remaining = rem_g;
+        state->current_pole = cur_p;
+        state->pole_slew_remaining = rem_p;
+        state->current_hf_gain = cur_hf;
+        state->hf_slew_remaining = rem_hf;
+
+        for (int32_t u = 0; u < U; ++u) {
+            double s = filter_states[u];
+            const double *src_ptr = src_interleaved + u;
+            double *dst_ptr = aux_interleaved + u;
+            for (int32_t f = 0; f < chunk; ++f) {
+                double const x = *src_ptr;
+                double const p = p_vec[f];
+                s = fma(1.0 - p, x, p * s);
+                double const hf = hf_vec[f];
+                double const shaped = (hf == 0.0) ? s : fma(hf, x - s, s);
+                *dst_ptr = g_vec[f] * shaped;
+                src_ptr += U;
+                dst_ptr += U;
+            }
+            filter_states[u] = s;
+        }
+    }
+}

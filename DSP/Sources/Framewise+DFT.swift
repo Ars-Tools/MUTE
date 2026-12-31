@@ -91,6 +91,7 @@ extension Framewise {
 				let invSetup = Autorelease.Opaque(pointer: rawInv) { vDSP_DFT_DestroySetupD($0) }
 
 				let normScale = scale / Float64(frame)
+				let synthWin = win.map { $0 * normScale }
 				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
 				let worker = try value(interval, frame)
 
@@ -112,6 +113,7 @@ extension Framewise {
 						Float64.Zero(x: olaBuffer.start, inc: 1, length: olaBuffer.stream * olaBuffer.period)
 					}
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
 					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
 
@@ -121,39 +123,62 @@ extension Framewise {
 					let cursor = max(0, Int(ctx.sampleTime))
 
 					for ch in 0..<inCh {
-						let src = inBuf.channelPointer(ch)
-						let wStart = (cursor + winLen) % period
-						for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64 }
+						Framewise.Ring.writeInput(
+							from: UnsafePointer(inBuf.channelPointer(ch)),
+							into: ib.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor + winLen,
+							count: n
+						)
 					}
 
 					let lower = ((cursor - 1) / hop + 1) * hop
 					let upper = ((cursor + n - 1) / hop + 1) * hop
-					for off in Swift.stride(from: lower, to: upper, by: hop) {
-						Float64.Zero(x: memory, inc: 1, length: splitPlanes * frame)
-						for ch in 0..<inCh {
-							guard let ir = views.irSlice[ch].baseAddress,
-								  let ii = views.iiSlice[inCh + ch].baseAddress else { continue }
-							for k in 0..<winLen { ir[k] = ib[ch * period + ((off + k) % period)] * win[k] }
-							vDSP_DFT_ExecuteD(fwdSetup.pointer, UnsafePointer(ir), UnsafePointer(ii), ir, ii)
-						}
-						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.irSlice, views.iiSlice, &views.orSlice, &views.oiSlice)
-						for ch in 0..<outCh {
-							guard let orPtr = views.orSlice[2 * inCh + ch].baseAddress,
-								  let oiPtr = views.oiSlice[2 * inCh + outCh + ch].baseAddress else { continue }
-							vDSP_DFT_ExecuteD(invSetup.pointer, UnsafePointer(orPtr), UnsafePointer(oiPtr), orPtr, oiPtr)
-							for k in 0..<winLen {
-								ob[ch * period + ((off + k) % period)] += orPtr[k] * normScale * win[k]
+					win.withUnsafeBufferPointer { winBuf in
+						synthWin.withUnsafeBufferPointer { sWinBuf in
+							let winPtr = winBuf.baseAddress!
+							let sWinPtr = sWinBuf.baseAddress!
+							for off in Swift.stride(from: lower, to: upper, by: hop) {
+								Float64.Zero(x: memory, inc: 1, length: splitPlanes * frame)
+								for ch in 0..<inCh {
+									guard let ir = views.irSlice[ch].baseAddress,
+										  let ii = views.iiSlice[inCh + ch].baseAddress else { continue }
+									Framewise.Ring.gatherWindowedF64(
+										from: UnsafePointer(ib.advanced(by: ch * period)),
+										period: period,
+										startIndex: off,
+										window: winPtr,
+										into: ir,
+										winLen: winLen
+									)
+									vDSP_DFT_ExecuteD(fwdSetup.pointer, UnsafePointer(ir), UnsafePointer(ii), ir, ii)
+								}
+								worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.irSlice, views.iiSlice, &views.orSlice, &views.oiSlice)
+								for ch in 0..<outCh {
+									guard let orPtr = views.orSlice[2 * inCh + ch].baseAddress,
+										  let oiPtr = views.oiSlice[2 * inCh + outCh + ch].baseAddress else { continue }
+									vDSP_DFT_ExecuteD(invSetup.pointer, UnsafePointer(orPtr), UnsafePointer(oiPtr), orPtr, oiPtr)
+									Framewise.Ring.overlapAddF64(
+										from: UnsafePointer(orPtr),
+										synthWindow: sWinPtr,
+										into: ob.advanced(by: ch * period),
+										period: period,
+										startIndex: off,
+										winLen: winLen
+									)
+								}
 							}
 						}
 					}
 
 					for ch in 0..<outCh {
-						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							let idx = (cursor + i) % period
-							dst[i] = Element(ob[ch * period + idx])
-							ob[ch * period + idx] = 0.0
-						}
+						Framewise.Ring.drainAndClear(
+							from: ob.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor,
+							into: out.channelPointer(ch),
+							count: n
+						)
 					}
 				}
 			}

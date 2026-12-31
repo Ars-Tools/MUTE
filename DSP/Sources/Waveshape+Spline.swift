@@ -1,10 +1,13 @@
 //
 //  Waveshape+Spline.swift
-//  MUTE.DSP — Linear, Quadratic & Monotone Cubic Hermite Spline Waveshaper (`Spline.Kr`, `MUSE.AltVec`)
+//  MUTE.DSP — Linear, Quadratic & Monotone Cubic Hermite Spline Waveshaper (`Spline.Kr`) via `KSP.spline_interpolation` & `MUSE.AltVec`
 //
 
+import Auxiliary
 import Foundation
+import KSP
 import Signal
+import simd
 
 public enum Spline {
 	public enum Interpolation: Sendable {
@@ -48,190 +51,249 @@ public enum Spline {
 			let ac = anchorChannels
 			let outCh = try strictBroadcast(lhs: xc, rhs: ac)
 			let capKnots = maxKnots
-			// Planar POD per channel: `[knotCount, uniformInvStep, xs[0..<capKnots], ys[0..<capKnots], slopes[0..<capKnots]]`
-			let stridePerCh = 2 + 3 * capKnots
-			let box = TripleBufferMailbox<Element>(repeating: .zero, count: ac * stridePerCh)
-			let bag = SubscriptionBag()
+			let maxSegs = max(1, capKnots - 1)
 			let ext = extract
 			let interp = mode
+			let scratchBytes = align64(capacity * MemoryLayout<Element>.stride)
 
-			bag.insert(anchors.subscribe { [box] raw in
-				let (chIdx, dict) = ext(raw)
-				guard chIdx >= 0 && chIdx < ac else { return }
-				let sorted = dict.sorted { $0.key < $1.key }.prefix(capKnots)
-				let kCount = sorted.count
-				box.write { staging in
-					guard let basePtr = staging.baseAddress?.advanced(by: chIdx * stridePerCh) else { return }
-					Element.Zero(x: basePtr, inc: 1, length: stridePerCh)
-					basePtr[0] = Element(Float64(kCount))
-					guard kCount > 0 else { return }
-					let xsPtr = basePtr.advanced(by: 2)
-					let ysPtr = xsPtr.advanced(by: capKnots)
-					let msPtr = ysPtr.advanced(by: capKnots)
+			switch MemoryLayout<Element>.size {
+			case 8:
+				// Per channel: `[kCount, uniformInvStep, x0, ys[0..<capKnots], spline_anchor_t[0..<maxSegs] as 8 Float64s each]`
+				let headerLen = 3 + capKnots
+				let stridePerCh = headerLen + 8 * maxSegs
+				let box = TripleBufferMailbox<Float64>(repeating: 0.0, count: ac * stridePerCh)
+				let bag = SubscriptionBag()
+
+				bag.insert(anchors.subscribe { [box] raw in
+					let (chIdx, dict) = ext(raw)
+					guard chIdx >= 0 && chIdx < ac else { return }
+					let sorted = dict.sorted { $0.key < $1.key }.prefix(capKnots)
+					let kCount = sorted.count
+					var xs = [Float64](repeating: 0.0, count: max(1, kCount))
+					var ys = [Float64](repeating: 0.0, count: max(1, kCount))
+					var ms = [Float64](repeating: 0.0, count: max(1, kCount))
 					for (i, kv) in sorted.enumerated() {
-						xsPtr[i] = Element(kv.key)
-						ysPtr[i] = Element(kv.value)
+						xs[i] = kv.key
+						ys[i] = kv.value
 					}
-					if kCount >= 2 {
-						Element.ComputeMonotoneCubicSlopes(
-							xs: UnsafePointer(xsPtr),
-							ys: UnsafePointer(ysPtr),
-							slopes: msPtr,
-							count: kCount
-						)
-						let span = xsPtr[kCount - 1].float64 - xsPtr[0].float64
+					if kCount >= 2 && interp != .linear {
+						xs.withUnsafeBufferPointer { xb in
+							ys.withUnsafeBufferPointer { yb in
+								ms.withUnsafeMutableBufferPointer { mb in
+									Float64.ComputeMonotoneCubicSlopes(
+										xs: xb.baseAddress!, ys: yb.baseAddress!, slopes: mb.baseAddress!, count: kCount
+									)
+								}
+							}
+						}
+					}
+					box.write { staging in
+						guard let base = staging.baseAddress?.advanced(by: chIdx * stridePerCh) else { return }
+						Float64.Zero(x: base, inc: 1, length: stridePerCh)
+						base[0] = Float64(kCount)
+						guard kCount > 0 else { return }
+						base[2] = xs[0]
+						let ysDst = base.advanced(by: 3)
+						for i in 0..<kCount { ysDst[i] = ys[i] }
+						guard kCount >= 2 else { return }
+
+						let span = xs[kCount - 1] - xs[0]
 						if span > 1e-12 {
 							let step = span / Float64(kCount - 1)
 							var uniform = true
 							for i in 1..<kCount {
-								let dx = (xsPtr[i].float64 - xsPtr[0].float64) - Float64(i) * step
-								if Swift.abs(dx) > 1e-5 * span {
+								if Swift.abs((xs[i] - xs[0]) - Float64(i) * step) > 1e-5 * span {
 									uniform = false
 									break
 								}
 							}
-							if uniform {
-								basePtr[1] = Element(1.0 / step)
+							if uniform { base[1] = 1.0 / step }
+						}
+
+						let segPtr = UnsafeMutableRawPointer(base.advanced(by: headerLen)).assumingMemoryBound(to: spline_anchor_t.self)
+						for s in 0..<(kCount - 1) {
+							let x0 = xs[s], x1 = xs[s + 1]
+							let y0 = ys[s], y1 = ys[s + 1]
+							let dx = max(1e-12, x1 - x0)
+							let dy = y1 - y0
+							let zx = 1.0 / dx
+							let zy = -x0 * zx
+							let wz = (interp == .linear) ? 0.0 : fma(ms[s], dx, -dy)
+							let ww = (interp == .linear) ? 0.0 : fma(-ms[s + 1], dx, dy)
+							segPtr[s] = spline_anchor_t(
+								x: SIMD4<Float64>(x0, x1, zx, zy),
+								y: SIMD4<Float64>(y0, y1, wz, ww)
+							)
+						}
+					}
+				})
+
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: scratchBytes + xk.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					guard n > 0 else { return }
+					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
+					let xTmp = ws.assumingMemoryBound(to: Float64.self)
+
+					if xc == outCh {
+						xk.render(subCtx, out)
+					} else {
+						xk.render(subCtx, out.sliceChannels(0..<1))
+						let ch0 = UnsafePointer(out.channelPointer(0))
+						for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
+					}
+
+					withExtendedLifetime(bag) {
+						let kBase = box.readPointer()
+						for ch in 0..<outCh {
+							let table = kBase.advanced(by: (ac == 1 ? 0 : ch) * stridePerCh)
+							let kCount = Int(table[0])
+							let uniformInvStep = table[1]
+							let x0 = table[2]
+							let ysPtr = table.advanced(by: 3)
+							let segPtr = UnsafeRawPointer(table.advanced(by: headerLen)).assumingMemoryBound(to: spline_anchor_t.self)
+							let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+
+							if kCount <= 0 {
+								Float64.Zero(x: p, inc: 1, length: n)
+							} else if kCount == 1 {
+								Float64.Fill(x: ysPtr[0], y: p, inc: 1, length: n)
+							} else if interp == .quadratic && uniformInvStep > 0.0 && kCount >= 3 {
+								Float64.FMA(x: UnsafePointer(p), inc: 1, scalarY: uniformInvStep, scalarZ: -x0 * uniformInvStep, w: xTmp, inc: 1, length: n)
+								Float64.Clip(x: UnsafePointer(xTmp), inc: 1, low: 0.0, high: Float64(kCount - 2), z: xTmp, inc: 1, length: n)
+								Float64.QuadraticInterpolate(table: ysPtr, tableLength: kCount, indices: UnsafePointer(xTmp), inc: 1, result: p, inc: 1, length: n)
+							} else {
+								Float64.Copy(x: UnsafePointer(p), inc: 1, y: xTmp, inc: 1, length: n)
+								KSP.spline_interpolation(UnsafePointer(xTmp), p, segPtr, kCount - 1, n)
 							}
 						}
 					}
 				}
-			})
 
-			let scratchBytes = align64(capacity * MemoryLayout<Element>.stride)
+			case 4:
+				let headerLen = 3 + capKnots
+				let stridePerCh = headerLen + 8 * maxSegs
+				let box = TripleBufferMailbox<Float32>(repeating: 0.0, count: ac * stridePerCh)
+				let bag = SubscriptionBag()
 
-			return Kernel(
-				count: outCh,
-				sampleRate: sampleRate,
-				capacity: capacity,
-				workspaceByteCount: scratchBytes + xk.workspaceByteCount
-			) { ctx, out in
-				guard let ws = ctx.workspace else { return }
-				let n = ctx.frameCount
-				guard n > 0 else { return }
-				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
-				let xTmp = ws.assumingMemoryBound(to: Element.self)
-
-				if xc == outCh {
-					xk.render(subCtx, out)
-				} else {
-					xk.render(subCtx, out.sliceChannels(0..<1))
-					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
-				}
-
-				withExtendedLifetime(bag) {
-					let kBase = box.readPointer()
-					for ch in 0..<outCh {
-						let table = kBase.advanced(by: (ac == 1 ? 0 : ch) * stridePerCh)
-						let kCount = Int(table[0].float64)
-						let uniformInvStep = table[1]
-						let xsPtr = table.advanced(by: 2)
-						let ysPtr = xsPtr.advanced(by: capKnots)
-						let msPtr = ysPtr.advanced(by: capKnots)
-						let p = out.channelPointer(ch)
-
-						guard kCount > 0 else {
-							Element.Zero(x: p, inc: 1, length: n)
-							continue
-						}
-						if kCount == 1 {
-							Element.Fill(x: ysPtr[0], y: p, inc: 1, length: n)
-							continue
-						}
-
-						Element.Copy(x: UnsafePointer(p), inc: 1, y: xTmp, inc: 1, length: n)
-						switch interp {
-						case .cubic:
-							Element.EvaluateCubicHermite(
-								xs: xsPtr,
-								ys: ysPtr,
-								slopes: msPtr,
-								knotCount: kCount,
-								x: UnsafePointer(xTmp),
-								inc: 1,
-								y: p,
-								inc: 1,
-								length: n
-							)
-						case .quadratic:
-							if uniformInvStep > .zero && kCount >= 3 {
-								Element.FMA(
-									x: UnsafePointer(xTmp), inc: 1,
-									scalarY: uniformInvStep,
-									scalarZ: -xsPtr[0] * uniformInvStep,
-									w: xTmp, inc: 1, length: n
-								)
-								Element.Clip(
-									x: UnsafePointer(xTmp), inc: 1,
-									low: .zero, high: Element(Float64(kCount - 2)),
-									z: xTmp, inc: 1, length: n
-								)
-								Element.QuadraticInterpolate(
-									table: ysPtr,
-									tableLength: kCount,
-									indices: UnsafePointer(xTmp),
-									inc: 1,
-									result: p,
-									inc: 1,
-									length: n
-								)
-							} else {
-								Element.EvaluateCubicHermite(
-									xs: xsPtr, ys: ysPtr, slopes: msPtr, knotCount: kCount,
-									x: UnsafePointer(xTmp), inc: 1, y: p, inc: 1, length: n
-								)
-							}
-						case .linear:
-							if kCount == 2 {
-								Element.EvaluateCubicHermite(
-									xs: xsPtr, ys: ysPtr, slopes: msPtr, knotCount: 2,
-									x: UnsafePointer(xTmp), inc: 1, y: p, inc: 1, length: n
-								)
-							} else if uniformInvStep > .zero {
-								Element.FMA(
-									x: UnsafePointer(xTmp), inc: 1,
-									scalarY: uniformInvStep,
-									scalarZ: -xsPtr[0] * uniformInvStep,
-									w: xTmp, inc: 1, length: n
-								)
-								Element.Clip(
-									x: UnsafePointer(xTmp), inc: 1,
-									low: .zero, high: Element(Float64(kCount - 1)),
-									z: xTmp, inc: 1, length: n
-								)
-								Element.LinearInterpolate(
-									table: ysPtr,
-									tableLength: kCount,
-									indices: UnsafePointer(xTmp),
-									inc: 1,
-									result: p,
-									inc: 1,
-									length: n
-								)
-							} else {
-								for i in 0..<n {
-									let x = xTmp[i]
-									if x <= xsPtr[0] {
-										p[i] = ysPtr[0]
-									} else if x >= xsPtr[kCount - 1] {
-										p[i] = ysPtr[kCount - 1]
-									} else {
-										var lo = 0
-										var hi = kCount - 1
-										while lo + 1 < hi {
-											let mid = (lo + hi) >> 1
-											if xsPtr[mid] <= x { lo = mid } else { hi = mid }
-										}
-										let h = max(Element(1e-12), xsPtr[lo + 1] - xsPtr[lo])
-										let t = (x - xsPtr[lo]) / h
-										p[i] = ysPtr[lo] + t * (ysPtr[lo + 1] - ysPtr[lo])
-									}
+				bag.insert(anchors.subscribe { [box] raw in
+					let (chIdx, dict) = ext(raw)
+					guard chIdx >= 0 && chIdx < ac else { return }
+					let sorted = dict.sorted { $0.key < $1.key }.prefix(capKnots)
+					let kCount = sorted.count
+					var xs = [Float32](repeating: 0.0, count: max(1, kCount))
+					var ys = [Float32](repeating: 0.0, count: max(1, kCount))
+					var ms = [Float32](repeating: 0.0, count: max(1, kCount))
+					for (i, kv) in sorted.enumerated() {
+						xs[i] = Float32(kv.key)
+						ys[i] = Float32(kv.value)
+					}
+					if kCount >= 2 && interp != .linear {
+						xs.withUnsafeBufferPointer { xb in
+							ys.withUnsafeBufferPointer { yb in
+								ms.withUnsafeMutableBufferPointer { mb in
+									Float32.ComputeMonotoneCubicSlopes(
+										xs: xb.baseAddress!, ys: yb.baseAddress!, slopes: mb.baseAddress!, count: kCount
+									)
 								}
 							}
 						}
 					}
+					box.write { staging in
+						guard let base = staging.baseAddress?.advanced(by: chIdx * stridePerCh) else { return }
+						Float32.Zero(x: base, inc: 1, length: stridePerCh)
+						base[0] = Float32(kCount)
+						guard kCount > 0 else { return }
+						base[2] = xs[0]
+						let ysDst = base.advanced(by: 3)
+						for i in 0..<kCount { ysDst[i] = ys[i] }
+						guard kCount >= 2 else { return }
+
+						let span = Float64(xs[kCount - 1] - xs[0])
+						if span > 1e-12 {
+							let step = span / Float64(kCount - 1)
+							var uniform = true
+							for i in 1..<kCount {
+								if Swift.abs(Float64(xs[i] - xs[0]) - Float64(i) * step) > 1e-4 * span {
+									uniform = false
+									break
+								}
+							}
+							if uniform { base[1] = Float32(1.0 / step) }
+						}
+
+						let segPtr = UnsafeMutableRawPointer(base.advanced(by: headerLen)).assumingMemoryBound(to: spline_anchor_f32_t.self)
+						for s in 0..<(kCount - 1) {
+							let x0 = xs[s], x1 = xs[s + 1]
+							let y0 = ys[s], y1 = ys[s + 1]
+							let dx = max(Float32(1e-9), x1 - x0)
+							let dy = y1 - y0
+							let zx = 1.0 / dx
+							let zy = -x0 * zx
+							let wz = (interp == .linear) ? Float32.zero : fma(ms[s], dx, -dy)
+							let ww = (interp == .linear) ? Float32.zero : fma(-ms[s + 1], dx, dy)
+							segPtr[s] = spline_anchor_f32_t(
+								x: SIMD4<Float32>(x0, x1, zx, zy),
+								y: SIMD4<Float32>(y0, y1, wz, ww)
+							)
+						}
+					}
+				})
+
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: scratchBytes + xk.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					guard n > 0 else { return }
+					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
+					let xTmp = ws.assumingMemoryBound(to: Float32.self)
+
+					if xc == outCh {
+						xk.render(subCtx, out)
+					} else {
+						xk.render(subCtx, out.sliceChannels(0..<1))
+						let ch0 = UnsafePointer(out.channelPointer(0))
+						for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
+					}
+
+					withExtendedLifetime(bag) {
+						let kBase = box.readPointer()
+						for ch in 0..<outCh {
+							let table = kBase.advanced(by: (ac == 1 ? 0 : ch) * stridePerCh)
+							let kCount = Int(table[0])
+							let uniformInvStep = table[1]
+							let x0 = table[2]
+							let ysPtr = table.advanced(by: 3)
+							let segPtr = UnsafeRawPointer(table.advanced(by: headerLen)).assumingMemoryBound(to: spline_anchor_f32_t.self)
+							let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
+
+							if kCount <= 0 {
+								Float32.Zero(x: p, inc: 1, length: n)
+							} else if kCount == 1 {
+								Float32.Fill(x: ysPtr[0], y: p, inc: 1, length: n)
+							} else if interp == .quadratic && uniformInvStep > 0.0 && kCount >= 3 {
+								Float32.FMA(x: UnsafePointer(p), inc: 1, scalarY: uniformInvStep, scalarZ: -x0 * uniformInvStep, w: xTmp, inc: 1, length: n)
+								Float32.Clip(x: UnsafePointer(xTmp), inc: 1, low: 0.0, high: Float32(kCount - 2), z: xTmp, inc: 1, length: n)
+								Float32.QuadraticInterpolate(table: ysPtr, tableLength: kCount, indices: UnsafePointer(xTmp), inc: 1, result: p, inc: 1, length: n)
+							} else {
+								Float32.Copy(x: UnsafePointer(p), inc: 1, y: xTmp, inc: 1, length: n)
+								KSP.spline_interpolation(UnsafePointer(xTmp), p, segPtr, kCount - 1, n)
+							}
+						}
+					}
 				}
+
+			default:
+				preconditionFailure("Unsupported DSPScalar")
 			}
 		}
 

@@ -94,6 +94,7 @@ public enum SpectralFilter {
 					history.reset()
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let srcBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: sr, frameCount: n, stride: n)
 				xk.render(ctx.advancingWorkspace(by: totalScratch), srcBuf)
 
@@ -115,8 +116,8 @@ public enum SpectralFilter {
 						if overlap > 0 {
 							Float64.Copy(x: UnsafePointer(history.history.advanced(by: inCh * overlap)), inc: 1, y: tr, inc: 1, length: overlap)
 						}
-						let inPtr = srcBuf.channelPointer(inCh)
-						for i in 0..<n { tr[overlap + i] = inPtr[i].float64 }
+						let inPtr = UnsafePointer(srcBuf.channelPointer(inCh))
+						Element.Copy(x: inPtr, inc: 1, y: tr.advanced(by: overlap), inc: 1, length: n)
 
 						var timeSplit = DSPDoubleSplitComplex(realp: tr, imagp: ti)
 						var freqSplit = DSPDoubleSplitComplex(realp: frp, imagp: fip)
@@ -130,20 +131,20 @@ public enum SpectralFilter {
 						vDSP_fft_ziptD(fftSetup.pointer, &freqSplit, 1, &workSplit, log2nLen, FFTDirection(kFFTDirection_Inverse))
 
 						let dst = out.channelPointer(ch)
-						for i in 0..<n { dst[i] = Element(frp[overlap + i]) }
+						Element.Copy(x: UnsafePointer(frp.advanced(by: overlap)), inc: 1, y: dst, inc: 1, length: n)
 					}
 				}
 
 				if overlap > 0 {
 					for inCh in 0..<sr {
 						let histPtr = history.history.advanced(by: inCh * overlap)
-						let srcPtr = srcBuf.channelPointer(inCh)
+						let srcPtr = UnsafePointer(srcBuf.channelPointer(inCh))
 						if n >= overlap {
-							for k in 0..<overlap { histPtr[k] = srcPtr[n - overlap + k].float64 }
+							Element.Copy(x: srcPtr.advanced(by: n - overlap), inc: 1, y: histPtr, inc: 1, length: overlap)
 						} else {
 							let keep = overlap - n
 							Darwin.memmove(histPtr, histPtr.advanced(by: n), keep * MemoryLayout<Float64>.stride)
-							for k in 0..<n { histPtr[keep + k] = srcPtr[k].float64 }
+							Element.Copy(x: srcPtr, inc: 1, y: histPtr.advanced(by: keep), inc: 1, length: n)
 						}
 					}
 				}

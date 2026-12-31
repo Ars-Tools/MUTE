@@ -101,3 +101,121 @@ extension Framewise.Window {
 		}
 	}
 }
+
+extension Framewise {
+	@usableFromInline
+	enum Ring {
+		@inlinable @inline(__always)
+		static func writeInput<Element: DSPScalar>(
+			from src: UnsafePointer<Element>,
+			into ringBase: UnsafeMutablePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			count: Int
+		) {
+			guard count > 0, period > 0 else { return }
+			let s0 = ((startIndex % period) + period) % period
+			let head = min(count, period - s0)
+			Element.Copy(x: src, inc: 1, y: ringBase.advanced(by: s0), inc: 1, length: head)
+			let tail = count - head
+			if tail > 0 {
+				Element.Copy(x: src.advanced(by: head), inc: 1, y: ringBase, inc: 1, length: tail)
+			}
+		}
+
+		@inlinable @inline(__always)
+		static func gatherWindowedF64(
+			from ringBase: UnsafePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			window: UnsafePointer<Float64>,
+			into dst: UnsafeMutablePointer<Float64>,
+			winLen: Int
+		) {
+			guard winLen > 0, period > 0 else { return }
+			let s0 = ((startIndex % period) + period) % period
+			let head = min(winLen, period - s0)
+			Float64.Mul(x: ringBase.advanced(by: s0), inc: 1, y: window, inc: 1, z: dst, inc: 1, length: head)
+			let tail = winLen - head
+			if tail > 0 {
+				Float64.Mul(x: ringBase, inc: 1, y: window.advanced(by: head), inc: 1, z: dst.advanced(by: head), inc: 1, length: tail)
+			}
+		}
+
+		@inlinable @inline(__always)
+		static func gatherWindowedF32(
+			from ringBase: UnsafePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			windowF32: UnsafePointer<Float32>,
+			into dst: UnsafeMutablePointer<Float32>,
+			winLen: Int
+		) {
+			guard winLen > 0, period > 0 else { return }
+			let s0 = ((startIndex % period) + period) % period
+			let head = min(winLen, period - s0)
+			Float64.Copy(x: ringBase.advanced(by: s0), inc: 1, y: dst, inc: 1, length: head)
+			let tail = winLen - head
+			if tail > 0 {
+				Float64.Copy(x: ringBase, inc: 1, y: dst.advanced(by: head), inc: 1, length: tail)
+			}
+			Float32.Mul(x: UnsafePointer(dst), inc: 1, y: windowF32, inc: 1, z: dst, inc: 1, length: winLen)
+		}
+
+		@inlinable @inline(__always)
+		static func overlapAddF64(
+			from src: UnsafePointer<Float64>,
+			synthWindow: UnsafePointer<Float64>,
+			into ringBase: UnsafeMutablePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			winLen: Int
+		) {
+			guard winLen > 0, period > 0 else { return }
+			let s0 = ((startIndex % period) + period) % period
+			let head = min(winLen, period - s0)
+			let rHead = ringBase.advanced(by: s0)
+			vDSP_vmaD(src, 1, synthWindow, 1, rHead, 1, rHead, 1, vDSP_Length(head))
+			let tail = winLen - head
+			if tail > 0 {
+				vDSP_vmaD(src.advanced(by: head), 1, synthWindow.advanced(by: head), 1, ringBase, 1, ringBase, 1, vDSP_Length(tail))
+			}
+		}
+
+		@inlinable @inline(__always)
+		static func overlapAddF32(
+			from src: UnsafePointer<Float32>,
+			synthWindow: UnsafePointer<Float64>,
+			scratchF64: UnsafeMutablePointer<Float64>,
+			into ringBase: UnsafeMutablePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			winLen: Int
+		) {
+			guard winLen > 0, period > 0 else { return }
+			Float32.Copy(x: src, inc: 1, y: scratchF64, inc: 1, length: winLen)
+			overlapAddF64(from: UnsafePointer(scratchF64), synthWindow: synthWindow, into: ringBase, period: period, startIndex: startIndex, winLen: winLen)
+		}
+
+		@inlinable @inline(__always)
+		static func drainAndClear<Element: DSPScalar>(
+			from ringBase: UnsafeMutablePointer<Float64>,
+			period: Int,
+			startIndex: Int,
+			into dst: UnsafeMutablePointer<Element>,
+			count: Int
+		) {
+			guard count > 0, period > 0 else { return }
+			let s0 = ((startIndex % period) + period) % period
+			let head = min(count, period - s0)
+			let rHead = ringBase.advanced(by: s0)
+			Element.Copy(x: UnsafePointer(rHead), inc: 1, y: dst, inc: 1, length: head)
+			Float64.Zero(x: rHead, inc: 1, length: head)
+			let tail = count - head
+			if tail > 0 {
+				Element.Copy(x: UnsafePointer(ringBase), inc: 1, y: dst.advanced(by: head), inc: 1, length: tail)
+				Float64.Zero(x: ringBase, inc: 1, length: tail)
+			}
+		}
+	}
+}

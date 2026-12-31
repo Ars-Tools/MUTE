@@ -77,6 +77,7 @@ extension Framewise {
 						Float64.Zero(x: olaBuffer.start, inc: 1, length: olaBuffer.stream * olaBuffer.period)
 					}
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
 					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
 
@@ -85,41 +86,57 @@ extension Framewise {
 					let cursor = max(0, Int(ctx.sampleTime))
 
 					for ch in 0..<inCh {
-						let src = inBuf.channelPointer(ch)
-						let wStart = (cursor + winLen) % period
-						for i in 0..<n {
-							ib[ch * period + ((wStart + i) % period)] = src[i].float64
-						}
+						Framewise.Ring.writeInput(
+							from: UnsafePointer(inBuf.channelPointer(ch)),
+							into: ib.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor + winLen,
+							count: n
+						)
 					}
 
 					let lower = ((cursor - 1) / hop + 1) * hop
 					let upper = ((cursor + n - 1) / hop + 1) * hop
-					for off in Swift.stride(from: lower, to: upper, by: hop) {
-						for ch in 0..<inCh {
-							let dst = views.inSlices[outCh + ch]
-							for k in 0..<winLen {
-								dst[k] = ib[ch * period + ((off + k) % period)] * win[k]
+					win.withUnsafeBufferPointer { winBuf in
+						let winPtr = winBuf.baseAddress!
+						for off in Swift.stride(from: lower, to: upper, by: hop) {
+							for ch in 0..<inCh {
+								guard let dstPtr = views.inSlices[outCh + ch].baseAddress else { continue }
+								Framewise.Ring.gatherWindowedF64(
+									from: UnsafePointer(ib.advanced(by: ch * period)),
+									period: period,
+									startIndex: off,
+									window: winPtr,
+									into: dstPtr,
+									winLen: winLen
+								)
 							}
-						}
-						for ch in 0..<outCh {
-							Float64.Zero(x: views.outSlices[ch].baseAddress!, inc: 1, length: winLen)
-						}
-						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inSlices, views.outSlices)
-						for ch in 0..<outCh {
-							let src = views.outSlices[ch]
-							for k in 0..<winLen {
-								ob[ch * period + ((off + k) % period)] += src[k] * win[k]
+							for ch in 0..<outCh {
+								Float64.Zero(x: views.outSlices[ch].baseAddress!, inc: 1, length: winLen)
+							}
+							worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inSlices, views.outSlices)
+							for ch in 0..<outCh {
+								guard let srcPtr = views.outSlices[ch].baseAddress else { continue }
+								Framewise.Ring.overlapAddF64(
+									from: UnsafePointer(srcPtr),
+									synthWindow: winPtr,
+									into: ob.advanced(by: ch * period),
+									period: period,
+									startIndex: off,
+									winLen: winLen
+								)
 							}
 						}
 					}
 
 					for ch in 0..<outCh {
-						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							let idx = (cursor + i) % period
-							dst[i] = Element(ob[ch * period + idx])
-							ob[ch * period + idx] = 0.0
-						}
+						Framewise.Ring.drainAndClear(
+							from: ob.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor,
+							into: out.channelPointer(ch),
+							count: n
+						)
 					}
 				}
 			}

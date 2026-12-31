@@ -112,7 +112,7 @@ void __vsma__(double const * __nonnull const A, intptr_t const iA,
 			  intptr_t const length) {
 	vDSP_vsmaD(A, iA, &B, C, iC, D, iD, length);
 }
-__attribute__((always_inline)) static inline // for each (0<=k<length), C[k*iC] = A[k*iE] / B
+__attribute__((always_inline, overloadable)) static inline // for each (0<=k<length), C[k*iC] = A[k*iA] / B
 void __vsdiv__(double const * __nonnull const A,
 			   intptr_t const iA,
 			   double const B,
@@ -120,6 +120,15 @@ void __vsdiv__(double const * __nonnull const A,
 			   intptr_t const iC,
 			   intptr_t const length) {
 	vDSP_vsdivD(A, iA, &B, C, iC, length);
+}
+__attribute__((always_inline, overloadable)) static inline // for each (0<=k<length), C[k*iC] = A[k*iA] / B
+void __vsdiv__(float const * __nonnull const A,
+			   intptr_t const iA,
+			   float const B,
+			   float       * __nonnull const C,
+			   intptr_t const iC,
+			   intptr_t const length) {
+	vDSP_vsdiv(A, iA, &B, C, iC, length);
 }
 __attribute__((always_inline)) static inline // for each (0<=k<length), D[k*iD] = A[k*iA] * B + C
 void __vsmsa__(double const * __nonnull const A, intptr_t const iA,

@@ -67,6 +67,45 @@ int32_t ksp_mimo_convolver_max_fir_len(const KSPMIMOConvolver *conv);
 int32_t ksp_mimo_convolver_active_fir_len(const KSPMIMOConvolver *conv);
 int32_t ksp_mimo_convolver_active_tail_partitions(const KSPMIMOConvolver *conv);
 
+/// RT-safe planar-to-interleaved chunk gather (`[num_inputs * input_stride]` at `offset` -> `[chunk * num_inputs]`).
+void ksp_mimo_interleave_planar(const double *input_planar,
+                                intptr_t input_stride,
+                                intptr_t offset,
+                                double *dst_interleaved,
+                                int32_t num_inputs,
+                                int32_t chunk);
+
+/// POD modulation state for `DualPathMIMOConvolver` RT 1-pole pre-filter & linear slewing.
+typedef struct {
+    double current_gain;
+    double last_target_gain;
+    double gain_step;
+    intptr_t gain_slew_remaining;
+
+    double current_pole;
+    double last_target_pole;
+    double pole_step;
+    intptr_t pole_slew_remaining;
+
+    double current_hf_gain;
+    double last_target_hf_gain;
+    double hf_gain_step;
+    intptr_t hf_slew_remaining;
+
+    uint64_t seen_snap_gen;
+} KSPDPMIMOModState;
+
+/// RT-safe 1-pole lowpass/high-shelf pre-filtering and per-sample linear gain/pole/HF slewing on an interleaved chunk.
+void ksp_mimo_dual_modulate_chunk(KSPDPMIMOModState *state,
+                                  const double *src_interleaved,
+                                  double *aux_interleaved,
+                                  double *filter_states,
+                                  double *g_vec,
+                                  double *p_vec,
+                                  double *hf_vec,
+                                  int32_t num_inputs,
+                                  int32_t chunk);
+
 #ifdef __cplusplus
 }
 #endif

@@ -222,24 +222,21 @@ public enum Cast {
 					workspace: ws.advanced(by: srcBytes)
 				)
 				upstream.render(subCtx, tmp)
-				if Target.self == Float64.self {
+				switch MemoryLayout<Target>.size {
+				case 8:
 					for ch in 0..<chCount {
 						let s = UnsafePointer(tmp.channelPointer(ch))
 						let d = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
 						Source.Element.Copy(x: s, inc: 1, y: d, inc: 1, length: n)
 					}
-				} else if Target.self == Float32.self {
+				case 4:
 					for ch in 0..<chCount {
 						let s = UnsafePointer(tmp.channelPointer(ch))
 						let d = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
 						Source.Element.Copy(x: s, inc: 1, y: d, inc: 1, length: n)
 					}
-				} else {
-					for ch in 0..<chCount {
-						let s = tmp.channelPointer(ch)
-						let d = out.channelPointer(ch)
-						for i in 0..<n { d[i] = Target(s[i].float64) }
-					}
+				default:
+					preconditionFailure("Unsupported DSPScalar")
 				}
 			}
 		}

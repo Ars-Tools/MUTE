@@ -10,10 +10,8 @@ import simd
 public enum ClipOps {
 	public enum FixNaNOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count {
-				let v = x[i]
-				y[i] = v.isFinite ? v : .zero
-			}
+			guard count > 0 else { return }
+			KSPDispatch.clipFixNaN(x: x, y: y, length: count)
 		}
 	}
 
@@ -147,11 +145,7 @@ public enum ClipOps {
 						let hi = Element(b.y)
 						let p = out.channelPointer(ch)
 						if inv {
-							let mid = Element(0.5 * (b.x + b.y))
-							for i in 0..<n {
-								let v = p[i]
-								if v > lo && v < hi { p[i] = (v < mid) ? lo : hi }
-							}
+							KSPDispatch.clipInverted(x: UnsafePointer(p), lo: lo, hi: hi, y: p, length: n)
 						} else {
 							Element.Clip(x: UnsafePointer(p), inc: 1, low: lo, high: hi, z: p, inc: 1, length: n)
 						}

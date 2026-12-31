@@ -3,7 +3,9 @@
 //  MUTE.DSP — Sinusoidal Oscillator (`Sin.Kr` & `Sin.Ar`) Over `Float32` & `Float64`
 //
 
+import Auxiliary
 import Foundation
+import KSP
 import Signal
 import simd
 
@@ -68,6 +70,102 @@ public enum Sin {
 			let fBind = KrChannelBinding<Float64>(signal: freqs, channelCount: fc, initial: 0.0) { raw in extF(raw, sampleRate) }
 			let rBind = KrChannelBinding<Float64>(signal: ratio, channelCount: rc, initial: 0.0, transform: extractRatio)
 			let state = Phasor.PhaseAccumulator(count: outCh)
+
+			if outCh >= 8 {
+				let planesScratchBytes = align64(outCh * capacity * MemoryLayout<Element>.stride)
+				switch MemoryLayout<Element>.size {
+				case 8:
+					let bundle = Autorelease.Object(object: KSP.sinosc_bundle_create(outCh)) {
+						KSP.sinosc_bundle_destroy($0)
+					}
+					return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: planesScratchBytes) { ctx, out in
+						if ctx.flags.contains(.reset) { state.reset() }
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						fBind.withValues { fv, fs in
+							rBind.withValues { rv, rs in
+								let fStride = (fc == 1) ? 0 : fs
+								let rStride = (rc == 1) ? 0 : rs
+								switch out.storage {
+								case .strided(let base, let outStride) where outStride >= n:
+									KSP.sinosc_bundle_execute_phase(
+										bundle.reference,
+										state.phases,
+										fv, fStride,
+										rv, rStride,
+										UnsafeMutableRawPointer(base).assumingMemoryBound(to: Float64.self), outStride,
+										n
+									)
+								default:
+									guard let ws = ctx.workspace else { return }
+									let tmp = ws.assumingMemoryBound(to: Float64.self)
+									KSP.sinosc_bundle_execute_phase(
+										bundle.reference,
+										state.phases,
+										fv, fStride,
+										rv, rStride,
+										tmp, n,
+										n
+									)
+									for ch in 0..<outCh {
+										Float64.Copy(
+											x: UnsafePointer(tmp.advanced(by: ch * n)), inc: 1,
+											y: UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self), inc: 1,
+											length: n
+										)
+									}
+								}
+							}
+						}
+					}
+				case 4:
+					let bundle = Autorelease.Object(object: KSP.sinosc_bundle_create_f32(outCh)) {
+						KSP.sinosc_bundle_destroy($0)
+					}
+					return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: planesScratchBytes) { ctx, out in
+						if ctx.flags.contains(.reset) { state.reset() }
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						fBind.withValues { fv, fs in
+							rBind.withValues { rv, rs in
+								let fStride = (fc == 1) ? 0 : fs
+								let rStride = (rc == 1) ? 0 : rs
+								switch out.storage {
+								case .strided(let base, let outStride) where outStride >= n:
+									KSP.sinosc_bundle_execute_phase(
+										bundle.reference,
+										state.phases,
+										fv, fStride,
+										rv, rStride,
+										UnsafeMutableRawPointer(base).assumingMemoryBound(to: Float32.self), outStride,
+										n
+									)
+								default:
+									guard let ws = ctx.workspace else { return }
+									let tmp = ws.assumingMemoryBound(to: Float32.self)
+									KSP.sinosc_bundle_execute_phase(
+										bundle.reference,
+										state.phases,
+										fv, fStride,
+										rv, rStride,
+										tmp, n,
+										n
+									)
+									for ch in 0..<outCh {
+										Float32.Copy(
+											x: UnsafePointer(tmp.advanced(by: ch * n)), inc: 1,
+											y: UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self), inc: 1,
+											length: n
+										)
+									}
+								}
+							}
+						}
+					}
+				default:
+					preconditionFailure("Unsupported DSPScalar")
+				}
+			}
 
 			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity) { ctx, out in
 				if ctx.flags.contains(.reset) {

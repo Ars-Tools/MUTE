@@ -1,10 +1,12 @@
 //
 //  Edge+Rise.swift
-//  MUTE.DSP — Cross-Domain Audio-to-Signal Rising-Edge Detector (`Edge.Rise.Xe`)
+//  MUTE.DSP — Cross-Domain Audio-to-Signal Rising-Edge Detector (`Edge.Rise.Xe`) via `KSP.edge_rise`
 //
 
+import Auxiliary
 import CLK
 import CoreMedia
+import Darwin
 @preconcurrency import Dispatch
 import Foundation
 import Signal
@@ -27,7 +29,7 @@ extension Edge {
 
 		@inlinable
 		func reset(to initial: Bool) {
-			for i in 0..<count { flags[i] = initial }
+			Darwin.memset(flags, initial ? 1 : 0, max(1, count) * MemoryLayout<Bool>.stride)
 		}
 	}
 
@@ -63,12 +65,12 @@ extension Edge {
 				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
 				let chCount = upstream.count
 				let state = BoolChannelState(count: chCount, initial: false)
+				let tsBox = ScalarMailbox<Int64>(0)
 				let relay = events
-				let srInt = Int32(clamping: Int(sampleRate.rounded()))
+				let srInt = max(1, Int32(clamping: Int(sampleRate.rounded())))
 				let ds = DispatchSource.makeUserDataReplaceSource()
-				ds.setEventHandler { [weak ds] in
-					guard let ds else { return }
-					relay.send(CMTime(value: Int64(ds.data), timescale: max(1, srInt)))
+				ds.setEventHandler { [tsBox] in
+					relay.send(CMTime(value: tsBox.read(), timescale: srInt))
 				}
 				ds.resume()
 
@@ -83,23 +85,18 @@ extension Edge {
 					}
 					upstream.render(ctx, out)
 					let n = ctx.frameCount
-					var triggeredSample: Int64? = nil
+					guard n > 0 else { return }
+					var earliestHit = Int.max
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
-						var wasHigh = state.flags[ch]
-						for i in 0..<n {
-							let isHigh = p[i] > .zero
-							let rose = isHigh && !wasHigh
-							p[i] = rose ? 1 : .zero
-							if rose && triggeredSample == nil {
-								triggeredSample = ctx.sampleTime + Int64(i)
-							}
-							wasHigh = isHigh
+						let hit = KSPDispatch.edgeRise(x: UnsafePointer(p), y: p, state: state.flags.advanced(by: ch), length: n)
+						if hit >= 0 && hit < earliestHit {
+							earliestHit = hit
 						}
-						state.flags[ch] = wasHigh
 					}
-					if let ts = triggeredSample, ts >= 0 {
-						ds.replace(data: UInt(ts))
+					if earliestHit < Int.max {
+						tsBox.write(ctx.sampleTime + Int64(earliestHit))
+						ds.replace(data: 1)
 					}
 				}
 			}

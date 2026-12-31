@@ -6,6 +6,7 @@
 import Auxiliary
 import Darwin
 import Foundation
+import KSP
 
 public enum Oversample {
 	public enum SmoothWindow: Sendable, Hashable {
@@ -61,13 +62,7 @@ public enum Oversample {
 				let n = max(1, length)
 				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
 					guard let memory = buf.baseAddress else { count = 0; return }
-					let mid = Float64(n - 1) * 0.5
-					for i in 0..<n {
-						let u = (Float64(i) - mid) * factor
-						memory[i] = (Swift.abs(u) < 1e-12) ? 1.0 : (__sinpi(u) / (.pi * u))
-					}
-					let invSum = 1.0 / max(1e-12, Float64.Sum(x: UnsafePointer(memory), inc: 1, length: n))
-					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invSum, z: memory, inc: 1, length: n)
+					KSP.oversample_sinc_taps(memory, n, factor)
 					count = n
 				}
 			case .raw(let k):
@@ -173,14 +168,14 @@ public enum Oversample {
 					for ch in 0..<chCount {
 						let sigRow = UnsafePointer(workBase.advanced(by: ch * rowStride))
 						let dstRow = out.channelPointer(ch)
-						for i in 0..<n {
-							var acc: Element = .zero
-							let baseIdx = i * fac
-							for k in 0..<tapLen {
-								acc += sigRow[baseIdx + k] * kPtr[k]
-							}
-							dstRow[i] = acc
-						}
+						KSPDispatch.polyphaseDecimate(
+							x: sigRow,
+							factor: fac,
+							taps: kPtr,
+							y: dstRow,
+							outLength: n,
+							tapLength: tapLen
+						)
 						if overlap > 0 {
 							Element.Copy(x: sigRow.advanced(by: upFrames), inc: 1, y: state.history.advanced(by: ch * overlap), inc: 1, length: overlap)
 						}

@@ -67,7 +67,7 @@ public enum Prototype {
 					let a1 = as_.count > 1 ? as_[1] : 0.0
 					let dt = 1.0 / sampleRate
 					let elemBytes = align64(capacity * MemoryLayout<Element>.stride)
-					let f64Bytes = align64(capacity * MemoryLayout<Float64>.stride)
+					let f64Bytes = align64(2 * capacity * MemoryLayout<Float64>.stride)
 					let totalScratch = elemBytes + f64Bytes
 
 					return DSP.Kernel(
@@ -78,25 +78,24 @@ public enum Prototype {
 					) { ctx, out in
 						guard let ws = ctx.workspace else { return }
 						let len = ctx.frameCount
+						guard len > 0 else { return }
 						let wBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: len, stride: len)
 						wk.render(ctx.advancingWorkspace(by: totalScratch), wBuf)
 						let wF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
-						let wSrc = wBuf.channelPointer(0)
-						for i in 0..<len { wF64[i] = wSrc[i].float64 * dt }
-						var slice = UnsafeMutableBufferPointer(start: wF64, count: len)
-						vForce.tanPi(slice, result: &slice[0..<len])
+						let outTmp = wF64.advanced(by: len)
+						let wSrc = UnsafePointer(wBuf.channelPointer(0))
+						Element.Copy(x: wSrc, inc: 1, y: wF64, inc: 1, length: len)
+						Float64.Scale(x: UnsafePointer(wF64), inc: 1, y: dt, z: wF64, inc: 1, length: len)
+						Float64.tanπ(UnsafePointer(wF64), 1, wF64, 1, len)
 
-						let ob0 = out.channelPointer(0)
-						let ob1 = out.channelPointer(1)
-						let oa0 = out.channelPointer(2)
-						let oa1 = out.channelPointer(3)
-						for i in 0..<len {
-							let k = wF64[i]
-							ob0[i] = Element(fma(k, b1, b0))
-							ob1[i] = Element(fma(k, b1, -b0))
-							oa0[i] = Element(fma(k, a1, a0))
-							oa1[i] = Element(fma(k, a1, -a0))
-						}
+						Float64.FMA(x: UnsafePointer(wF64), inc: 1, scalarY: b1, scalarZ: b0, w: outTmp, inc: 1, length: len)
+						Element.Copy(x: UnsafePointer(outTmp), inc: 1, y: out.channelPointer(0), inc: 1, length: len)
+						Float64.FMA(x: UnsafePointer(wF64), inc: 1, scalarY: b1, scalarZ: -b0, w: outTmp, inc: 1, length: len)
+						Element.Copy(x: UnsafePointer(outTmp), inc: 1, y: out.channelPointer(1), inc: 1, length: len)
+						Float64.FMA(x: UnsafePointer(wF64), inc: 1, scalarY: a1, scalarZ: a0, w: outTmp, inc: 1, length: len)
+						Element.Copy(x: UnsafePointer(outTmp), inc: 1, y: out.channelPointer(2), inc: 1, length: len)
+						Float64.FMA(x: UnsafePointer(wF64), inc: 1, scalarY: a1, scalarZ: -a0, w: outTmp, inc: 1, length: len)
+						Element.Copy(x: UnsafePointer(outTmp), inc: 1, y: out.channelPointer(3), inc: 1, length: len)
 					}
 
 				default:

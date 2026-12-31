@@ -79,14 +79,7 @@ public enum Edge {
 						let xp = UnsafePointer(xBuf.channelPointer(xc == 1 ? 0 : ch))
 						let gp = UnsafePointer(gBuf.channelPointer(gc == 1 ? 0 : ch))
 						let dst = out.channelPointer(ch)
-						var h = state.held[ch]
-						for i in 0..<n {
-							if gp[i] > .zero {
-								h = xp[i]
-							}
-							dst[i] = h
-						}
-						state.held[ch] = h
+						KSPDispatch.edgeHold(x: xp, g: gp, z: dst, state: state.held.advanced(by: ch), length: n)
 					}
 				}
 			}

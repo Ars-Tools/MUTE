@@ -29,10 +29,8 @@ public enum RoundingOps {
 
 	public enum WrapOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count {
-				let v = x[i].float64
-				y[i] = Element(v - v.rounded(.down))
-			}
+			guard count > 0 else { return }
+			KSPDispatch.wrapUnit(x: x, y: y, length: count)
 		}
 	}
 }

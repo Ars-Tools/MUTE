@@ -60,6 +60,7 @@ extension Framewise {
 				let inCh = upstream.count
 				let outCh = output
 				let win = window.coefficients(sampleRate: sampleRate)
+				let winF32 = win.map(Float32.init)
 				let winLen = max(1, win.count)
 				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
 
@@ -75,6 +76,7 @@ extension Framewise {
 				}
 				let worker = try ioproc(interval, descI, descO)
 				let ring = Mutex(Buffer(stream: inCh + outCh, period: period))
+				let olaScratch = Buffer(stream: 1, period: winLen)
 				let throttle = DispatchSemaphore(value: 1)
 				let inElemBytes = align64(inCh * capacity * MemoryLayout<Element>.stride)
 
@@ -86,6 +88,7 @@ extension Framewise {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
 					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
 					let cursor = max(0, Int(ctx.sampleTime))
@@ -97,17 +100,22 @@ extension Framewise {
 						let ib = buf.start
 						let ob = ib.advanced(by: inCh * period)
 						for ch in 0..<inCh {
-							let src = inBuf.channelPointer(ch)
-							let wStart = (cursor + winLen + capacity) % period
-							for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64 }
+							Framewise.Ring.writeInput(
+								from: UnsafePointer(inBuf.channelPointer(ch)),
+								into: ib.advanced(by: ch * period),
+								period: period,
+								startIndex: cursor + winLen + capacity,
+								count: n
+							)
 						}
 						for ch in 0..<outCh {
-							let dst = out.channelPointer(ch)
-							for i in 0..<n {
-								let idx = (cursor + i) % period
-								dst[i] = Element(ob[ch * period + idx])
-								ob[ch * period + idx] = 0.0
-							}
+							Framewise.Ring.drainAndClear(
+								from: ob.advanced(by: ch * period),
+								period: period,
+								startIndex: cursor,
+								into: out.channelPointer(ch),
+								count: n
+							)
 						}
 					}
 
@@ -116,12 +124,20 @@ extension Framewise {
 					for off in Swift.stride(from: lower, to: upper, by: hop) {
 						guard let bufI = mtlHeap.makeBuffer(length: descI.matrixBytes),
 							  let bufO = mtlHeap.makeBuffer(length: descO.matrixBytes) else { continue }
-						ring.withLock { buf in
-							let ib = buf.start
-							for ch in 0..<inCh {
-								let dst = bufI.contents().advanced(by: ch * descI.rowBytes).assumingMemoryBound(to: Float32.self)
-								for k in 0..<winLen {
-									dst[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k])
+						winF32.withUnsafeBufferPointer { w32Buf in
+							let w32Ptr = w32Buf.baseAddress!
+							ring.withLock { buf in
+								let ib = buf.start
+								for ch in 0..<inCh {
+									let dst = bufI.contents().advanced(by: ch * descI.rowBytes).assumingMemoryBound(to: Float32.self)
+									Framewise.Ring.gatherWindowedF32(
+										from: UnsafePointer(ib.advanced(by: ch * period)),
+										period: period,
+										startIndex: off,
+										windowF32: w32Ptr,
+										into: dst,
+										winLen: winLen
+									)
 								}
 							}
 						}
@@ -134,12 +150,21 @@ extension Framewise {
 							defer { throttle.signal() }
 							guard err == nil else { return }
 							let wIdx = (off + capacity) % period
-							ring.withLock { buf in
-								let ob = buf.start.advanced(by: inCh * period)
-								for ch in 0..<outCh {
-									let src = bufO.contents().advanced(by: ch * descO.rowBytes).assumingMemoryBound(to: Float32.self)
-									for k in 0..<winLen {
-										ob[ch * period + ((wIdx + k) % period)] += Float64(src[k]) * win[k]
+							win.withUnsafeBufferPointer { winBuf in
+								let winPtr = winBuf.baseAddress!
+								ring.withLock { buf in
+									let ob = buf.start.advanced(by: inCh * period)
+									for ch in 0..<outCh {
+										let src = bufO.contents().advanced(by: ch * descO.rowBytes).assumingMemoryBound(to: Float32.self)
+										Framewise.Ring.overlapAddF32(
+											from: UnsafePointer(src),
+											synthWindow: winPtr,
+											scratchF64: olaScratch.start,
+											into: ob.advanced(by: ch * period),
+											period: period,
+											startIndex: wIdx,
+											winLen: winLen
+										)
 									}
 								}
 							}

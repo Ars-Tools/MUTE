@@ -9,8 +9,6 @@ import DSP
 import Foundation
 import Signal
 import Synchronization
-import func MKL.vDSP_div
-import func vFORCE.vvsincos
 
 public enum PitchShift {
 	private final class FFTSetupHolder: @unchecked Sendable {
@@ -112,40 +110,39 @@ public enum PitchShift {
 
 				let remain = offset + shift - 1
 				let startCur = remain - ((remain % shift + shift) % shift)
+				let totalBins = chCount * frame
 				for cur in Swift.stride(from: startCur, to: offset + n, by: shift) {
-					var initVal = Float64(cur)
-					var incVal = factor
-					vDSP_vrampD(&initVal, &incVal, lambda, 1, vDSP_Length(frame))
+					Float64.Ramp(initial: Float64(cur), increment: factor, result: lambda, inc: 1, length: frame)
 
 					iRing.read(cursor: UnsafePointer(lambda), length: frame, target: z.realp, stride: frame)
 					winConst.withUnsafeBufferPointer { winBuf in
 						let wp = winBuf.baseAddress!
 						for ch in 0..<chCount {
 							let r = z.realp.advanced(by: ch * frame)
-							vDSP_vmulD(r, 1, wp, 1, r, 1, vDSP_Length(frame))
+							Float64.Mul(x: UnsafePointer(r), inc: 1, y: wp, inc: 1, z: r, inc: 1, length: frame)
 						}
 					}
-					vDSP_vclrD(z.imagp, 1, vDSP_Length(chCount * frame))
+					Float64.Zero(x: z.imagp, inc: 1, length: totalBins)
 					vDSP_fftm_ziptD(dft.setup, &z, 1, vDSP_Stride(frame), &w, dft.log2n, vDSP_Length(chCount), FFTDirection(kFFTDirection_Forward))
-					vDSP_zvabsD(&z, 1, lambda, 1, vDSP_Length(chCount * frame))
+					vDSP_zvabsD(&z, 1, lambda, 1, vDSP_Length(totalBins))
 
 					oRing.copy(cursor: cur, length: frame, target: z.realp, stride: frame)
 					winConst.withUnsafeBufferPointer { winBuf in
 						let wp = winBuf.baseAddress!
 						for ch in 0..<chCount {
 							let r = z.realp.advanced(by: ch * frame)
-							vDSP_vmulD(r, 1, wp, 1, r, 1, vDSP_Length(frame))
+							Float64.Mul(x: UnsafePointer(r), inc: 1, y: wp, inc: 1, z: r, inc: 1, length: frame)
 						}
 					}
-					vDSP_vclrD(z.imagp, 1, vDSP_Length(chCount * frame))
+					Float64.Zero(x: z.imagp, inc: 1, length: totalBins)
 					vDSP_fftm_ziptD(dft.setup, &z, 1, vDSP_Stride(frame), &w, dft.log2n, vDSP_Length(chCount), FFTDirection(kFFTDirection_Forward))
-					vDSP_zvphasD(&z, 1, z.imagp, 1, vDSP_Length(chCount * frame))
+					vDSP_zvphasD(&z, 1, z.imagp, 1, vDSP_Length(totalBins))
 
-					vvsincos(z.imagp, z.imagp, z.realp, chCount * frame)
-					vDSP_vmulD(lambda, 1, z.realp, 1, z.realp, 1, vDSP_Length(chCount * frame))
-					vDSP_vmulD(lambda, 1, z.imagp, 1, z.imagp, 1, vDSP_Length(chCount * frame))
+					Float64.sincos(UnsafePointer(z.imagp), 1, z.imagp, 1, z.realp, 1, totalBins)
+					Float64.Mul(x: UnsafePointer(lambda), inc: 1, y: UnsafePointer(z.realp), inc: 1, z: z.realp, inc: 1, length: totalBins)
+					Float64.Mul(x: UnsafePointer(lambda), inc: 1, y: UnsafePointer(z.imagp), inc: 1, z: z.imagp, inc: 1, length: totalBins)
 					vDSP_fftm_ziptD(dft.setup, &z, 1, vDSP_Stride(frame), &w, dft.log2n, vDSP_Length(chCount), FFTDirection(kFFTDirection_Inverse))
-					vDSP_div(z.realp, 1, Float64(frame), z.realp, 1, chCount * frame)
+					Float64.Scale(x: UnsafePointer(z.realp), inc: 1, y: 1.0 / Float64(frame), z: z.realp, inc: 1, length: totalBins)
 					winConst.withUnsafeBufferPointer { winBuf in
 						oRing.merge(cursor: cur, length: frame, window: winBuf.baseAddress!, source: UnsafePointer(z.realp), stride: frame)
 					}

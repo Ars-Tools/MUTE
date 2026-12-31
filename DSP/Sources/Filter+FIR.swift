@@ -1,11 +1,13 @@
 //
 //  Filter+FIR.swift
-//  MUTE.DSP — Strict-Broadcast Lock-Free FIR Filtering (`Filter.FIR.Kr` & `Filter.FIR.Ar`) + `FIR` PipeStage
+//  MUTE.DSP — Strict-Broadcast Lock-Free FIR Filtering (`Filter.FIR.Kr` & `Filter.FIR.Ar`) via `AltVec.Convolve` & `KSP.transversal_filter_active`
 //
 
 import Accelerate
+import Auxiliary
 import CoreMedia
 import Foundation
+import KSP
 import Signal
 
 extension Filter {
@@ -63,8 +65,8 @@ extension Filter {
 
 				let bLen = tapCount
 				let overlap = bLen - 1
-				let mailbox = TripleBufferMailbox<Element>(count: fc * bLen, repeating: .zero)
-				mailbox.writeBatch { staging in
+				let mailbox = TripleBufferMailbox<Element>(repeating: .zero, count: fc * bLen)
+				mailbox.write { staging in
 					for c in 0..<fc {
 						staging[c * bLen] = 1
 					}
@@ -78,18 +80,17 @@ extension Filter {
 				}
 				bag.insert(flatSig.subscribe { [mailbox] chIdx, taps in
 					guard chIdx >= 0 && chIdx < fc else { return }
-					mailbox.writeBatch { staging in
-						let base = chIdx * bLen
-						for k in 0..<bLen { staging[base + k] = .zero }
+					mailbox.write { staging in
+						guard let basePtr = staging.baseAddress?.advanced(by: chIdx * bLen) else { return }
+						Element.Zero(x: basePtr, inc: 1, length: bLen)
 						let validCount = min(bLen, taps.count)
 						for k in 0..<validCount {
-							staging[base + k] = Element(Float64(taps[k]))
+							basePtr[k] = Element(Float64(taps[k]))
 						}
 					}
 				})
 
-				let historyChannels = xc
-				let state = Oversample.OverlapHistory<Element>(channels: historyChannels, overlap: overlap)
+				let state = Oversample.OverlapHistory<Element>(channels: xc, overlap: overlap)
 				let rowStride = overlap + capacity
 				let scratchBytes = align64(xc * rowStride * MemoryLayout<Element>.stride)
 
@@ -168,7 +169,8 @@ extension Filter {
 			}
 		}
 
-		/// Audio-rate time-varying FIR filter (`Ar`) where `taps` channels encode `[b_0, b_1, ..., b_{M-1}]`.
+		/// Audio-rate time-varying FIR filter (`Ar`) via `KSP` `transversal_filter_active`,
+		/// where `taps` channels encode `[b_0, b_1, ..., b_{M-1}]`.
 		public struct Ar<Source: Stream, TapStream: Stream>: Stream, _GraphRewrite
 		where Source.Element == TapStream.Element {
 			public typealias Element = Source.Element
@@ -191,66 +193,99 @@ extension Filter {
 				let bLen = bk.count
 				guard bLen > 0 else { throw DSPError.invalidChannelCount(bLen) }
 
-				let overlap = bLen - 1
-				let state = Oversample.OverlapHistory<Element>(channels: xc, overlap: overlap)
-				let rowStride = overlap + capacity
-				let xBytes = align64(xc * rowStride * MemoryLayout<Element>.stride)
-				let bBytes = align64(bLen * capacity * MemoryLayout<Element>.stride)
-				let totalScratch = xBytes + bBytes
+				// `(bLen + 1) * capacity` scratch: `[ones[0..<n], b[0..<bLen * n]]`
+				let totalScratch = align64((bLen + 1) * capacity * MemoryLayout<Element>.stride)
 				let childWS = max(xk.workspaceByteCount, bk.workspaceByteCount)
 
-				return DSP.Kernel(
-					count: xc,
-					sampleRate: sampleRate,
-					capacity: capacity,
-					workspaceByteCount: totalScratch + childWS
-				) { ctx, out in
-					guard let ws = ctx.workspace else { return }
-					if ctx.flags.contains(.reset) {
-						state.reset()
+				switch MemoryLayout<Element>.size {
+				case 8:
+					let filters = (0..<xc).map { _ in
+						Autorelease.Object(object: KSP.transversal_filter_create(bLen, 1)) {
+							KSP.transversal_filter_destroy($0)
+						}
 					}
-					let n = ctx.frameCount
-					guard n > 0 else { return }
-					let subCtx = ctx.advancingWorkspace(by: totalScratch)
-					let xWork = ws.assumingMemoryBound(to: Element.self)
-					if overlap > 0 {
+					return DSP.Kernel(
+						count: xc,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: totalScratch + childWS
+					) { ctx, out in
+						guard let ws = ctx.workspace else { return }
+						if ctx.flags.contains(.reset) {
+							for f in filters { KSP.transversal_filter_reset(f.reference) }
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: totalScratch)
+						xk.render(subCtx, out)
+						let onesPtr = ws.assumingMemoryBound(to: Float64.self)
+						Float64.Fill(x: 1.0, y: onesPtr, inc: 1, length: n)
+						let bBase = onesPtr.advanced(by: n)
+						let bBuf = PlanarMutableBuffer<Element>.strided(
+							base: ws.assumingMemoryBound(to: Element.self).advanced(by: n),
+							channelCount: bLen,
+							frameCount: n,
+							stride: n
+						)
+						bk.render(subCtx, bBuf)
 						for ch in 0..<xc {
-							Element.Copy(
-								x: UnsafePointer(state.history.advanced(by: ch * overlap)), inc: 1,
-								y: xWork.advanced(by: ch * rowStride), inc: 1,
-								length: overlap
+							let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+							KSP.transversal_filter_active(
+								filters[ch].reference,
+								UnsafePointer(bBase), n,
+								UnsafePointer(onesPtr), n,
+								UnsafePointer(p),
+								p,
+								n
 							)
 						}
 					}
-					let xDest = PlanarMutableBuffer<Element>.strided(
-						base: xWork.advanced(by: overlap),
-						channelCount: xc,
-						frameCount: n,
-						stride: rowStride
-					)
-					let bBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: bLen, frameCount: n, stride: n)
-					xk.render(subCtx, xDest)
-					bk.render(subCtx, bBuf)
 
-					for ch in 0..<xc {
-						let sigRow = UnsafePointer(xWork.advanced(by: ch * rowStride))
-						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							var acc: Element = .zero
-							for k in 0..<bLen {
-								let bk_i = bBuf.channelPointer(k)[i]
-								acc += bk_i * sigRow[overlap + i - k]
-							}
-							dst[i] = acc
+				case 4:
+					let filters = (0..<xc).map { _ in
+						Autorelease.Object(object: KSP.transversal_filter_create_f32(bLen, 1)) {
+							KSP.transversal_filter_destroy($0)
 						}
-						if overlap > 0 {
-							Element.Copy(
-								x: sigRow.advanced(by: n), inc: 1,
-								y: state.history.advanced(by: ch * overlap), inc: 1,
-								length: overlap
+					}
+					return DSP.Kernel(
+						count: xc,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: totalScratch + childWS
+					) { ctx, out in
+						guard let ws = ctx.workspace else { return }
+						if ctx.flags.contains(.reset) {
+							for f in filters { KSP.transversal_filter_reset(f.reference) }
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: totalScratch)
+						xk.render(subCtx, out)
+						let onesPtr = ws.assumingMemoryBound(to: Float32.self)
+						Float32.Fill(x: 1.0, y: onesPtr, inc: 1, length: n)
+						let bBase = onesPtr.advanced(by: n)
+						let bBuf = PlanarMutableBuffer<Element>.strided(
+							base: ws.assumingMemoryBound(to: Element.self).advanced(by: n),
+							channelCount: bLen,
+							frameCount: n,
+							stride: n
+						)
+						bk.render(subCtx, bBuf)
+						for ch in 0..<xc {
+							let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
+							KSP.transversal_filter_active(
+								filters[ch].reference,
+								UnsafePointer(bBase), n,
+								UnsafePointer(onesPtr), n,
+								UnsafePointer(p),
+								p,
+								n
 							)
 						}
 					}
+
+				default:
+					preconditionFailure("Unsupported DSPScalar")
 				}
 			}
 

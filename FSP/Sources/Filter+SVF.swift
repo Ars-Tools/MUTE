@@ -208,9 +208,12 @@ extension DSP.Filter {
 						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 					for ch in 0..<yc {
-						let s = yBuf.channelPointer(ch)
+						let s = UnsafePointer(yBuf.channelPointer(ch))
 						let d = pF64.advanced(by: ch * n)
-						for i in 0..<n { d[i] = s[i].float64 * dt }
+						if n > 0 {
+							Element.Copy(x: s, inc: 1, y: d, inc: 1, length: n)
+							Float64.Scale(x: UnsafePointer(d), inc: 1, y: dt, z: d, inc: 1, length: n)
+						}
 					}
 					for ch in 0..<zc {
 						let s = zBuf.channelPointer(ch)

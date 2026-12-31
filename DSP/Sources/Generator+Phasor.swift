@@ -62,19 +62,15 @@ public enum Phasor {
 					state.reset()
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				binding.withValues { incs, incStride in
 					for ch in 0..<chCount {
-						let dt = incs[ch * incStride]
-						var ph = state.phases[ch]
-						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							var w = ph - ph.rounded(.down)
-							if w < 0 { w += 1.0 }
-							dst[i] = Element(w)
-							ph += dt
-						}
-						ph -= ph.rounded(.down)
-						state.phases[ch] = ph
+						KSPDispatch.phasorKr(
+							phase: state.phases.advanced(by: ch),
+							increment: incs[ch * incStride],
+							y: out.channelPointer(ch),
+							length: n
+						)
 					}
 				}
 			}
@@ -114,18 +110,16 @@ public enum Phasor {
 				}
 				fk.render(ctx, out)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				for ch in 0..<chCount {
 					let p = out.channelPointer(ch)
-					var ph = state.phases[ch]
-					for i in 0..<n {
-						let f = p[i].float64
-						var w = ph - ph.rounded(.down)
-						if w < 0 { w += 1.0 }
-						p[i] = Element(w)
-						ph += f * invSR
-					}
-					ph -= ph.rounded(.down)
-					state.phases[ch] = ph
+					KSPDispatch.phasorAr(
+						phase: state.phases.advanced(by: ch),
+						invSR: invSR,
+						freqs: UnsafePointer(p),
+						y: p,
+						length: n
+					)
 				}
 			}
 		}

@@ -1,9 +1,8 @@
 //
 //  Waveshape+Slerp.swift
-//  MUTE.DSP — Quaternion Spherical Linear Interpolation (`Slerp.Kr`)
+//  MUTE.DSP — Quaternion Spherical Linear Interpolation (`Slerp.Kr`) via `KSP.slerp_*`
 //
 
-import Darwin
 import Foundation
 import Numerics
 import Signal
@@ -16,11 +15,13 @@ public enum Slerp {
 		public let phasor: Source
 		public let s: SSig
 		public let t: TSig
+		public let shortest: Bool
 
-		public init(phasor: Source, s: SSig, t: TSig) {
+		public init(phasor: Source, s: SSig, t: TSig, shortest: Bool = true) {
 			self.phasor = phasor
 			self.s = s
 			self.t = t
+			self.shortest = shortest
 		}
 
 		@inlinable
@@ -32,11 +33,12 @@ public enum Slerp {
 			guard pk.count == 1 else {
 				throw DSPError.incompatibleChannelBroadcast(lhs: pk.count, rhs: 1)
 			}
-			let box = TripleBufferMailbox<SIMD4<Float64>>(count: 2, repeating: SIMD4<Float64>(0, 0, 0, 1))
+			let box = TripleBufferMailbox<SIMD4<Float64>>(repeating: SIMD4<Float64>(0, 0, 0, 1), count: 2)
 			let bag = SubscriptionBag()
-			bag.insert(s.subscribe { [box] q in box.writeElement(at: 0, value: q.vector) })
-			bag.insert(t.subscribe { [box] q in box.writeElement(at: 1, value: q.vector) })
+			bag.insert(s.subscribe { [box] q in box.writeElement(at: 0, q.vector) })
+			bag.insert(t.subscribe { [box] q in box.writeElement(at: 1, q.vector) })
 			let phBytes = align64(capacity * MemoryLayout<Element>.stride)
+			let useShortest = shortest
 
 			return Kernel(
 				count: 4,
@@ -46,42 +48,24 @@ public enum Slerp {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let phBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
 				pk.render(ctx.advancingWorkspace(by: phBytes), phBuf)
 				let ph = UnsafePointer(phBuf.channelPointer(0))
 
 				withExtendedLifetime(bag) {
 					let qPtr = box.readPointer()
-					let q0 = simd_normalize(qPtr[0])
-					var q1 = simd_normalize(qPtr[1])
-					var d = simd_dot(q0, q1)
-					if d < 0 {
-						q1 = -q1
-						d = -d
-					}
-					let c0 = out.channelPointer(0)
-					let c1 = out.channelPointer(1)
-					let c2 = out.channelPointer(2)
-					let c3 = out.channelPointer(3)
-					let useLinear = d > 0.9995
-					let theta0 = useLinear ? 0.0 : Darwin.acos(min(1.0, d))
-					let invSin0 = useLinear ? 1.0 : (1.0 / Darwin.sin(theta0))
-
-					for i in 0..<n {
-						let u = ph[i].float64
-						let v: SIMD4<Float64>
-						if useLinear {
-							v = simd_normalize(q0 + u * (q1 - q0))
-						} else {
-							let s0 = Darwin.sin((1.0 - u) * theta0) * invSin0
-							let s1 = Darwin.sin(u * theta0) * invSin0
-							v = s0 * q0 + s1 * q1
-						}
-						c0[i] = Element(v.x)
-						c1[i] = Element(v.y)
-						c2[i] = Element(v.z)
-						c3[i] = Element(v.w)
-					}
+					KSPDispatch.slerp(
+						shortest: useShortest,
+						q0: qPtr[0],
+						q1: qPtr[1],
+						x: ph,
+						y0: out.channelPointer(0),
+						y1: out.channelPointer(1),
+						y2: out.channelPointer(2),
+						y3: out.channelPointer(3),
+						length: n
+					)
 				}
 			}
 		}
@@ -91,16 +75,16 @@ public enum Slerp {
 		}
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
-			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), s: s, t: t)
+			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), s: s, t: t, shortest: shortest)
 		}
 	}
 }
 
-public func slerp<S: Stream, SSig: Signal, TSig: Signal>(phasor: S, s: SSig, t: TSig) -> Slerp.Kr<S, SSig, TSig>
+public func slerp<S: Stream, SSig: Signal, TSig: Signal>(phasor: S, s: SSig, t: TSig, shortest: Bool = true) -> Slerp.Kr<S, SSig, TSig>
 where SSig.Element == Quaternion256, TSig.Element == Quaternion256 {
-	Slerp.Kr(phasor: phasor, s: s, t: t)
+	Slerp.Kr(phasor: phasor, s: s, t: t, shortest: shortest)
 }
 
-public func slerp<S: Stream>(phasor: S, s: Quaternion256, t: Quaternion256) -> Slerp.Kr<S, JustSignal<Quaternion256>, JustSignal<Quaternion256>> {
-	Slerp.Kr(phasor: phasor, s: JustSignal(s), t: JustSignal(t))
+public func slerp<S: Stream>(phasor: S, s: Quaternion256, t: Quaternion256, shortest: Bool = true) -> Slerp.Kr<S, JustSignal<Quaternion256>, JustSignal<Quaternion256>> {
+	Slerp.Kr(phasor: phasor, s: JustSignal(s), t: JustSignal(t), shortest: shortest)
 }

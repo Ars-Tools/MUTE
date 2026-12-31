@@ -91,7 +91,9 @@ extension Framewise {
 				let fwdSetup = Autorelease.Opaque(pointer: rawFwd) { vDSP_DFT_DestroySetup($0) }
 				let invSetup = Autorelease.Opaque(pointer: rawInv) { vDSP_DFT_DestroySetup($0) }
 
-				let normScale = Float32(scale / Float64(frame))
+				let normScale = Float64(Float32(scale / Float64(frame)))
+				let winF32 = win.map(Float32.init)
+				let synthWin = win.map { $0 * normScale }
 				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
 				let worker = try value(interval, frame)
 
@@ -99,59 +101,85 @@ extension Framewise {
 				let olaBuffer = Buffer(stream: outCh + inCh, period: period)
 				let views = Views(inCh: inCh, outCh: outCh, frame: frame)
 				let inElemBytes = align64(inCh * capacity * MemoryLayout<Element>.stride)
+				let f64WinScratchBytes = align64(winLen * MemoryLayout<Float64>.stride)
+				let totalScratch = inElemBytes + f64WinScratchBytes
 
 				return Kernel(
 					count: outCh,
 					sampleRate: sampleRate,
 					capacity: capacity,
-					workspaceByteCount: inElemBytes + upstream.workspaceByteCount
+					workspaceByteCount: totalScratch + upstream.workspaceByteCount
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					if ctx.flags.contains(.reset) {
 						Float64.Zero(x: olaBuffer.start, inc: 1, length: olaBuffer.stream * olaBuffer.period)
 					}
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
-					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
+					upstream.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64WinScratch = ws.advanced(by: inElemBytes).assumingMemoryBound(to: Float64.self)
 
 					let ob = olaBuffer.start
 					let ib = ob.advanced(by: outCh * period)
 					let cursor = max(0, Int(ctx.sampleTime))
 
 					for ch in 0..<inCh {
-						let src = inBuf.channelPointer(ch)
-						let wStart = (cursor + winLen) % period
-						for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64 }
+						Framewise.Ring.writeInput(
+							from: UnsafePointer(inBuf.channelPointer(ch)),
+							into: ib.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor + winLen,
+							count: n
+						)
 					}
 
 					let lower = ((cursor - 1) / hop + 1) * hop
 					let upper = ((cursor + n - 1) / hop + 1) * hop
-					for off in Swift.stride(from: lower, to: upper, by: hop) {
-						Float32.Zero(x: views.f32Mem, inc: 1, length: (inCh + outCh) * frame)
-						for ch in 0..<inCh {
-							let dst = views.inFrames[ch]
-							guard let ptr = dst.baseAddress else { continue }
-							for k in 0..<winLen { ptr[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k]) }
-							vDSP_DCT_Execute(fwdSetup.pointer, UnsafePointer(ptr), ptr)
-						}
-						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inFrames, &views.outFrames)
-						for ch in 0..<outCh {
-							let dst = views.outFrames[ch]
-							guard let ptr = dst.baseAddress else { continue }
-							vDSP_DCT_Execute(invSetup.pointer, UnsafePointer(ptr), ptr)
-							for k in 0..<winLen {
-								ob[ch * period + ((off + k) % period)] += Float64(ptr[k] * normScale) * win[k]
+					winF32.withUnsafeBufferPointer { w32Buf in
+						synthWin.withUnsafeBufferPointer { sWinBuf in
+							let w32Ptr = w32Buf.baseAddress!
+							let sWinPtr = sWinBuf.baseAddress!
+							for off in Swift.stride(from: lower, to: upper, by: hop) {
+								Float32.Zero(x: views.f32Mem, inc: 1, length: (inCh + outCh) * frame)
+								for ch in 0..<inCh {
+									guard let ptr = views.inFrames[ch].baseAddress else { continue }
+									Framewise.Ring.gatherWindowedF32(
+										from: UnsafePointer(ib.advanced(by: ch * period)),
+										period: period,
+										startIndex: off,
+										windowF32: w32Ptr,
+										into: ptr,
+										winLen: winLen
+									)
+									vDSP_DCT_Execute(fwdSetup.pointer, UnsafePointer(ptr), ptr)
+								}
+								worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inFrames, &views.outFrames)
+								for ch in 0..<outCh {
+									guard let ptr = views.outFrames[ch].baseAddress else { continue }
+									vDSP_DCT_Execute(invSetup.pointer, UnsafePointer(ptr), ptr)
+									Framewise.Ring.overlapAddF32(
+										from: UnsafePointer(ptr),
+										synthWindow: sWinPtr,
+										scratchF64: f64WinScratch,
+										into: ob.advanced(by: ch * period),
+										period: period,
+										startIndex: off,
+										winLen: winLen
+									)
+								}
 							}
 						}
 					}
 
 					for ch in 0..<outCh {
-						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							let idx = (cursor + i) % period
-							dst[i] = Element(ob[ch * period + idx])
-							ob[ch * period + idx] = 0.0
-						}
+						Framewise.Ring.drainAndClear(
+							from: ob.advanced(by: ch * period),
+							period: period,
+							startIndex: cursor,
+							into: out.channelPointer(ch),
+							count: n
+						)
 					}
 				}
 			}

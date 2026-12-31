@@ -1,54 +1,24 @@
 //
 //  Filter+SOS.swift
-//  MUTE.DSP — Strict-Broadcast Lock-Free Second-Order Sections (Cascaded Biquads) (`Filter.SOS.Kr` & `Filter.SOS.Ar`) + `SOSStage`
+//  MUTE.DSP — Strict-Broadcast Lock-Free Second-Order Sections (`Filter.SOS.Kr` & `Filter.SOS.Ar`) via `KSP` C11 Division-Last Kernels
 //
 
+import Auxiliary
 import CoreMedia
+import Darwin
 import Foundation
+import KSP
 import Signal
 import simd
 
 extension Filter {
 	public enum SOS {
-		/// Normalized biquad section POD `(b0, b1, b2, a1, a2)` (with `a0 == 1`).
-		@usableFromInline
-		struct NormalizedSection: BitwiseCopyable, Sendable {
-			var b0: Float64
-			var b1: Float64
-			var b2: Float64
-			var a1: Float64
-			var a2: Float64
-
-			@usableFromInline
-			static let identity = NormalizedSection(b0: 1, b1: 0, b2: 0, a1: 0, a2: 0)
-		}
-
-		@usableFromInline
-		final class BiquadStateBank: @unchecked Sendable {
-			@usableFromInline let memory: Autorelease.Memory
-			@usableFromInline let states: UnsafeMutablePointer<SIMD2<Float64>>
-			@usableFromInline let totalSections: Int
-
-			@usableFromInline
-			init(channels: Int, stages: Int) {
-				let total = max(1, channels * max(1, stages))
-				let mem = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: total)
-				self.memory = mem
-				self.states = mem.assumingMemoryBound(to: SIMD2<Float64>.self)
-				self.totalSections = total
-			}
-
-			@inlinable
-			func reset() {
-				for i in 0..<totalSections { states[i] = .zero }
-			}
-		}
-
-		/// Control-rate cascaded biquad filter (`SOS.Kr`) supporting `Float32` & `Float64`,
+		/// Control-rate cascaded biquad filter (`SOS.Kr`) supporting `Float32` & `Float64` via `KSP` C11 DF-I kernels
+		/// (`biquad_filter_convolve_static`, **strict division-last `/ a0`**, zero `1 / a0` pre-division!),
 		/// lock-free `TripleBufferMailbox` section updates, and strict `1/N` channel broadcasting
 		/// (`1×1 -> 1`, `N×1 -> N`, `1×N -> N`, `N×N -> N`, `2×3 -> throws`).
 		public struct Kr<Source: Stream, Sig: Signal, Bq: Filter.BiquadSeries>: Stream, _GraphRewrite
-		where Bq.Scalar == Float64 {
+		where Bq.Scalar: BinaryFloatingPoint {
 			public typealias Element = Source.Element
 			public let source: Source
 			public let design: Sig
@@ -84,89 +54,154 @@ extension Filter {
 				let outCh = try strictBroadcast(lhs: xc, rhs: fc)
 
 				let numStages = stages
-				let mailbox = TripleBufferMailbox<NormalizedSection>(count: fc * numStages, repeating: .identity)
-				let bag = SubscriptionBag()
 				let ts = sampleIntervalCMTime(sampleRate: sampleRate)
 				let ext = extract
+				let monoScratchBytes = (xc == 1 && outCh > 1) ? align64(capacity * MemoryLayout<Element>.stride) : 0
 
 				let flatSig = design.flatMap { raw -> MapSignal<Bq.BiquadSeriesCoefficients, (Int, (Range<Int>, Bq.BiquadSeriesCollection))> in
 					let (idx, bq) = ext(raw)
 					return bq.coefficients(for: ts).map { (idx, $0) }
 				}
-				bag.insert(flatSig.subscribe { [mailbox] chIdx, update in
-					guard chIdx >= 0 && chIdx < fc else { return }
-					let (range, collection) = update
-					mailbox.writeBatch { staging in
-						let base = chIdx * numStages
-						var stageIdx = range.lowerBound
-						for sec in collection {
-							guard stageIdx >= 0 && stageIdx < numStages && stageIdx < range.upperBound else {
-								stageIdx += 1
-								continue
-							}
-							let a0 = sec.a.x
-							let invA0 = (Swift.abs(a0) > 1e-30) ? (1.0 / a0) : 1.0
-							staging[base + stageIdx] = NormalizedSection(
-								b0: sec.b.x * invA0,
-								b1: sec.b.y * invA0,
-								b2: sec.b.z * invA0,
-								a1: sec.a.y * invA0,
-								a2: sec.a.z * invA0
-							)
-							stageIdx += 1
-						}
-					}
-				})
 
-				// `outCh` independent per-channel cascaded DF-II Transposed delay histories:
-				let state = BiquadStateBank(channels: outCh, stages: numStages)
-				let monoScratchBytes = (xc == 1 && outCh > 1) ? align64(capacity * MemoryLayout<Element>.stride) : 0
-
-				return DSP.Kernel(
-					count: outCh,
-					sampleRate: sampleRate,
-					capacity: capacity,
-					workspaceByteCount: monoScratchBytes + xk.workspaceByteCount
-				) { ctx, out in
-					if ctx.flags.contains(.reset) {
-						state.reset()
-					}
-					let n = ctx.frameCount
-					let subCtx = ctx.advancingWorkspace(by: monoScratchBytes)
-					let monoSrc: UnsafePointer<Element>?
-					if xc == 1 && outCh > 1, let ws = ctx.workspace {
-						let monoBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
-						xk.render(subCtx, monoBuf)
-						monoSrc = UnsafePointer(monoBuf.channelPointer(0))
-					} else {
-						xk.render(subCtx, out)
-						monoSrc = nil
-					}
-
-					withExtendedLifetime(bag) {
-						let secBase = mailbox.readPointer()
-						for ch in 0..<outCh {
-							let fltCh = (fc == 1) ? 0 : ch
-							let secs = secBase.advanced(by: fltCh * numStages)
-							let zBase = state.states.advanced(by: ch * numStages)
-							let dst = out.channelPointer(ch)
-							let src = monoSrc ?? UnsafePointer(dst)
-
-							for i in 0..<n {
-								var sample = src[i].float64
-								for s in 0..<numStages {
-									let c = secs[s]
-									var z = zBase[s]
-									let y = fma(c.b0, sample, z.x)
-									z.x = fma(c.b1, sample, -c.a1 * y + z.y)
-									z.y = fma(c.b2, sample, -c.a2 * y)
-									zBase[s] = z
-									sample = y
+				switch MemoryLayout<Element>.size {
+				case 8:
+					let stridePerFltCh = 2 * numStages
+					let mailbox = TripleBufferMailbox<SIMD3<Float64>>(
+						repeating: SIMD3<Float64>(1, 0, 0),
+						count: fc * stridePerFltCh
+					)
+					let bag = SubscriptionBag()
+					bag.insert(flatSig.subscribe { [mailbox] chIdx, update in
+						guard chIdx >= 0 && chIdx < fc else { return }
+						let (range, collection) = update
+						mailbox.write { staging in
+							let bBase = chIdx * stridePerFltCh
+							let aBase = bBase + numStages
+							var stageIdx = range.lowerBound
+							for sec in collection {
+								if stageIdx >= 0 && stageIdx < numStages && stageIdx < range.upperBound {
+									staging[bBase + stageIdx] = SIMD3<Float64>(
+										Float64(sec.b.x), Float64(sec.b.y), Float64(sec.b.z)
+									)
+									staging[aBase + stageIdx] = SIMD3<Float64>(
+										Float64(sec.a.x), Float64(sec.a.y), Float64(sec.a.z)
+									)
 								}
-								dst[i] = Element(sample)
+								stageIdx += 1
+							}
+						}
+					})
+
+					let stateMem = Autorelease.Memory(repeating: SIMD4<Float64>.zero, count: outCh * numStages)
+					let stateBytes = outCh * numStages * MemoryLayout<SIMD4<Float64>>.stride
+
+					return DSP.Kernel(
+						count: outCh,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: monoScratchBytes + xk.workspaceByteCount
+					) { [stateMem] ctx, out in
+						let statePtr = stateMem.assumingMemoryBound(to: SIMD4<Float64>.self)
+						if ctx.flags.contains(.reset) {
+							Darwin.memset(statePtr, 0, stateBytes)
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: monoScratchBytes)
+						let monoSrc: UnsafePointer<Float64>?
+						if xc == 1 && outCh > 1, let ws = ctx.workspace {
+							let monoBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
+							xk.render(subCtx, monoBuf)
+							monoSrc = UnsafeRawPointer(monoBuf.channelPointer(0)).assumingMemoryBound(to: Float64.self)
+						} else {
+							xk.render(subCtx, out)
+							monoSrc = nil
+						}
+
+						withExtendedLifetime(bag) {
+							let secBase = mailbox.readPointer()
+							for ch in 0..<outCh {
+								let fltCh = (fc == 1) ? 0 : ch
+								let bPtr = secBase.advanced(by: fltCh * stridePerFltCh)
+								let aPtr = bPtr.advanced(by: numStages)
+								let zBase = statePtr.advanced(by: ch * numStages)
+								let dst = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+								let src = monoSrc ?? UnsafePointer(dst)
+								KSP.biquad_filter_convolve_static(bPtr, aPtr, src, dst, zBase, numStages, n)
 							}
 						}
 					}
+
+				case 4:
+					let stridePerFltCh = 2 * numStages
+					let mailbox = TripleBufferMailbox<SIMD3<Float32>>(
+						repeating: SIMD3<Float32>(1, 0, 0),
+						count: fc * stridePerFltCh
+					)
+					let bag = SubscriptionBag()
+					bag.insert(flatSig.subscribe { [mailbox] chIdx, update in
+						guard chIdx >= 0 && chIdx < fc else { return }
+						let (range, collection) = update
+						mailbox.write { staging in
+							let bBase = chIdx * stridePerFltCh
+							let aBase = bBase + numStages
+							var stageIdx = range.lowerBound
+							for sec in collection {
+								if stageIdx >= 0 && stageIdx < numStages && stageIdx < range.upperBound {
+									staging[bBase + stageIdx] = SIMD3<Float32>(
+										Float32(sec.b.x), Float32(sec.b.y), Float32(sec.b.z)
+									)
+									staging[aBase + stageIdx] = SIMD3<Float32>(
+										Float32(sec.a.x), Float32(sec.a.y), Float32(sec.a.z)
+									)
+								}
+								stageIdx += 1
+							}
+						}
+					})
+
+					let stateMem = Autorelease.Memory(repeating: SIMD4<Float32>.zero, count: outCh * numStages)
+					let stateBytes = outCh * numStages * MemoryLayout<SIMD4<Float32>>.stride
+
+					return DSP.Kernel(
+						count: outCh,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: monoScratchBytes + xk.workspaceByteCount
+					) { [stateMem] ctx, out in
+						let statePtr = stateMem.assumingMemoryBound(to: SIMD4<Float32>.self)
+						if ctx.flags.contains(.reset) {
+							Darwin.memset(statePtr, 0, stateBytes)
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: monoScratchBytes)
+						let monoSrc: UnsafePointer<Float32>?
+						if xc == 1 && outCh > 1, let ws = ctx.workspace {
+							let monoBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
+							xk.render(subCtx, monoBuf)
+							monoSrc = UnsafeRawPointer(monoBuf.channelPointer(0)).assumingMemoryBound(to: Float32.self)
+						} else {
+							xk.render(subCtx, out)
+							monoSrc = nil
+						}
+
+						withExtendedLifetime(bag) {
+							let secBase = mailbox.readPointer()
+							for ch in 0..<outCh {
+								let fltCh = (fc == 1) ? 0 : ch
+								let bPtr = secBase.advanced(by: fltCh * stridePerFltCh)
+								let aPtr = bPtr.advanced(by: numStages)
+								let zBase = statePtr.advanced(by: ch * numStages)
+								let dst = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
+								let src = monoSrc ?? UnsafePointer(dst)
+								KSP.biquad_filter_convolve_static(bPtr, aPtr, src, dst, zBase, numStages, n)
+							}
+						}
+					}
+
+				default:
+					preconditionFailure("Unsupported DSPScalar")
 				}
 			}
 
@@ -185,8 +220,8 @@ extension Filter {
 			}
 		}
 
-		/// Audio-rate time-varying cascaded biquads (`SOS.Ar`), where each stream in `design` has `6 * K` channels
-		/// laid out as `[b0, b1, b2, a0, a1, a2]` per section.
+		/// Audio-rate time-varying cascaded biquads (`SOS.Ar`) via `KSP`'s 5-stage wavefront DF-I `biquad_filterbank`,
+		/// where each stream in `design` has `6 * K` channels laid out as `[b0, b1, b2, a0, a1, a2]` per section.
 		public struct Ar<Source: Stream>: Stream, _GraphRewrite {
 			public typealias Element = Source.Element
 			public let source: Source
@@ -211,56 +246,123 @@ extension Filter {
 					}
 					return (k, k.count / 6)
 				}
-				let totalStages = max(1, dKernels.reduce(0) { $0 + $1.1 })
 				let maxDesignCh = dKernels.map { $0.0.count }.max() ?? 6
 				let maxChildWS = max(xk.workspaceByteCount, dKernels.map { $0.0.workspaceByteCount }.max() ?? 0)
 				let dScratchBytes = align64(maxDesignCh * capacity * MemoryLayout<Element>.stride)
-				let state = BiquadStateBank(channels: xc, stages: totalStages)
 
-				return DSP.Kernel(
-					count: xc,
-					sampleRate: sampleRate,
-					capacity: capacity,
-					workspaceByteCount: dScratchBytes + maxChildWS
-				) { ctx, out in
-					guard let ws = ctx.workspace else { return }
-					if ctx.flags.contains(.reset) {
-						state.reset()
-					}
-					let n = ctx.frameCount
-					let subCtx = ctx.advancingWorkspace(by: dScratchBytes)
-					xk.render(subCtx, out)
-
-					var stageOffset = 0
-					for (dk, stagesInBatch) in dKernels {
-						let dBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: dk.count, frameCount: n, stride: n)
-						dk.render(subCtx, dBuf)
-						for ch in 0..<xc {
-							let p = out.channelPointer(ch)
-							let zBase = state.states.advanced(by: ch * totalStages + stageOffset)
-							for i in 0..<n {
-								var x = p[i].float64
-								for s in 0..<stagesInBatch {
-									let baseCh = s * 6
-									let a0 = dBuf.channelPointer(baseCh + 3)[i].float64
-									let invA0 = (Swift.abs(a0) > 1e-30) ? (1.0 / a0) : 1.0
-									let b0 = dBuf.channelPointer(baseCh + 0)[i].float64 * invA0
-									let b1 = dBuf.channelPointer(baseCh + 1)[i].float64 * invA0
-									let b2 = dBuf.channelPointer(baseCh + 2)[i].float64 * invA0
-									let a1 = dBuf.channelPointer(baseCh + 4)[i].float64 * invA0
-									let a2 = dBuf.channelPointer(baseCh + 5)[i].float64 * invA0
-									var z = zBase[s]
-									let y = fma(b0, x, z.x)
-									z.x = fma(b1, x, -a1 * y + z.y)
-									z.y = fma(b2, x, -a2 * y)
-									zBase[s] = z
-									x = y
-								}
-								p[i] = Element(x)
+				switch MemoryLayout<Element>.size {
+				case 8:
+					let batches = dKernels.map { dk, stagesInBatch in
+						let perChannelBanks = (0..<xc).map { _ in
+							Autorelease.Object(object: KSP.biquad_filter_create(stagesInBatch, 1)) {
+								KSP.biquad_filter_destroy($0)
 							}
 						}
-						stageOffset += stagesInBatch
+						return (dk, perChannelBanks)
 					}
+					return DSP.Kernel(
+						count: xc,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: dScratchBytes + maxChildWS
+					) { ctx, out in
+						guard let ws = ctx.workspace else { return }
+						if ctx.flags.contains(.reset) {
+							for (_, banks) in batches {
+								for bank in banks { KSP.biquad_filter_reset(bank.reference) }
+							}
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: dScratchBytes)
+						xk.render(subCtx, out)
+
+						let secStride = 6 * n
+						for (dk, banks) in batches {
+							let dBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: dk.count, frameCount: n, stride: n)
+							dk.render(subCtx, dBuf)
+							let theta = ws.assumingMemoryBound(to: Float64.self)
+							let b0 = UnsafePointer(theta.advanced(by: 0 * n))
+							let b1 = UnsafePointer(theta.advanced(by: 1 * n))
+							let b2 = UnsafePointer(theta.advanced(by: 2 * n))
+							let a0 = UnsafePointer(theta.advanced(by: 3 * n))
+							let a1 = UnsafePointer(theta.advanced(by: 4 * n))
+							let a2 = UnsafePointer(theta.advanced(by: 5 * n))
+							for ch in 0..<xc {
+								let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+								KSP.biquad_filter_active(
+									banks[ch].reference,
+									b0, secStride,
+									b1, secStride,
+									b2, secStride,
+									a0, secStride,
+									a1, secStride,
+									a2, secStride,
+									UnsafePointer(p), n,
+									p, n,
+									n
+								)
+							}
+						}
+					}
+
+				case 4:
+					let batches = dKernels.map { dk, stagesInBatch in
+						let perChannelBanks = (0..<xc).map { _ in
+							Autorelease.Object(object: KSP.biquad_filter_create_f32(stagesInBatch, 1)) {
+								KSP.biquad_filter_destroy($0)
+							}
+						}
+						return (dk, perChannelBanks)
+					}
+					return DSP.Kernel(
+						count: xc,
+						sampleRate: sampleRate,
+						capacity: capacity,
+						workspaceByteCount: dScratchBytes + maxChildWS
+					) { ctx, out in
+						guard let ws = ctx.workspace else { return }
+						if ctx.flags.contains(.reset) {
+							for (_, banks) in batches {
+								for bank in banks { KSP.biquad_filter_reset(bank.reference) }
+							}
+						}
+						let n = ctx.frameCount
+						guard n > 0 else { return }
+						let subCtx = ctx.advancingWorkspace(by: dScratchBytes)
+						xk.render(subCtx, out)
+
+						let secStride = 6 * n
+						for (dk, banks) in batches {
+							let dBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: dk.count, frameCount: n, stride: n)
+							dk.render(subCtx, dBuf)
+							let theta = ws.assumingMemoryBound(to: Float32.self)
+							let b0 = UnsafePointer(theta.advanced(by: 0 * n))
+							let b1 = UnsafePointer(theta.advanced(by: 1 * n))
+							let b2 = UnsafePointer(theta.advanced(by: 2 * n))
+							let a0 = UnsafePointer(theta.advanced(by: 3 * n))
+							let a1 = UnsafePointer(theta.advanced(by: 4 * n))
+							let a2 = UnsafePointer(theta.advanced(by: 5 * n))
+							for ch in 0..<xc {
+								let p = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
+								KSP.biquad_filter_active(
+									banks[ch].reference,
+									b0, secStride,
+									b1, secStride,
+									b2, secStride,
+									a0, secStride,
+									a1, secStride,
+									a2, secStride,
+									UnsafePointer(p), n,
+									p, n,
+									n
+								)
+							}
+						}
+					}
+
+				default:
+					preconditionFailure("Unsupported DSPScalar")
 				}
 			}
 
@@ -286,7 +388,7 @@ public func filter<S: Stream, Sig: Signal, Bq: Filter.BiquadSeries>(
 	sos biquad: Sig,
 	count stages: Int,
 	filterChannels: Int? = nil
-) -> Filter.SOS.Kr<S, Sig, Bq> where Sig.Element == (Int, Bq), Bq.Scalar == Float64 {
+) -> Filter.SOS.Kr<S, Sig, Bq> where Sig.Element == (Int, Bq), Bq.Scalar: BinaryFloatingPoint {
 	Filter.SOS.Kr(
 		source: source,
 		design: biquad,
@@ -299,14 +401,14 @@ public func filter<S: Stream, Sig: Signal, Bq: Filter.BiquadSeries>(
 	_ source: S,
 	sos biquad: Sig,
 	count stages: Int
-) -> Filter.SOS.Kr<S, Sig, Bq> where Sig.Element == Bq, Bq.Scalar == Float64 {
+) -> Filter.SOS.Kr<S, Sig, Bq> where Sig.Element == Bq, Bq.Scalar: BinaryFloatingPoint {
 	Filter.SOS.Kr(source: source, design: biquad, filterChannels: 1, stages: stages) { (0, $0) }
 }
 
 public func filter<S: Stream, Bq: Filter.BiquadSeries>(
 	_ source: S,
 	sos biquad: Bq
-) -> Filter.SOS.Kr<S, JustSignal<Bq>, Bq> where Bq.Scalar == Float64 {
+) -> Filter.SOS.Kr<S, JustSignal<Bq>, Bq> where Bq.Scalar: BinaryFloatingPoint {
 	Filter.SOS.Kr(source: source, design: JustSignal(biquad), filterChannels: 1, stages: max(1, biquad.count)) { (0, $0) }
 }
 
@@ -316,7 +418,7 @@ public func filter<S: Stream, C: Collection>(
 	sos biquads: C,
 	count stages: Int? = nil
 ) -> Filter.SOS.Kr<S, SequenceSignal<Array<(Int, C.Element)>>, C.Element>
-where C.Element: Filter.BiquadSeries, C.Element.Scalar == Float64, C: Sendable {
+where C.Element: Filter.BiquadSeries, C.Element.Scalar: BinaryFloatingPoint, C: Sendable {
 	let stg = stages ?? biquads.map(\.count).max() ?? 1
 	return Filter.SOS.Kr(
 		source: source,
@@ -330,7 +432,7 @@ where C.Element: Filter.BiquadSeries, C.Element.Scalar == Float64, C: Sendable {
 public func filter<S: Stream, Bq: Filter.BiquadSeries>(
 	_ source: S,
 	sos biquads: Bq...
-) -> Filter.SOS.Kr<S, SequenceSignal<Array<(Int, Bq)>>, Bq> where Bq.Scalar == Float64 {
+) -> Filter.SOS.Kr<S, SequenceSignal<Array<(Int, Bq)>>, Bq> where Bq.Scalar: BinaryFloatingPoint {
 	filter(source, sos: biquads)
 }
 
@@ -349,7 +451,7 @@ public func filter<S: Stream, D: Stream>(
 	Filter.SOS.Ar(source: source, design: design)
 }
 
-public struct SOSStage<Input: Stream, Bq: Filter.BiquadSeries>: PipeStage where Bq.Scalar == Float64 {
+public struct SOSStage<Input: Stream, Bq: Filter.BiquadSeries>: PipeStage where Bq.Scalar: BinaryFloatingPoint {
 	public typealias Output = Filter.SOS.Kr<Input, JustSignal<Bq>, Bq>
 	public let biquad: Bq
 	public init(_ biquad: Bq) { self.biquad = biquad }

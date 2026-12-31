@@ -9,25 +9,21 @@ import Signal
 public enum TriPhaseOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { Element(0.5) }
 
-	@inlinable
-	public static func sample(phase pRaw: Float64, ratio rRaw: Float64) -> Element {
-		var p = pRaw - pRaw.rounded(.down)
-		if p < 0 { p += 1.0 }
-		let r = min(1.0 - 1e-9, max(1e-9, rRaw))
-		let v = (p < r) ? (2.0 * (p / r) - 1.0) : (1.0 - 2.0 * ((p - r) / (1.0 - r)))
-		return Element(v)
-	}
-
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = sample(phase: lhs[i].float64, ratio: rhs[i].float64) }
+		guard count > 0 else { return }
+		KSPDispatch.triWave(p: lhs, incp: 1, r: rhs, incr: 1, y: out, length: count)
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let r = rhs.float64
-		for i in 0..<count { out[i] = sample(phase: lhs[i].float64, ratio: r) }
+		guard count > 0 else { return }
+		withUnsafePointer(to: rhs) { rPtr in
+			KSPDispatch.triWave(p: lhs, incp: 1, r: rPtr, incr: 0, y: out, length: count)
+		}
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let p = lhs.float64
-		for i in 0..<count { out[i] = sample(phase: p, ratio: rhs[i].float64) }
+		guard count > 0 else { return }
+		withUnsafePointer(to: lhs) { pPtr in
+			KSPDispatch.triWave(p: pPtr, incp: 0, r: rhs, incr: 1, y: out, length: count)
+		}
 	}
 }
 

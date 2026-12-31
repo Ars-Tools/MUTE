@@ -178,14 +178,7 @@ public final class MIMOConvolver: @unchecked Sendable {
         var offset = 0
         while offset < frames {
             let chunk = min(B, frames - offset)
-            for u in 0..<U {
-                let srcRow = inputPlanar.advanced(by: u * inputStride + offset)
-                var dstPtr = planarScratch.advanced(by: u)
-                for f in 0..<chunk {
-                    dstPtr.pointee = srcRow[f]
-                    dstPtr = dstPtr.advanced(by: U)
-                }
-            }
+            ksp_mimo_interleave_planar(inputPlanar, inputStride, offset, planarScratch, Int32(U), Int32(chunk))
             ksp_mimo_convolver_process(handle,
                                        planarScratch,
                                        Int32(U),
@@ -220,25 +213,6 @@ public final class MIMOConvolver: @unchecked Sendable {
 /// (`UnsafeMutablePointer`) created in `init` and freed in `deinit`, guaranteeing zero heap allocations,
 /// zero locks, and zero Swift `var` dynamic exclusivity checks on the real-time audio thread.
 public final class DualPathMIMOConvolver: @unchecked Sendable {
-    private struct RTModulationState: BitwiseCopyable {
-        var currentGain: Float64
-        var lastTargetGain: Float64
-        var gainStep: Float64
-        var gainSlewRemaining: Int
-
-        var currentPole: Float64
-        var lastTargetPole: Float64
-        var poleStep: Float64
-        var poleSlewRemaining: Int
-
-        var currentHFGain: Float64
-        var lastTargetHFGain: Float64
-        var hfGainStep: Float64
-        var hfSlewRemaining: Int
-
-        var seenSnapGen: UInt64
-    }
-
     public static let maxPole: Float64 = 0.99995
 
     public let inputCount: Int
@@ -256,7 +230,7 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
 
     private let stateMemory: Autorelease.Memory
     private let bufferMemory: Autorelease.Memory
-    private let rtState: UnsafeMutablePointer<RTModulationState>
+    private let rtState: UnsafeMutablePointer<KSPDPMIMOModState>
     /// Raw C `Float64` buffer layout:
     /// - `[0 ..< U]`: per-input 1-pole filter state `s_u`
     /// - `[U ..< U + 64 * U]`: modulated auxiliary interleaved chunk `[chunk * U]`
@@ -334,20 +308,20 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         let initPole = Self.clampPole(auxShelfPole)
         let initHF = auxHighShelfGain.isFinite ? max(0.0, auxHighShelfGain) : 0.0
 
-        let initialModState = RTModulationState(
-            currentGain: initGain,
-            lastTargetGain: initGain,
-            gainStep: 0.0,
-            gainSlewRemaining: 0,
-            currentPole: initPole,
-            lastTargetPole: initPole,
-            poleStep: 0.0,
-            poleSlewRemaining: 0,
-            currentHFGain: initHF,
-            lastTargetHFGain: initHF,
-            hfGainStep: 0.0,
-            hfSlewRemaining: 0,
-            seenSnapGen: 0
+        let initialModState = KSPDPMIMOModState(
+            current_gain: initGain,
+            last_target_gain: initGain,
+            gain_step: 0.0,
+            gain_slew_remaining: 0,
+            current_pole: initPole,
+            last_target_pole: initPole,
+            pole_step: 0.0,
+            pole_slew_remaining: 0,
+            current_hf_gain: initHF,
+            last_target_hf_gain: initHF,
+            hf_gain_step: 0.0,
+            hf_slew_remaining: 0,
+            seen_snap_gen: 0
         )
         let stateMem = Autorelease.Memory(repeating: initialModState, count: 1, alignment: 64)
         let bufMem = Autorelease.Memory(repeating: 0.0 as Float64, count: totalDoubles, alignment: 64)
@@ -364,7 +338,7 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         self.snapGeneration = Atomic<UInt64>(0)
         self.stateMemory = stateMem
         self.bufferMemory = bufMem
-        self.rtState = stateMem.assumingMemoryBound(to: RTModulationState.self)
+        self.rtState = stateMem.assumingMemoryBound(to: KSPDPMIMOModState.self)
         self.rtBuffer = bufMem.assumingMemoryBound(to: Float64.self)
     }
 
@@ -463,169 +437,59 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         let tgtHF = Float64(bitPattern: targetHFGainBits.load(ordering: .acquiring))
         let gen = snapGeneration.load(ordering: .acquiring)
 
-        if gen != rtState.pointee.seenSnapGen {
-            rtState.pointee.seenSnapGen = gen
-            rtState.pointee.currentGain = tgtGain
-            rtState.pointee.lastTargetGain = tgtGain
-            rtState.pointee.gainStep = 0.0
-            rtState.pointee.gainSlewRemaining = 0
+        if gen != rtState.pointee.seen_snap_gen {
+            rtState.pointee.seen_snap_gen = gen
+            rtState.pointee.current_gain = tgtGain
+            rtState.pointee.last_target_gain = tgtGain
+            rtState.pointee.gain_step = 0.0
+            rtState.pointee.gain_slew_remaining = 0
 
-            rtState.pointee.currentPole = tgtPole
-            rtState.pointee.lastTargetPole = tgtPole
-            rtState.pointee.poleStep = 0.0
-            rtState.pointee.poleSlewRemaining = 0
+            rtState.pointee.current_pole = tgtPole
+            rtState.pointee.last_target_pole = tgtPole
+            rtState.pointee.pole_step = 0.0
+            rtState.pointee.pole_slew_remaining = 0
 
-            rtState.pointee.currentHFGain = tgtHF
-            rtState.pointee.lastTargetHFGain = tgtHF
-            rtState.pointee.hfGainStep = 0.0
-            rtState.pointee.hfSlewRemaining = 0
+            rtState.pointee.current_hf_gain = tgtHF
+            rtState.pointee.last_target_hf_gain = tgtHF
+            rtState.pointee.hf_gain_step = 0.0
+            rtState.pointee.hf_slew_remaining = 0
             return
         }
 
         let nSlew = slewSamples
-        if tgtGain != rtState.pointee.lastTargetGain {
-            rtState.pointee.lastTargetGain = tgtGain
+        if tgtGain != rtState.pointee.last_target_gain {
+            rtState.pointee.last_target_gain = tgtGain
             if nSlew <= 0 {
-                rtState.pointee.currentGain = tgtGain
-                rtState.pointee.gainStep = 0.0
-                rtState.pointee.gainSlewRemaining = 0
+                rtState.pointee.current_gain = tgtGain
+                rtState.pointee.gain_step = 0.0
+                rtState.pointee.gain_slew_remaining = 0
             } else {
-                rtState.pointee.gainSlewRemaining = nSlew
-                rtState.pointee.gainStep = (tgtGain - rtState.pointee.currentGain) / Float64(nSlew)
+                rtState.pointee.gain_slew_remaining = nSlew
+                rtState.pointee.gain_step = (tgtGain - rtState.pointee.current_gain) / Float64(nSlew)
             }
         }
 
-        if tgtPole != rtState.pointee.lastTargetPole {
-            rtState.pointee.lastTargetPole = tgtPole
+        if tgtPole != rtState.pointee.last_target_pole {
+            rtState.pointee.last_target_pole = tgtPole
             if nSlew <= 0 {
-                rtState.pointee.currentPole = tgtPole
-                rtState.pointee.poleStep = 0.0
-                rtState.pointee.poleSlewRemaining = 0
+                rtState.pointee.current_pole = tgtPole
+                rtState.pointee.pole_step = 0.0
+                rtState.pointee.pole_slew_remaining = 0
             } else {
-                rtState.pointee.poleSlewRemaining = nSlew
-                rtState.pointee.poleStep = (tgtPole - rtState.pointee.currentPole) / Float64(nSlew)
+                rtState.pointee.pole_slew_remaining = nSlew
+                rtState.pointee.pole_step = (tgtPole - rtState.pointee.current_pole) / Float64(nSlew)
             }
         }
 
-        if tgtHF != rtState.pointee.lastTargetHFGain {
-            rtState.pointee.lastTargetHFGain = tgtHF
+        if tgtHF != rtState.pointee.last_target_hf_gain {
+            rtState.pointee.last_target_hf_gain = tgtHF
             if nSlew <= 0 {
-                rtState.pointee.currentHFGain = tgtHF
-                rtState.pointee.hfGainStep = 0.0
-                rtState.pointee.hfSlewRemaining = 0
+                rtState.pointee.current_hf_gain = tgtHF
+                rtState.pointee.hf_gain_step = 0.0
+                rtState.pointee.hf_slew_remaining = 0
             } else {
-                rtState.pointee.hfSlewRemaining = nSlew
-                rtState.pointee.hfGainStep = (tgtHF - rtState.pointee.currentHFGain) / Float64(nSlew)
-            }
-        }
-    }
-
-    @inline(__always)
-    private func modulateAuxChunkRT(srcInterleaved: UnsafePointer<Float64>,
-                                    auxInterleaved: UnsafeMutablePointer<Float64>,
-                                    filterStates: UnsafeMutablePointer<Float64>,
-                                    gVec: UnsafeMutablePointer<Float64>,
-                                    pVec: UnsafeMutablePointer<Float64>,
-                                    hfVec: UnsafeMutablePointer<Float64>,
-                                    chunk: Int) {
-        let U = inputCount
-        let slewing = (rtState.pointee.gainSlewRemaining > 0)
-            || (rtState.pointee.poleSlewRemaining > 0)
-            || (rtState.pointee.hfSlewRemaining > 0)
-
-        if !slewing {
-            let g = rtState.pointee.currentGain
-            let p = rtState.pointee.currentPole
-            let oneMinusP = 1.0 - p
-            let hf = rtState.pointee.currentHFGain
-
-            for u in 0..<U {
-                var s = filterStates[u]
-                var srcPtr = srcInterleaved.advanced(by: u)
-                var dstPtr = auxInterleaved.advanced(by: u)
-                if p == 0.0 {
-                    for _ in 0..<chunk {
-                        let x = srcPtr.pointee
-                        s = x
-                        dstPtr.pointee = g * x
-                        srcPtr = srcPtr.advanced(by: U)
-                        dstPtr = dstPtr.advanced(by: U)
-                    }
-                } else if hf == 0.0 {
-                    for _ in 0..<chunk {
-                        let x = srcPtr.pointee
-                        s = (p * s).addingProduct(oneMinusP, x)
-                        dstPtr.pointee = g * s
-                        srcPtr = srcPtr.advanced(by: U)
-                        dstPtr = dstPtr.advanced(by: U)
-                    }
-                } else {
-                    for _ in 0..<chunk {
-                        let x = srcPtr.pointee
-                        s = (p * s).addingProduct(oneMinusP, x)
-                        dstPtr.pointee = g * s.addingProduct(hf, x - s)
-                        srcPtr = srcPtr.advanced(by: U)
-                        dstPtr = dstPtr.advanced(by: U)
-                    }
-                }
-                filterStates[u] = s
-            }
-        } else {
-            var curG = rtState.pointee.currentGain
-            let stepG = rtState.pointee.gainStep
-            let tgtG = rtState.pointee.lastTargetGain
-            var remG = rtState.pointee.gainSlewRemaining
-
-            var curP = rtState.pointee.currentPole
-            let stepP = rtState.pointee.poleStep
-            let tgtP = rtState.pointee.lastTargetPole
-            var remP = rtState.pointee.poleSlewRemaining
-
-            var curHF = rtState.pointee.currentHFGain
-            let stepHF = rtState.pointee.hfGainStep
-            let tgtHF = rtState.pointee.lastTargetHFGain
-            var remHF = rtState.pointee.hfSlewRemaining
-
-            for f in 0..<chunk {
-                if remG > 0 {
-                    remG -= 1
-                    curG = (remG == 0) ? tgtG : (curG + stepG)
-                }
-                if remP > 0 {
-                    remP -= 1
-                    curP = (remP == 0) ? tgtP : (curP + stepP)
-                }
-                if remHF > 0 {
-                    remHF -= 1
-                    curHF = (remHF == 0) ? tgtHF : (curHF + stepHF)
-                }
-                gVec[f] = curG
-                pVec[f] = curP
-                hfVec[f] = curHF
-            }
-
-            rtState.pointee.currentGain = curG
-            rtState.pointee.gainSlewRemaining = remG
-            rtState.pointee.currentPole = curP
-            rtState.pointee.poleSlewRemaining = remP
-            rtState.pointee.currentHFGain = curHF
-            rtState.pointee.hfSlewRemaining = remHF
-
-            for u in 0..<U {
-                var s = filterStates[u]
-                var srcPtr = srcInterleaved.advanced(by: u)
-                var dstPtr = auxInterleaved.advanced(by: u)
-                for f in 0..<chunk {
-                    let x = srcPtr.pointee
-                    let p = pVec[f]
-                    s = (p * s).addingProduct(1.0 - p, x)
-                    let hf = hfVec[f]
-                    let shaped = (hf == 0.0) ? s : s.addingProduct(hf, x - s)
-                    dstPtr.pointee = gVec[f] * shaped
-                    srcPtr = srcPtr.advanced(by: U)
-                    dstPtr = dstPtr.advanced(by: U)
-                }
-                filterStates[u] = s
+                rtState.pointee.hf_slew_remaining = nSlew
+                rtState.pointee.hf_gain_step = (tgtHF - rtState.pointee.current_hf_gain) / Float64(nSlew)
             }
         }
     }
@@ -656,13 +520,15 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
             let srcChunk = inputInterleaved.advanced(by: offset * U)
             let outSlice = outputPlanar.advanced(by: offset)
 
-            modulateAuxChunkRT(srcInterleaved: srcChunk,
-                               auxInterleaved: auxInterleaved,
-                               filterStates: filterStates,
-                               gVec: gVec,
-                               pVec: pVec,
-                               hfVec: hfVec,
-                               chunk: chunk)
+            ksp_mimo_dual_modulate_chunk(rtState,
+                                         srcChunk,
+                                         auxInterleaved,
+                                         filterStates,
+                                         gVec,
+                                         pVec,
+                                         hfVec,
+                                         Int32(U),
+                                         Int32(chunk))
 
             direct.process(inputInterleaved: srcChunk,
                            outputPlanar: outSlice,
@@ -706,22 +572,17 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         var offset = 0
         while offset < frames {
             let chunk = min(B, frames - offset)
-            for u in 0..<U {
-                let srcRow = inputPlanar.advanced(by: u * inputStride + offset)
-                var dstPtr = dirInterleaved.advanced(by: u)
-                for f in 0..<chunk {
-                    dstPtr.pointee = srcRow[f]
-                    dstPtr = dstPtr.advanced(by: U)
-                }
-            }
+            ksp_mimo_interleave_planar(inputPlanar, inputStride, offset, dirInterleaved, Int32(U), Int32(chunk))
 
-            modulateAuxChunkRT(srcInterleaved: dirInterleaved,
-                               auxInterleaved: auxInterleaved,
-                               filterStates: filterStates,
-                               gVec: gVec,
-                               pVec: pVec,
-                               hfVec: hfVec,
-                               chunk: chunk)
+            ksp_mimo_dual_modulate_chunk(rtState,
+                                         dirInterleaved,
+                                         auxInterleaved,
+                                         filterStates,
+                                         gVec,
+                                         pVec,
+                                         hfVec,
+                                         Int32(U),
+                                         Int32(chunk))
 
             let outSlice = outputPlanar.advanced(by: offset)
             direct.process(inputInterleaved: dirInterleaved,
@@ -751,20 +612,20 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         let tgtP = auxShelfPole
         let tgtHF = auxHighShelfGain
         let gen = snapGeneration.load(ordering: .acquiring)
-        rtState.pointee = RTModulationState(
-            currentGain: tgtG,
-            lastTargetGain: tgtG,
-            gainStep: 0.0,
-            gainSlewRemaining: 0,
-            currentPole: tgtP,
-            lastTargetPole: tgtP,
-            poleStep: 0.0,
-            poleSlewRemaining: 0,
-            currentHFGain: tgtHF,
-            lastTargetHFGain: tgtHF,
-            hfGainStep: 0.0,
-            hfSlewRemaining: 0,
-            seenSnapGen: gen
+        rtState.pointee = KSPDPMIMOModState(
+            current_gain: tgtG,
+            last_target_gain: tgtG,
+            gain_step: 0.0,
+            gain_slew_remaining: 0,
+            current_pole: tgtP,
+            last_target_pole: tgtP,
+            pole_step: 0.0,
+            pole_slew_remaining: 0,
+            current_hf_gain: tgtHF,
+            last_target_hf_gain: tgtHF,
+            hf_gain_step: 0.0,
+            hf_slew_remaining: 0,
+            seen_snap_gen: gen
         )
     }
 }
