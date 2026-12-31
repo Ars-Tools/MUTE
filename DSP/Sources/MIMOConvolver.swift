@@ -6,22 +6,10 @@
 //  Dual-Path Modulated MIMO Convolver (100% Lock-Free, Zero RT Allocations,
 //  Zero Swift Array Dynamic Exclusivity Checks).
 //
+import Auxiliary
 import Darwin
 import KSP
 import Synchronization
-
-@inline(__always)
-private func allocateAlignedFloat64(count: Int) -> UnsafeMutablePointer<Float64>? {
-    let safeCount = max(1, count)
-    let byteCount = safeCount * MemoryLayout<Float64>.stride
-    let alignedBytes = (byteCount + 31) & ~31
-    var raw: UnsafeMutableRawPointer? = nil
-    guard Darwin.posix_memalign(&raw, 32, alignedBytes) == 0, let valid = raw else {
-        return nil
-    }
-    Darwin.memset(valid, 0, alignedBytes)
-    return valid.assumingMemoryBound(to: Float64.self)
-}
 
 @inline(__always)
 private func isPowerOfTwo(_ value: Int) -> Bool {
@@ -45,7 +33,9 @@ public final class MIMOConvolver: @unchecked Sendable {
     public let maxFIRLength: Int
     public let crossfadeSamples: Int
 
-    private let handle: OpaquePointer
+    private let handleBox: Autorelease.Opaque
+    private let scratchMemory: Autorelease.Memory
+    private var handle: OpaquePointer { handleBox.pointer }
     private let planarScratch: UnsafeMutablePointer<Float64>
 
     /// Currently active FIR length in samples (`0` until at least one IR bank has been staged).
@@ -82,16 +72,14 @@ public final class MIMOConvolver: @unchecked Sendable {
                                                    Int32(xfade)) else {
             return nil
         }
-        guard let scratch = allocateAlignedFloat64(count: Self.partitionLength * inputCount) else {
-            ksp_mimo_convolver_destroy(conv)
-            return nil
-        }
+        let scratchMem = Autorelease.Memory(repeating: 0.0 as Float64, count: Self.partitionLength * inputCount, alignment: 64)
         self.inputCount = inputCount
         self.outputCount = outputCount
         self.maxFIRLength = maxFIRLength
         self.crossfadeSamples = xfade
-        self.handle = conv
-        self.planarScratch = scratch
+        self.handleBox = Autorelease.Opaque(pointer: conv) { ksp_mimo_convolver_destroy($0) }
+        self.scratchMemory = scratchMem
+        self.planarScratch = scratchMem.assumingMemoryBound(to: Float64.self)
     }
 
     /// Create a MIMO convolver and immediately stage an initial row-major `[inputCount * outputCount * firLength]`
@@ -128,11 +116,6 @@ public final class MIMOConvolver: @unchecked Sendable {
         guard stage(irs: irs, firLength: firLength) else {
             return nil
         }
-    }
-
-    deinit {
-        ksp_mimo_convolver_destroy(handle)
-        Darwin.free(planarScratch)
     }
 
     /// Non-RT thread: stage row-major `[inputCount * outputCount * firLength]` impulse responses
@@ -237,7 +220,7 @@ public final class MIMOConvolver: @unchecked Sendable {
 /// (`UnsafeMutablePointer`) created in `init` and freed in `deinit`, guaranteeing zero heap allocations,
 /// zero locks, and zero Swift `var` dynamic exclusivity checks on the real-time audio thread.
 public final class DualPathMIMOConvolver: @unchecked Sendable {
-    private struct RTModulationState {
+    private struct RTModulationState: BitwiseCopyable {
         var currentGain: Float64
         var lastTargetGain: Float64
         var gainStep: Float64
@@ -271,6 +254,8 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
     private let targetHFGainBits: Atomic<UInt64>
     private let snapGeneration: Atomic<UInt64>
 
+    private let stateMemory: Autorelease.Memory
+    private let bufferMemory: Autorelease.Memory
     private let rtState: UnsafeMutablePointer<RTModulationState>
     /// Raw C `Float64` buffer layout:
     /// - `[0 ..< U]`: per-input 1-pole filter state `s_u`
@@ -344,20 +329,12 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
 
         let B = MIMOConvolver.partitionLength
         let totalDoubles = inputCount + 2 * B * inputCount + 3 * B
-        guard let stateRaw = Darwin.calloc(1, MemoryLayout<RTModulationState>.stride) else {
-            return nil
-        }
-        guard let buf = allocateAlignedFloat64(count: totalDoubles) else {
-            Darwin.free(stateRaw)
-            return nil
-        }
 
         let initGain = auxGain.isFinite ? auxGain : 0.0
         let initPole = Self.clampPole(auxShelfPole)
         let initHF = auxHighShelfGain.isFinite ? max(0.0, auxHighShelfGain) : 0.0
 
-        let statePtr = stateRaw.assumingMemoryBound(to: RTModulationState.self)
-        statePtr.pointee = RTModulationState(
+        let initialModState = RTModulationState(
             currentGain: initGain,
             lastTargetGain: initGain,
             gainStep: 0.0,
@@ -372,6 +349,8 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
             hfSlewRemaining: 0,
             seenSnapGen: 0
         )
+        let stateMem = Autorelease.Memory(repeating: initialModState, count: 1, alignment: 64)
+        let bufMem = Autorelease.Memory(repeating: 0.0 as Float64, count: totalDoubles, alignment: 64)
 
         self.inputCount = inputCount
         self.outputCount = outputCount
@@ -383,8 +362,10 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         self.targetPoleBits = Atomic<UInt64>(initPole.bitPattern)
         self.targetHFGainBits = Atomic<UInt64>(initHF.bitPattern)
         self.snapGeneration = Atomic<UInt64>(0)
-        self.rtState = statePtr
-        self.rtBuffer = buf
+        self.stateMemory = stateMem
+        self.bufferMemory = bufMem
+        self.rtState = stateMem.assumingMemoryBound(to: RTModulationState.self)
+        self.rtBuffer = bufMem.assumingMemoryBound(to: Float64.self)
     }
 
     /// Convenience initializer staging initial `directIRs` and `auxiliaryIRs` (`[inputCount * outputCount * firLength]`).
@@ -437,11 +418,6 @@ public final class DualPathMIMOConvolver: @unchecked Sendable {
         guard stage(directIRs: directIRs, auxiliaryIRs: auxiliaryIRs, firLength: firLength) else {
             return nil
         }
-    }
-
-    deinit {
-        Darwin.free(rtState)
-        Darwin.free(rtBuffer)
     }
 
     /// Lock-free update of auxiliary modulation parameters.

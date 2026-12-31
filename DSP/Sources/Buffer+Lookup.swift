@@ -92,6 +92,10 @@ extension Buffer {
 				}
 			} else {
 				let posBytes = align64(capacity * MemoryLayout<Element>.stride)
+				let p = Int64(ring.period)
+				let pf = Float64(ring.period)
+				let invP = 1.0 / pf
+				let incPhase = Element(invP)
 				return Kernel(
 					count: chCount,
 					sampleRate: sampleRate,
@@ -103,11 +107,12 @@ extension Buffer {
 					let n = ctx.frameCount
 					guard n > 0 else { return }
 					let posPtr = ws.assumingMemoryBound(to: Element.self)
-					let startPos = Float64(ctx.sampleTime) - exactLag
-					Element.Ramp(initial: Element(startPos), increment: 1, result: posPtr, inc: 1, length: n)
-					ring.lookupLinear(
-						samplePositions: UnsafePointer(posPtr),
-						positionChannelStride: 0,
+					var wrappedStart = (Float64(ctx.sampleTime % p) - exactLag).truncatingRemainder(dividingBy: pf)
+					if wrappedStart < 0 { wrappedStart += pf }
+					Element.Ramp(initial: Element(wrappedStart * invP), increment: incPhase, result: posPtr, inc: 1, length: n)
+					ring.lookupPhase01(
+						phase01: UnsafePointer(posPtr),
+						phaseChannelStride: 0,
 						into: out,
 						frameCount: n
 					)
@@ -146,7 +151,10 @@ extension Buffer {
 			let outCh = try strictBroadcast(lhs: srcCh, rhs: delayKernel.count)
 			let delayCh = delayKernel.count
 			let scratchBytes = align64((delayCh + 1) * capacity * MemoryLayout<Element>.stride)
-			let srElem = Element(sampleRate)
+			let p = Int64(ring.period)
+			let invP = 1.0 / Float64(ring.period)
+			let incPhase = Element(invP)
+			let negSRDivP = Element(-sampleRate * invP)
 
 			return Kernel(
 				count: outCh,
@@ -167,16 +175,18 @@ extension Buffer {
 				)
 				let rampPtr = ws.assumingMemoryBound(to: Element.self).advanced(by: delayCh * n)
 				delayKernel.render(ctx.advancingWorkspace(by: scratchBytes), delayBuf)
-				Element.Ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, result: rampPtr, inc: 1, length: n)
+				let tMod = ctx.sampleTime % p
+				let startPhase = Float64(tMod >= 0 ? tMod : tMod + p) * invP
+				Element.Ramp(initial: Element(startPhase), increment: incPhase, result: rampPtr, inc: 1, length: n)
 
 				for ch in 0..<delayCh {
 					let dp = delayBuf.channelPointer(ch)
-					Element.FMA(x: UnsafePointer(dp), inc: 1, scalarY: -srElem, z: UnsafePointer(rampPtr), inc: 1, w: dp, inc: 1, length: n)
+					Element.FMA(x: UnsafePointer(dp), inc: 1, scalarY: negSRDivP, z: UnsafePointer(rampPtr), inc: 1, w: dp, inc: 1, length: n)
 				}
 				let posStride = (delayCh == 1 && outCh > 1) ? 0 : n
-				ring.lookupLinear(
-					samplePositions: UnsafePointer(delayBuf.channelPointer(0)),
-					positionChannelStride: posStride,
+				ring.lookupPhase01(
+					phase01: UnsafePointer(delayBuf.channelPointer(0)),
+					phaseChannelStride: posStride,
 					into: out,
 					frameCount: n
 				)
@@ -218,7 +228,7 @@ extension Buffer {
 			let outCh = try strictBroadcast(lhs: srcCh, rhs: elapseKernel.count)
 			let elCh = elapseKernel.count
 			let scratchBytes = align64(elCh * capacity * MemoryLayout<Element>.stride)
-			let srElem = Element(sampleRate)
+			let srDivP = Element(sampleRate / Float64(ring.period))
 
 			return Kernel(
 				count: outCh,
@@ -234,12 +244,12 @@ extension Buffer {
 				elapseKernel.render(ctx.advancingWorkspace(by: scratchBytes), elBuf)
 				for ch in 0..<elCh {
 					let p = elBuf.channelPointer(ch)
-					Element.Scale(x: UnsafePointer(p), inc: 1, y: srElem, z: p, inc: 1, length: n)
+					Element.Scale(x: UnsafePointer(p), inc: 1, y: srDivP, z: p, inc: 1, length: n)
 				}
 				let posStride = (elCh == 1 && outCh > 1) ? 0 : n
-				ring.lookupLinear(
-					samplePositions: UnsafePointer(elBuf.channelPointer(0)),
-					positionChannelStride: posStride,
+				ring.lookupPhase01(
+					phase01: UnsafePointer(elBuf.channelPointer(0)),
+					phaseChannelStride: posStride,
 					into: out,
 					frameCount: n
 				)
@@ -281,7 +291,6 @@ extension Buffer {
 			let outCh = try strictBroadcast(lhs: srcCh, rhs: phasorKernel.count)
 			let phCh = phasorKernel.count
 			let scratchBytes = align64(phCh * capacity * MemoryLayout<Element>.stride)
-			let periodScale = Element(Float64(ring.period))
 
 			return Kernel(
 				count: outCh,
@@ -295,14 +304,10 @@ extension Buffer {
 				guard n > 0 else { return }
 				let phBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: phCh, frameCount: n, stride: n)
 				phasorKernel.render(ctx.advancingWorkspace(by: scratchBytes), phBuf)
-				for ch in 0..<phCh {
-					let p = phBuf.channelPointer(ch)
-					Element.Scale(x: UnsafePointer(p), inc: 1, y: periodScale, z: p, inc: 1, length: n)
-				}
 				let posStride = (phCh == 1 && outCh > 1) ? 0 : n
-				ring.lookupLinear(
-					samplePositions: UnsafePointer(phBuf.channelPointer(0)),
-					positionChannelStride: posStride,
+				ring.lookupPhase01(
+					phase01: UnsafePointer(phBuf.channelPointer(0)),
+					phaseChannelStride: posStride,
 					into: out,
 					frameCount: n
 				)

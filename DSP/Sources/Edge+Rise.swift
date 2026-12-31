@@ -12,19 +12,17 @@ import Signal
 extension Edge {
 	@usableFromInline
 	final class BoolChannelState: @unchecked Sendable {
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let flags: UnsafeMutablePointer<Bool>
 		@usableFromInline let count: Int
 
 		@usableFromInline
 		init(count: Int, initial: Bool) {
+			let n = max(1, count)
+			let mem = Autorelease.Memory(repeating: initial, count: n)
+			self.memory = mem
+			self.flags = mem.assumingMemoryBound(to: Bool.self)
 			self.count = count
-			let ptr = UnsafeMutablePointer<Bool>.allocate(capacity: max(1, count))
-			ptr.initialize(repeating: initial, count: max(1, count))
-			self.flags = ptr
-		}
-
-		deinit {
-			flags.deallocate()
 		}
 
 		@inlinable

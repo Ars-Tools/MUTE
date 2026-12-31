@@ -12,7 +12,7 @@ import Signal
 extension DSP.Filter {
 	public enum Duffing {
 		@usableFromInline
-		struct SectionBA {
+		struct SectionBA: BitwiseCopyable, Sendable {
 			@usableFromInline var b: SIMD3<Float64>
 			@usableFromInline var a: SIMD3<Float64>
 			@usableFromInline init(b: SIMD3<Float64>, a: SIMD3<Float64>) {

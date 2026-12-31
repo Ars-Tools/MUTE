@@ -3,6 +3,7 @@
 //  MUTE.DSP — Late-Bound Graph Anchor (`Placeholder<Element>`) & Host Input Bus Reader (`Input<Element>`)
 //
 
+import Auxiliary
 import Foundation
 import Synchronization
 
@@ -43,7 +44,7 @@ public final class Placeholder<Element: DSPScalar>: Stream, _GraphAnchorNode, _G
 
 	/// Explicit weak-reference tap view onto `self`.
 	public var tap: Tap {
-		Tap(ref: .weak(WeakBox(self)), count: count)
+		Tap(ref: .weak(.some(self)), count: count)
 	}
 
 	public struct Tap: Stream, _GraphRewrite, Sendable {
@@ -70,7 +71,7 @@ public final class Placeholder<Element: DSPScalar>: Stream, _GraphAnchorNode, _G
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			guard let obj = ref.object else { return self }
 			if ids.contains(obj._anchorID) {
-				return Self(ref: .weak(WeakBox(obj)), count: count)
+				return Self(ref: .weak(.some(obj)), count: count)
 			}
 			return self
 		}

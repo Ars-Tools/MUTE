@@ -1,21 +1,21 @@
 //
 //  Waveshape+Special.swift
-//  MUTE.DSP — Bessel, Error & Gamma Special-Function Waveshapers (`He` & `Kr`)
+//  MUTE.DSP — Bessel, Error & Gamma Special-Function Waveshapers (`He` & `Kr`, Delegated to `MUSE.AltVec`)
 //
 
-import Darwin
 import Foundation
 import Signal
 
 public enum SpecialWaveshapers {
-	public enum J0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j0(x[i].float64)) } } }
-	public enum J1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j1(x[i].float64)) } } }
-	public enum Y0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y0(x[i].float64)) } } }
-	public enum Y1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y1(x[i].float64)) } } }
-	public enum ErfOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erf(x[i].float64)) } } }
-	public enum ErfcOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erfc(x[i].float64)) } } }
-	public enum GammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.tgamma(x[i].float64)) } } }
-	public enum LGammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.lgamma(x[i].float64)) } } }
+	public enum J0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.j0(x, 1, y, 1, count) } }
+	public enum J1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.j1(x, 1, y, 1, count) } }
+	public enum Y0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.y0(x, 1, y, 1, count) } }
+	public enum Y1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.y1(x, 1, y, 1, count) } }
+	public enum I0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.besselI0(x, 1, y, 1, count) } }
+	public enum ErfOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.erf(x, 1, y, 1, count) } }
+	public enum ErfcOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.erfc(x, 1, y, 1, count) } }
+	public enum GammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.tgamma(x, 1, y, 1, count) } }
+	public enum LGammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.lgamma(x, 1, y, 1, count) } }
 
 	public struct BesselOrderKr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
 		public typealias Element = Source.Element
@@ -48,17 +48,18 @@ public enum SpecialWaveshapers {
 			let xc = xk.count
 			let oc = orderCount
 			let outCh = try strictBroadcast(lhs: xc, rhs: oc)
-			let box = TripleBufferMailbox<Int32>(count: oc, repeating: 0)
+			let box = TripleBufferMailbox<Int32>(repeating: 0, count: oc)
 			let bag = SubscriptionBag()
 			let ext = extract
 			bag.insert(order.subscribe { [box] raw in
 				let (idx, n) = ext(raw)
-				box.writeElement(at: idx, value: n)
+				box.writeElement(at: idx, n)
 			})
 			let isY = secondKind
 
 			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				if xc == outCh {
 					xk.render(ctx, out)
 				} else {
@@ -69,11 +70,12 @@ public enum SpecialWaveshapers {
 				withExtendedLifetime(bag) {
 					let ordPtr = box.readPointer()
 					for ch in 0..<outCh {
-						let ord = ordPtr[oc == 1 ? 0 : ch]
+						let ord = Int(ordPtr[oc == 1 ? 0 : ch])
 						let p = out.channelPointer(ch)
-						for i in 0..<n {
-							let x = p[i].float64
-							p[i] = Element(isY ? Darwin.yn(ord, x) : Darwin.jn(ord, x))
+						if isY {
+							Element.yn(ord, UnsafePointer(p), 1, p, 1, n)
+						} else {
+							Element.jn(ord, UnsafePointer(p), 1, p, 1, n)
 						}
 					}
 				}
@@ -94,6 +96,7 @@ public enum SpecialWaveshapers {
 @inlinable public func j₁<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.J1Op<S.Element>, S> { UnaryOp.He(operand: stream) }
 @inlinable public func y₀<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.Y0Op<S.Element>, S> { UnaryOp.He(operand: stream) }
 @inlinable public func y₁<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.Y1Op<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func i₀<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.I0Op<S.Element>, S> { UnaryOp.He(operand: stream) }
 @inlinable public func erf<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.ErfOp<S.Element>, S> { UnaryOp.He(operand: stream) }
 @inlinable public func erfc<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.ErfcOp<S.Element>, S> { UnaryOp.He(operand: stream) }
 @inlinable public func Γ<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.GammaOp<S.Element>, S> { UnaryOp.He(operand: stream) }

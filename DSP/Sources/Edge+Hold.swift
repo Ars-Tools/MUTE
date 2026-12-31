@@ -11,24 +11,22 @@ import Signal
 public enum Edge {
 	@usableFromInline
 	final class HoldState<Element: DSPScalar>: @unchecked Sendable {
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let held: UnsafeMutablePointer<Element>
 		@usableFromInline let count: Int
 
 		@usableFromInline
 		init(count: Int) {
+			let n = max(1, count)
+			let mem = Autorelease.Memory(repeating: Element.zero, count: n)
+			self.memory = mem
+			self.held = mem.assumingMemoryBound(to: Element.self)
 			self.count = count
-			let ptr = UnsafeMutablePointer<Element>.allocate(capacity: max(1, count))
-			ptr.initialize(repeating: .zero, count: max(1, count))
-			self.held = ptr
-		}
-
-		deinit {
-			held.deallocate()
 		}
 
 		@inlinable
 		func reset() {
-			Element.Zero(x: held, inc: 1, length: count)
+			Element.Zero(x: held, inc: 1, length: max(1, count))
 		}
 	}
 

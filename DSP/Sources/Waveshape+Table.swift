@@ -1,6 +1,6 @@
 //
 //  Waveshape+Table.swift
-//  MUTE.DSP — Periodic Wavetable Shaper (`Wavetable.Kr` & `Wavetable.Ar`)
+//  MUTE.DSP — Periodic Wavetable Shaper (`Wavetable.Kr` & `Wavetable.Ar`, `MUSE.AltVec.LookupPeriodicLinear`)
 //
 
 import Foundation
@@ -34,35 +34,46 @@ public enum Wavetable {
 			let xk = try source(sampleRate: sampleRate, capacity: capacity)
 			let chCount = xk.count
 			let tLen = tableSize
-			let box = TripleBufferMailbox<Element>(count: tLen, repeating: .zero)
+			let box = TripleBufferMailbox<Element>(repeating: .zero, count: tLen)
 			let bag = SubscriptionBag()
 			let ext = extract
 			bag.insert(table.subscribe { [box] raw in
 				let vals = ext(raw)
-				box.writeBatch { staging in
+				box.write { staging in
 					for i in 0..<tLen {
 						staging[i] = (i < vals.count) ? Element(vals[i]) : .zero
 					}
 				}
 			})
-			let scale = Float64(tLen)
 
-			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
-				xk.render(ctx, out)
+			let scratchBytes = align64(capacity * MemoryLayout<Element>.stride)
+
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + xk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
+				xk.render(ctx.advancingWorkspace(by: scratchBytes), out)
+				let phTmp = ws.assumingMemoryBound(to: Element.self)
+
 				withExtendedLifetime(bag) {
 					let tbl = box.readPointer()
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
-						for i in 0..<n {
-							var pos = (p[i].float64 * scale).truncatingRemainder(dividingBy: scale)
-							if pos < 0 { pos += scale }
-							let fl = pos.rounded(.down)
-							let frac = Element(pos - fl)
-							let i0 = Int(fl) % tLen
-							let i1 = (i0 + 1 == tLen) ? 0 : (i0 + 1)
-							p[i] = tbl[i0] + frac * (tbl[i1] - tbl[i0])
-						}
+						Element.Copy(x: UnsafePointer(p), inc: 1, y: phTmp, inc: 1, length: n)
+						Element.LookupPeriodicLinear(
+							table: tbl,
+							tableLength: tLen,
+							phase01: UnsafePointer(phTmp),
+							inc: 1,
+							result: p,
+							inc: 1,
+							length: n
+						)
 					}
 				}
 			}

@@ -25,20 +25,17 @@ extension Filter {
 
 		@usableFromInline
 		final class BiquadStateBank: @unchecked Sendable {
+			@usableFromInline let memory: Autorelease.Memory
 			@usableFromInline let states: UnsafeMutablePointer<SIMD2<Float64>>
 			@usableFromInline let totalSections: Int
 
 			@usableFromInline
 			init(channels: Int, stages: Int) {
 				let total = max(1, channels * max(1, stages))
-				let ptr = UnsafeMutablePointer<SIMD2<Float64>>.allocate(capacity: total)
-				ptr.initialize(repeating: .zero, count: total)
-				self.states = ptr
+				let mem = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: total)
+				self.memory = mem
+				self.states = mem.assumingMemoryBound(to: SIMD2<Float64>.self)
 				self.totalSections = total
-			}
-
-			deinit {
-				states.deallocate()
 			}
 
 			@inlinable

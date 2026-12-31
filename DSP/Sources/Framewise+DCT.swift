@@ -1,26 +1,38 @@
 //
 //  Framewise+DCT.swift
-//  MUTE.DSP — Windowed Overlap-Add DCT Frame Processor (`Framewise.DCT.Ne`)
+//  MUTE.DSP — Windowed Overlap-Add DCT Frame Processor (`Framewise.DCT.Ne`, `MUCE.Auxiliary.Autorelease`)
 //
 
 @preconcurrency import Accelerate
+import Auxiliary
 import CoreMedia
 import Foundation
 import Numerics
 
 extension Framewise {
 	public enum DCT {
+		@inline(__always)
+		private static func cType(for type: vDSP.DCTTransformType) -> vDSP_DCT_Type {
+			switch type {
+			case .II: return .II
+			case .III: return .III
+			case .IV: return .IV
+			@unknown default: return .II
+			}
+		}
+
 		private final class Views: @unchecked Sendable {
-			let slab: MemorySlab
+			let memory: Autorelease.Memory
 			let f32Mem: UnsafeMutablePointer<Float32>
-			var inFrames: [UnsafeMutableBufferPointer<Float32>]
+			let inFrames: [UnsafeMutableBufferPointer<Float32>]
 			var outFrames: [UnsafeMutableBufferPointer<Float32>]
-			init(slab: MemorySlab, inCh: Int, outCh: Int, frame: Int) {
-				self.slab = slab
-				let mem = slab.pointer.assumingMemoryBound(to: Float32.self)
-				self.f32Mem = mem
-				self.inFrames = (0..<inCh).map { UnsafeMutableBufferPointer(start: mem.advanced(by: $0 * frame), count: frame) }
-				self.outFrames = (0..<outCh).map { UnsafeMutableBufferPointer(start: mem.advanced(by: (inCh + $0) * frame), count: frame) }
+			init(inCh: Int, outCh: Int, frame: Int) {
+				let mem = Autorelease.Memory(repeating: Float32.zero, count: max(1, (inCh + outCh) * frame))
+				let ptr = mem.assumingMemoryBound(to: Float32.self)
+				self.memory = mem
+				self.f32Mem = ptr
+				self.inFrames = (0..<inCh).map { UnsafeMutableBufferPointer(start: ptr.advanced(by: $0 * frame), count: frame) }
+				self.outFrames = (0..<outCh).map { UnsafeMutableBufferPointer(start: ptr.advanced(by: (inCh + $0) * frame), count: frame) }
 			}
 		}
 
@@ -72,18 +84,20 @@ extension Framewise {
 					(4...20).lazy.map { f * (1 << $0) }.first { minLen <= $0 }
 				}.min() ?? minLen
 
-				guard let fwdDCT = vDSP.DCT(count: frame, transformType: forward),
-					  let invDCT = vDSP.DCT(count: frame, transformType: inverse) else {
-					throw DSPError.allocationFailed("vDSP.DCT(\(frame))")
+				guard let rawFwd = vDSP_DCT_CreateSetup(nil, vDSP_Length(frame), DCT.cType(for: forward)),
+					  let rawInv = vDSP_DCT_CreateSetup(nil, vDSP_Length(frame), DCT.cType(for: inverse)) else {
+					throw DSPError.allocationFailed("vDSP_DCT_CreateSetup(\(frame))")
 				}
+				let fwdSetup = Autorelease.Opaque(pointer: rawFwd) { vDSP_DFT_DestroySetup($0) }
+				let invSetup = Autorelease.Opaque(pointer: rawInv) { vDSP_DFT_DestroySetup($0) }
+
 				let normScale = Float32(scale / Float64(frame))
 				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
 				let worker = try value(interval, frame)
 
 				let period = capacity + frame * 2
 				let olaBuffer = Buffer(stream: outCh + inCh, period: period)
-				let dctSlab = try MemorySlab(byteCount: (inCh + outCh) * frame * MemoryLayout<Float32>.stride, backing: .heap)
-				let views = Views(slab: dctSlab, inCh: inCh, outCh: outCh, frame: frame)
+				let views = Views(inCh: inCh, outCh: outCh, frame: frame)
 				let inElemBytes = align64(inCh * capacity * MemoryLayout<Element>.stride)
 
 				return Kernel(
@@ -116,15 +130,17 @@ extension Framewise {
 						Float32.Zero(x: views.f32Mem, inc: 1, length: (inCh + outCh) * frame)
 						for ch in 0..<inCh {
 							let dst = views.inFrames[ch]
-							for k in 0..<winLen { dst[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k]) }
-							fwdDCT.transform(dst, result: &views.inFrames[ch])
+							guard let ptr = dst.baseAddress else { continue }
+							for k in 0..<winLen { ptr[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k]) }
+							vDSP_DCT_Execute(fwdSetup.pointer, UnsafePointer(ptr), ptr)
 						}
 						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inFrames, &views.outFrames)
 						for ch in 0..<outCh {
-							invDCT.transform(views.outFrames[ch], result: &views.outFrames[ch])
-							let src = views.outFrames[ch]
+							let dst = views.outFrames[ch]
+							guard let ptr = dst.baseAddress else { continue }
+							vDSP_DCT_Execute(invSetup.pointer, UnsafePointer(ptr), ptr)
 							for k in 0..<winLen {
-								ob[ch * period + ((off + k) % period)] += Float64(src[k] * normScale) * win[k]
+								ob[ch * period + ((off + k) % period)] += Float64(ptr[k] * normScale) * win[k]
 							}
 						}
 					}

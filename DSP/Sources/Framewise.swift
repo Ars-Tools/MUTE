@@ -7,8 +7,6 @@ import Accelerate
 import CoreMedia
 import Foundation
 import Numerics
-import func KSP.i0
-import func KSP.vvi0
 
 public enum Framewise {
 	public enum Window: Sendable {
@@ -54,18 +52,22 @@ extension Framewise.Window {
 			let n = max(1, duration.samples(for: T₀))
 			if n == 1 { return [1.0] }
 			return [Float64](unsafeUninitializedCapacity: n) { buf, count in
+				guard let memory = buf.baseAddress else { count = 0; return }
 				let half = n / 2 + 1
-				vDSP.formRamp(withInitialValue: 0, increment: 1, result: &buf[..<half])
+				Float64.Ramp(initial: 0.0, increment: 1.0, result: memory, inc: 1, length: half)
 				if half < n {
-					vDSP.formRamp(withInitialValue: Float64((n + 1) / 2 - 1), increment: -1, result: &buf[half...])
+					Float64.Ramp(initial: Float64((n + 1) / 2 - 1), increment: -1.0, result: memory.advanced(by: half), inc: 1, length: n - half)
 				}
-				vDSP.divide(buf, Float64(max(1, n / 2)), result: &buf)
+				Float64.Scale(x: UnsafePointer(memory), inc: 1, y: 1.0 / Float64(max(1, n / 2)), z: memory, inc: 1, length: n)
 				count = n
 			}
 		case .jonathan(let duration):
 			let n = max(1, duration.samples(for: T₀))
 			var w = vDSP.window(ofType: Float64.self, usingSequence: .hanningDenormalized, count: n, isHalfWindow: false)
-			vForce.sqrt(w, result: &w)
+			w.withUnsafeMutableBufferPointer { buf in
+				guard let p = buf.baseAddress else { return }
+				Float64.sqrt(UnsafePointer(p), 1, p, 1, n)
+			}
 			return w
 		case .hanning(let duration):
 			return vDSP.window(ofType: Float64.self, usingSequence: .hanningDenormalized, count: max(1, duration.samples(for: T₀)), isHalfWindow: false)
@@ -78,14 +80,16 @@ extension Framewise.Window {
 			if n == 1 { return [1.0] }
 			return [Float64](unsafeUninitializedCapacity: n) { buf, count in
 				guard let memory = buf.baseAddress else { count = 0; return }
-				vDSP.formRamp(withInitialValue: -1.0, increment: 2.0 / Float64(max(1, n - 1)), result: &buf)
-				vDSP.square(buf, result: &buf)
-				vDSP.add(multiplication: (buf, -1.0), 1.0, result: &buf)
-				for i in 0..<n { if buf[i] < 0 { buf[i] = 0 } }
-				vForce.sqrt(buf, result: &buf)
-				vDSP.multiply(alpha * .pi, buf, result: &buf)
-				vvi0(memory, memory, n)
-				vDSP.divide(buf, i0(alpha * .pi), result: &buf)
+				Float64.Ramp(initial: -1.0, increment: 2.0 / Float64(n - 1), result: memory, inc: 1, length: n)
+				Float64.Mul(x: UnsafePointer(memory), inc: 1, y: UnsafePointer(memory), inc: 1, z: memory, inc: 1, length: n)
+				Float64.FMA(x: UnsafePointer(memory), inc: 1, scalarY: -1.0, scalarZ: 1.0, w: memory, inc: 1, length: n)
+				Float64.Clip(x: UnsafePointer(memory), inc: 1, low: 0.0, high: .greatestFiniteMagnitude, z: memory, inc: 1, length: n)
+				Float64.sqrt(UnsafePointer(memory), 1, memory, 1, n)
+				let beta = alpha * .pi
+				Float64.Scale(x: UnsafePointer(memory), inc: 1, y: beta, z: memory, inc: 1, length: n)
+				Float64.besselI0(UnsafePointer(memory), 1, memory, 1, n)
+				let invDen = 1.0 / max(1e-12, Float64.besselI0(beta))
+				Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invDen, z: memory, inc: 1, length: n)
 				count = n
 			}
 		case .gauss(let length, let factor):

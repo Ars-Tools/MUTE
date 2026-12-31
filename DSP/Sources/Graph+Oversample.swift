@@ -3,11 +3,9 @@
 //  MUTE.DSP — Integer-Factor Polyphase Anti-Aliased Oversampling (`Oversample.Ne`)
 //
 
-import Accelerate
+import Auxiliary
 import Darwin
 import Foundation
-import func KSP.i0
-import func KSP.vvi0
 
 public enum Oversample {
 	public enum SmoothWindow: Sendable, Hashable {
@@ -30,42 +28,48 @@ public enum Oversample {
 				return [Float64](repeating: 1.0 / Float64(n), count: n)
 			case .kaiser(let length, let factor):
 				let n = max(1, length)
+				if n == 1 { return [1.0] }
 				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
 					guard let memory = buf.baseAddress else { count = 0; return }
-					vDSP.formRamp(withInitialValue: -1.0, increment: 2.0 / Float64(max(1, n - 1)), result: &buf)
-					vDSP.square(buf, result: &buf)
-					vDSP.add(multiplication: (buf, -1.0), 1.0, result: &buf)
-					for i in 0..<n { if buf[i] < 0 { buf[i] = 0 } }
-					vForce.sqrt(buf, result: &buf)
-					vDSP.multiply(factor * .pi, buf, result: &buf)
-					vvi0(memory, memory, n)
-					vDSP.divide(buf, i0(factor * .pi), result: &buf)
-					let sum = max(1e-12, vDSP.sum(buf))
-					vDSP.divide(buf, sum, result: &buf)
+					Float64.Ramp(initial: -1.0, increment: 2.0 / Float64(n - 1), result: memory, inc: 1, length: n)
+					Float64.Mul(x: UnsafePointer(memory), inc: 1, y: UnsafePointer(memory), inc: 1, z: memory, inc: 1, length: n)
+					Float64.FMA(x: UnsafePointer(memory), inc: 1, scalarY: -1.0, scalarZ: 1.0, w: memory, inc: 1, length: n)
+					Float64.Clip(x: UnsafePointer(memory), inc: 1, low: 0.0, high: .greatestFiniteMagnitude, z: memory, inc: 1, length: n)
+					Float64.sqrt(UnsafePointer(memory), 1, memory, 1, n)
+					let beta = factor * .pi
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: beta, z: memory, inc: 1, length: n)
+					Float64.besselI0(UnsafePointer(memory), 1, memory, 1, n)
+					let invDen = 1.0 / max(1e-12, Float64.besselI0(beta))
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invDen, z: memory, inc: 1, length: n)
+					let invSum = 1.0 / max(1e-12, Float64.Sum(x: UnsafePointer(memory), inc: 1, length: n))
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invSum, z: memory, inc: 1, length: n)
 					count = n
 				}
 			case .gauss(let length, let factor):
 				let n = max(1, length)
 				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
-					vDSP.formRamp(withInitialValue: Float64(-n / 2), increment: 1.0, result: &buf)
-					vDSP.square(buf, result: &buf)
-					vDSP.multiply(-.pi * (factor * factor) / Float64(n), buf, result: &buf)
-					vForce.exp(buf, result: &buf)
-					let sum = max(1e-12, vDSP.sum(buf))
-					vDSP.divide(buf, sum, result: &buf)
+					guard let memory = buf.baseAddress else { count = 0; return }
+					Float64.Ramp(initial: Float64(-n / 2), increment: 1.0, result: memory, inc: 1, length: n)
+					Float64.Mul(x: UnsafePointer(memory), inc: 1, y: UnsafePointer(memory), inc: 1, z: memory, inc: 1, length: n)
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: -.pi * (factor * factor) / Float64(n), z: memory, inc: 1, length: n)
+					Float64.exp(UnsafePointer(memory), 1, memory, 1, n)
+					let invSum = 1.0 / max(1e-12, Float64.Sum(x: UnsafePointer(memory), inc: 1, length: n))
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invSum, z: memory, inc: 1, length: n)
 					count = n
 				}
 			case .sinc(let length, let factor):
 				let n = max(1, length)
-				var w = [Float64](repeating: 0.0, count: n)
-				let mid = Float64(n - 1) * 0.5
-				for i in 0..<n {
-					let x = (Float64(i) - mid) * factor * .pi
-					w[i] = (Swift.abs(x) < 1e-12) ? 1.0 : (Darwin.sin(x) / x)
+				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
+					guard let memory = buf.baseAddress else { count = 0; return }
+					let mid = Float64(n - 1) * 0.5
+					for i in 0..<n {
+						let u = (Float64(i) - mid) * factor
+						memory[i] = (Swift.abs(u) < 1e-12) ? 1.0 : (__sinpi(u) / (.pi * u))
+					}
+					let invSum = 1.0 / max(1e-12, Float64.Sum(x: UnsafePointer(memory), inc: 1, length: n))
+					Float64.Scale(x: UnsafePointer(memory), inc: 1, y: invSum, z: memory, inc: 1, length: n)
+					count = n
 				}
-				let sum = max(1e-12, vDSP.sum(w))
-				vDSP.divide(w, sum, result: &w)
-				return w
 			case .raw(let k):
 				return k.isEmpty ? [1.0] : k
 			}
@@ -74,22 +78,19 @@ public enum Oversample {
 
 	@usableFromInline
 	final class OverlapHistory<Element: DSPScalar>: @unchecked Sendable {
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let history: UnsafeMutablePointer<Element>
 		@usableFromInline let channels: Int
 		@usableFromInline let overlap: Int
 
 		@usableFromInline
 		init(channels: Int, overlap: Int) {
+			let total = max(1, channels * max(1, overlap))
+			let mem = Autorelease.Memory(repeating: Element.zero, count: total)
+			self.memory = mem
+			self.history = mem.assumingMemoryBound(to: Element.self)
 			self.channels = channels
 			self.overlap = overlap
-			let total = max(1, channels * max(1, overlap))
-			let ptr = UnsafeMutablePointer<Element>.allocate(capacity: total)
-			ptr.initialize(repeating: .zero, count: total)
-			self.history = ptr
-		}
-
-		deinit {
-			history.deallocate()
 		}
 
 		@inlinable

@@ -11,24 +11,22 @@ import simd
 public enum Phasor {
 	@usableFromInline
 	final class PhaseAccumulator: @unchecked Sendable {
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let phases: UnsafeMutablePointer<Float64>
 		@usableFromInline let count: Int
 
 		@usableFromInline
 		init(count: Int) {
+			let n = max(1, count)
+			let mem = Autorelease.Memory(repeating: 0.0 as Float64, count: n)
+			self.memory = mem
+			self.phases = mem.assumingMemoryBound(to: Float64.self)
 			self.count = count
-			let ptr = UnsafeMutablePointer<Float64>.allocate(capacity: max(1, count))
-			ptr.initialize(repeating: 0.0, count: max(1, count))
-			self.phases = ptr
-		}
-
-		deinit {
-			phases.deallocate()
 		}
 
 		@inlinable
 		func reset() {
-			for i in 0..<count { phases[i] = 0.0 }
+			Float64.Zero(x: phases, inc: 1, length: max(1, count))
 		}
 	}
 

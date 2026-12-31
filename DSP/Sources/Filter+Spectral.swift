@@ -4,6 +4,7 @@
 //
 
 import Accelerate
+import Auxiliary
 import Darwin
 import Foundation
 import Numerics
@@ -11,22 +12,11 @@ import Signal
 
 public enum SpectralFilter {
 	@usableFromInline
-	final class FFTSetupBox: @unchecked Sendable {
-		@usableFromInline let setup: FFTSetupD
-		@usableFromInline let log2n: vDSP_Length
-		@usableFromInline let frame: Int
-
-		@usableFromInline
-		init?(log2n: Int) {
-			guard let s = vDSP_create_fftsetupD(vDSP_Length(log2n), FFTRadix(kFFTRadix2)) else { return nil }
-			self.setup = s
-			self.log2n = vDSP_Length(log2n)
-			self.frame = 1 << log2n
+	static func makeFFTSetup(log2n: Int) throws -> Autorelease.Opaque {
+		guard let setup = vDSP_create_fftsetupD(vDSP_Length(log2n), FFTRadix(kFFTRadix2)) else {
+			throw DSPError.allocationFailed("vDSP_create_fftsetupD(\(log2n))")
 		}
-
-		deinit {
-			vDSP_destroy_fftsetupD(setup)
-		}
+		return Autorelease.Opaque(pointer: setup) { vDSP_destroy_fftsetupD($0) }
 	}
 
 	public struct Kr<Source: Stream, Spectrum: AccelerateBuffer & Collection & Sendable, Updates: Signal>: Stream, _GraphRewrite
@@ -56,10 +46,9 @@ public enum SpectralFilter {
 			let overlap = max(0, fc - 1)
 			let minLen = max(4, capacity + overlap)
 			let log2n = Int.bitWidth - (minLen - 1).leadingZeroBitCount
+			let log2nLen = vDSP_Length(log2n)
 			let frame = 1 << log2n
-			guard let fftBox = FFTSetupBox(log2n: log2n) else {
-				throw DSPError.allocationFailed("vDSP_create_fftsetupD(\(log2n))")
-			}
+			let fftSetup = try makeFFTSetup(log2n: log2n)
 
 			let nyquist = frame / 2
 			let scale = 1.0 / Float64(frame)
@@ -132,13 +121,13 @@ public enum SpectralFilter {
 						var timeSplit = DSPDoubleSplitComplex(realp: tr, imagp: ti)
 						var freqSplit = DSPDoubleSplitComplex(realp: frp, imagp: fip)
 						var workSplit = DSPDoubleSplitComplex(realp: wr, imagp: wi)
-						vDSP_fft_zoptD(fftBox.setup, &timeSplit, 1, &freqSplit, 1, &workSplit, fftBox.log2n, FFTDirection(kFFTDirection_Forward))
+						vDSP_fft_zoptD(fftSetup.pointer, &timeSplit, 1, &freqSplit, 1, &workSplit, log2nLen, FFTDirection(kFFTDirection_Forward))
 
 						let hr = UnsafeMutablePointer(mutating: hSpecBase.advanced(by: fltCh * 2 * frame))
 						let hi = UnsafeMutablePointer(mutating: hr.advanced(by: frame))
 						var hSplit = DSPDoubleSplitComplex(realp: hr, imagp: hi)
 						vDSP_zvmulD(&freqSplit, 1, &hSplit, 1, &freqSplit, 1, vDSP_Length(frame), 1)
-						vDSP_fft_ziptD(fftBox.setup, &freqSplit, 1, &workSplit, fftBox.log2n, FFTDirection(kFFTDirection_Inverse))
+						vDSP_fft_ziptD(fftSetup.pointer, &freqSplit, 1, &workSplit, log2nLen, FFTDirection(kFFTDirection_Inverse))
 
 						let dst = out.channelPointer(ch)
 						for i in 0..<n { dst[i] = Element(frp[overlap + i]) }

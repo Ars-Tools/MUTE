@@ -12,22 +12,19 @@ extension Filter {
 	public enum IIR {
 		@usableFromInline
 		final class StateBank: @unchecked Sendable {
+			@usableFromInline let memory: Autorelease.Memory
 			@usableFromInline let z: UnsafeMutablePointer<Float64>
 			@usableFromInline let channels: Int
 			@usableFromInline let stateOrder: Int
 
 			@usableFromInline
 			init(channels: Int, stateOrder: Int) {
+				let total = max(1, channels * max(1, stateOrder))
+				let mem = Autorelease.Memory(repeating: 0.0 as Float64, count: total)
+				self.memory = mem
+				self.z = mem.assumingMemoryBound(to: Float64.self)
 				self.channels = channels
 				self.stateOrder = stateOrder
-				let total = max(1, channels * max(1, stateOrder))
-				let ptr = UnsafeMutablePointer<Float64>.allocate(capacity: total)
-				ptr.initialize(repeating: 0.0, count: total)
-				self.z = ptr
-			}
-
-			deinit {
-				z.deallocate()
 			}
 
 			@inlinable

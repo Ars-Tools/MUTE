@@ -23,7 +23,8 @@ extension Buffer {
 			Buffer(
 				stream: bounds.count,
 				period: period,
-				slab: slab,
+				memory: memory,
+				kind: memoryBackingKind,
 				offset: offset + (bounds.lowerBound * period) * MemoryLayout<Float64>.stride
 			)
 		}

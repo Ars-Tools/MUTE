@@ -3,6 +3,7 @@
 //  MUTE.DSP — Shared Pull-Memoized & Closed-Loop Ring Buffer (`Buffer.Lazy`, `Buffer.Loop`, `Buffer.Tap`)
 //
 
+import Auxiliary
 import Darwin
 import Foundation
 import Synchronization
@@ -22,7 +23,7 @@ public protocol BufferReadable<Sample>: Sendable {
 	)
 }
 
-// MARK: - Internal Shared Evaluator (Double-Checked Atomic Watermark + OwnerThread Re-Entrancy + Shared UpdateGate)
+// MARK: - Internal Shared Evaluator (Double-Checked Atomic Watermark + OwnerThread Re-Entrancy + Shared ReentrantGate)
 
 @usableFromInline
 final class SharedLazyEvaluator<Element: DSPScalar>: @unchecked Sendable {
@@ -91,8 +92,8 @@ final class SharedLazyEvaluator<Element: DSPScalar>: @unchecked Sendable {
 			return
 		}
 
-		// 3. Shared UpdateGate slow path (prevents AB-BA deadlock across mutual loops BufA <-> BufB):
-		gate.withGate {
+		// 3. Shared ReentrantGate slow path (prevents AB-BA deadlock across mutual loops BufA <-> BufB):
+		gate.withGate { _ in
 			if !context.flags.contains(.reset) {
 				let cEnd = committedEnd.load(ordering: .acquiring)
 				let cStart = committedStart.load(ordering: .acquiring)
@@ -164,18 +165,18 @@ final class SharedLazyEvaluator<Element: DSPScalar>: @unchecked Sendable {
 	}
 }
 
-// MARK: - Reference Wrapper for Automatic Strong/Weak Back-Edge Rewriting
+// MARK: - Reference Wrapper for Automatic Strong/Weak Back-Edge Rewriting (`MUCE.Auxiliary.Weak`)
 
 @usableFromInline
 enum _AnchorRef<Anchor: AnyObject & Sendable>: @unchecked Sendable {
 	case strong(Anchor)
-	case weak(WeakBox<Anchor>)
+	case weak(Weak<Anchor>)
 
 	@inlinable
 	var object: Anchor? {
 		switch self {
 		case .strong(let obj): return obj
-		case .weak(let box): return box.value
+		case .weak(let box): return box.rawValue
 		}
 	}
 
@@ -208,11 +209,11 @@ extension Buffer {
 			let capacity: Int
 		}
 
-		private struct State {
+		private struct State: @unchecked Sendable {
 			var source: (any Stream<Element>)?
 			var gate: UpdateGate
-			var slots: [SlotKey: WeakBox<SharedLazyEvaluator<Element>>]
-			var lastResolvedBackingKind: MemorySlab.ResolvedKind?
+			var slots: [SlotKey: Weak<SharedLazyEvaluator<Element>>]
+			var lastResolvedBackingKind: MemoryBacking.ResolvedKind?
 		}
 		private let stateLock: Mutex<State>
 
@@ -257,14 +258,14 @@ extension Buffer {
 			}
 		}
 
-		/// Resolved backing kind (`.heap`, `.virtualMemory`, `.mappedFile`) of the most recently instantiated ring.
-		public var resolvedBackingKind: MemorySlab.ResolvedKind? {
+		/// Resolved backing kind (`.heap`, `.virtualMemory`, `.mirroredVirtualRing`, `.mappedFile`) of the most recently instantiated ring.
+		public var resolvedBackingKind: MemoryBacking.ResolvedKind? {
 			stateLock.withLock { $0.lastResolvedBackingKind }
 		}
 
 		/// Explicit weak-reference tap view onto `self` (zero strong ARC ownership).
 		public var tap: Tap<Element> {
-			Tap(ref: .weak(WeakBox(self)), count: count)
+			Tap(ref: .weak(.some(self)), count: count)
 		}
 
 		// MARK: _GraphAnchorNode & _GraphRewrite
@@ -318,9 +319,6 @@ extension Buffer {
 			anchors.append(self)
 		}
 
-		/// Note: When `Buffer.Lazy` itself appears directly inside an expression being assigned to `source`,
-		/// `_weakenExistentialStream` replaces direct `Lazy` occurrences via `Tap` when used through `[delay:]` / `.tap`,
-		/// and for direct `any Stream` existential fields we also provide `_weakenDirectIfTargeted`.
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			self
 		}
@@ -346,15 +344,19 @@ extension Buffer {
 			let key = SlotKey(sampleRateBits: sampleRate.bitPattern, capacity: capacity)
 
 			let action: EvaluatorAction = try stateLock.withLock { st in
-				st.slots = st.slots.filter { $0.value.value != nil }
-				if let box = st.slots[key], let existing = box.value {
+				st.slots = st.slots.filter { $0.value.rawValue != nil }
+				if let box = st.slots[key], let existing = box.rawValue {
 					return .existing(existing, existing.isCompiling)
 				}
 				guard let src = st.source else {
 					throw DSPError.unboundSource
 				}
 				let histSamples = max(0, historyDuration.samples(sampleRate: sampleRate))
-				let ringPeriod = max(capacity * 2, histSamples + capacity * 2)
+				var ringPeriod = max(capacity * 2, histSamples + capacity * 2)
+				if backing == .mirroredRing && count == 1 {
+					let pageSamples = max(1, Int(Darwin.getpagesize()) / MemoryLayout<Element>.stride)
+					ringPeriod = ((ringPeriod + pageSamples - 1) / pageSamples) * pageSamples
+				}
 				return .create(src, st.gate, ringPeriod)
 			}
 
@@ -372,10 +374,10 @@ extension Buffer {
 					gate: gate
 				)
 				stateLock.withLock { st in
-					st.slots[key] = WeakBox(ev)
-					st.lastResolvedBackingKind = ev.ring.slab.kind
+					st.slots[key] = .some(ev)
+					st.lastResolvedBackingKind = ev.ring.backingKind
 				}
-				// Compile upstream AFTER registering WeakBox(ev) so any recursive cycle tap finds `ev` with `isCompiling == true`!
+				// Compile upstream AFTER registering Weak(ev) so any recursive cycle tap finds `ev` with `isCompiling == true`!
 				let rawUpstream = try src(sampleRate: sampleRate, capacity: capacity)
 				let outCount = try strictBroadcast(lhs: count, rhs: rawUpstream.count)
 				guard outCount == count else {
@@ -385,7 +387,6 @@ extension Buffer {
 				if rawUpstream.count == count {
 					adaptedUpstream = rawUpstream
 				} else {
-					// Broadcast 1-ch upstream -> `count`-ch ring:
 					let monoBytes = align64(capacity * MemoryLayout<Element>.stride)
 					let c = count
 					adaptedUpstream = Kernel(
@@ -466,7 +467,7 @@ extension Buffer {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			guard let obj = ref.object else { return self }
 			if ids.contains(obj._anchorID) {
-				return Self(ref: .weak(WeakBox(obj)), count: count)
+				return Self(ref: .weak(.some(obj)), count: count)
 			}
 			return self
 		}

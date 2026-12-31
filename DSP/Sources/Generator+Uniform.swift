@@ -1,49 +1,45 @@
 //
 //  Generator+Uniform.swift
-//  MUTE.DSP — Lock-Free SplitMix64 Uniform White Noise Generator (`Uniform.Kr`)
+//  MUTE.DSP — Lock-Free SplitMix64 Uniform White Noise Generator (`Uniform.Kr`, Delegated to `MUSE.AltVec` & `MUCE.Auxiliary`)
 //
 
+import Auxiliary
 import Foundation
 import Signal
+import Synchronization
 import simd
 
 public enum Uniform {
 	@usableFromInline
 	final class PRNGState: @unchecked Sendable {
+		private static let instanceSequence = Atomic<UInt64>(0)
+
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let states: UnsafeMutablePointer<UInt64>
 		@usableFromInline let initialSeeds: [UInt64]
 		@usableFromInline let count: Int
 
 		@usableFromInline
-		init(count: Int, baseSeed: UInt64 = 0x9E37_79B9_7F4A_7C15) {
-			self.count = count
-			let ptr = UnsafeMutablePointer<UInt64>.allocate(capacity: max(1, count))
+		init(count: Int, baseSeed: UInt64 = 0x9E37_79B9_7F4A_7C15, mixInstanceSalt: Bool = true) {
+			let n = max(1, count)
+			let mem = Autorelease.Memory(repeating: UInt64.zero, count: n)
+			let ptr = mem.assumingMemoryBound(to: UInt64.self)
 			var seeds: [UInt64] = []
-			seeds.reserveCapacity(max(1, count))
-			var s = baseSeed ^ UInt64(bitPattern: Int64(ObjectIdentifier(ptr.withMemoryRebound(to: UInt8.self, capacity: 1) { _ in 0 } as AnyObject).hashValue))
-			for i in 0..<max(1, count) {
-				s &+= 0x9E37_79B9_7F4A_7C15 &+ UInt64(i) * 0xBF58_476D_1CE4_E5B9
+			seeds.reserveCapacity(n)
+			let salt: UInt64 = mixInstanceSalt
+				? (Self.instanceSequence.wrappingAdd(1, ordering: .relaxed).oldValue &* 0x94D0_49BB_1331_11EB)
+				: 0
+			var s = baseSeed ^ salt
+			for i in 0..<n {
+				s &+= 0x9E37_79B9_7F4A_7C15 &+ UInt64(i) &* 0xBF58_476D_1CE4_E5B9
 				let seed = (s == 0) ? 1 : s
 				ptr[i] = seed
 				seeds.append(seed)
 			}
+			self.memory = mem
 			self.states = ptr
 			self.initialSeeds = seeds
-		}
-
-		deinit {
-			states.deallocate()
-		}
-
-		@inlinable
-		@inline(__always)
-		static func nextUnit01(_ state: inout UInt64) -> Float64 {
-			state &+= 0x9E37_79B9_7F4A_7C15
-			var z = state
-			z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-			z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-			z = z ^ (z >> 31)
-			return Float64(z >> 11) * 0x1.0p-53
+			self.count = count
 		}
 
 		@inlinable
@@ -74,12 +70,12 @@ public enum Uniform {
 			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
 			let chCount = count
-			let box = TripleBufferMailbox<SIMD2<Float64>>(count: chCount, repeating: SIMD2<Float64>(-1.0, 1.0))
+			let box = TripleBufferMailbox<SIMD2<Float64>>(repeating: SIMD2<Float64>(-1.0, 1.0), count: chCount)
 			let bag = SubscriptionBag()
 			let ext = extract
 			bag.insert(range.subscribe { [box] raw in
 				let (idx, bounds) = ext(raw)
-				box.writeElement(at: idx, value: bounds)
+				box.writeElement(at: idx, bounds)
 			})
 			let rng = PRNGState(count: chCount, baseSeed: seed)
 
@@ -88,17 +84,18 @@ public enum Uniform {
 					rng.reset()
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				withExtendedLifetime(bag) {
 					let boundsPtr = box.readPointer()
 					for ch in 0..<chCount {
 						let b = boundsPtr[ch]
-						let lo = b.x
-						let span = b.y - b.x
+						let lo = Element(b.x)
+						let span = Element(b.y - b.x)
 						var st = rng.states[ch]
 						let dst = out.channelPointer(ch)
-						for i in 0..<n {
-							let u = PRNGState.nextUnit01(&st)
-							dst[i] = Element(fma(u, span, lo))
+						Element.FillUniform01(state: &st, result: dst, inc: 1, length: n)
+						if span != 1 || lo != .zero {
+							Element.FMA(x: UnsafePointer(dst), inc: 1, scalarY: span, scalarZ: lo, w: dst, inc: 1, length: n)
 						}
 						rng.states[ch] = st
 					}

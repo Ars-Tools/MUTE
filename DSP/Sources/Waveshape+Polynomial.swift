@@ -1,20 +1,45 @@
 //
 //  Waveshape+Polynomial.swift
-//  MUTE.DSP — Horner Polynomial & Clenshaw Chebyshev Harmonics Waveshapers (`Polynomial.Kr` & `Harmonics.Kr`)
+//  MUTE.DSP — Horner Polynomial & Clenshaw Chebyshev Waveshapers (`Polynomial.Kr` & `Harmonics.Kr`, `MUSE.AltVec`)
 //
 
 import Foundation
 import Signal
 
 public enum PolynomialShaper {
+	public enum Basis: Sendable {
+		/// Descending powers `[a_P, a_{P-1}, ..., a_1, a_0]` (`Element.EvaluatePolynomial`).
+		case descending
+		/// Ascending powers `[a_0, a_1, ..., a_P]` (`Element.EvaluatePolynomialAscending`).
+		case ascending
+		/// Chebyshev first-kind basis `\sum_{k=0}^{K-1} c_k T_k(x)` (`Element.EvaluateChebyshev`).
+		case chebyshev
+	}
+
 	public struct Kr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
 		public typealias Element = Source.Element
 		public let source: Source
 		public let coefficients: Sig
 		public let coeffChannelCount: Int
 		public let maxDegree: Int
-		public let isChebyshev: Bool
+		public let basis: Basis
 		public let extract: @Sendable (Sig.Element) -> (Int, [Float64])
+
+		public init(
+			source: Source,
+			coefficients: Sig,
+			coeffChannelCount: Int,
+			maxDegree: Int,
+			basis: Basis,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, [Float64])
+		) {
+			self.source = source
+			self.coefficients = coefficients
+			self.coeffChannelCount = coeffChannelCount
+			self.maxDegree = max(1, maxDegree)
+			self.basis = basis
+			self.extract = extract
+		}
 
 		public init(
 			source: Source,
@@ -24,12 +49,14 @@ public enum PolynomialShaper {
 			isChebyshev: Bool,
 			extract: @escaping @Sendable (Sig.Element) -> (Int, [Float64])
 		) {
-			self.source = source
-			self.coefficients = coefficients
-			self.coeffChannelCount = coeffChannelCount
-			self.maxDegree = max(1, maxDegree)
-			self.isChebyshev = isChebyshev
-			self.extract = extract
+			self.init(
+				source: source,
+				coefficients: coefficients,
+				coeffChannelCount: coeffChannelCount,
+				maxDegree: maxDegree,
+				basis: isChebyshev ? .chebyshev : .descending,
+				extract: extract
+			)
 		}
 
 		@inlinable
@@ -41,62 +68,102 @@ public enum PolynomialShaper {
 			let xc = xk.count
 			let cc = coeffChannelCount
 			let outCh = try strictBroadcast(lhs: xc, rhs: cc)
-			let deg = maxDegree
-			let box = TripleBufferMailbox<Element>(count: cc * deg, repeating: .zero)
+			let slots = maxDegree
+			let mode = basis
+			let box = TripleBufferMailbox<Element>(repeating: .zero, count: cc * slots)
 			let bag = SubscriptionBag()
 			let ext = extract
 			bag.insert(coefficients.subscribe { [box] raw in
 				let (chIdx, vals) = ext(raw)
 				guard chIdx >= 0 && chIdx < cc else { return }
-				box.writeBatch { staging in
-					let start = chIdx * deg
-					for k in 0..<deg {
-						staging[start + k] = (k < vals.count) ? Element(vals[k]) : .zero
+				box.write { staging in
+					let start = chIdx * slots
+					for k in 0..<slots { staging[start + k] = .zero }
+					let used = min(slots, vals.count)
+					switch mode {
+					case .descending:
+						// Right-align `[0, ..., 0, a_M, ..., a_0]` so degree `slots - 1` preserves exact lower-degree polynomial:
+						let lead = slots - used
+						for k in 0..<used {
+							staging[start + lead + k] = Element(vals[k])
+						}
+					case .ascending, .chebyshev:
+						for k in 0..<used {
+							staging[start + k] = Element(vals[k])
+						}
 					}
 				}
 			})
-			let cheb = isChebyshev
 
-			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+			let scratchBytes = align64(capacity * MemoryLayout<Element>.stride)
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + xk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
+				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
+				let xTmp = ws.assumingMemoryBound(to: Element.self)
+
 				if xc == outCh {
-					xk.render(ctx, out)
+					xk.render(subCtx, out)
 				} else {
-					xk.render(ctx, out.sliceChannels(0..<1))
+					xk.render(subCtx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
 					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
+
 				withExtendedLifetime(bag) {
 					let cBase = box.readPointer()
 					for ch in 0..<outCh {
-						let coeffs = cBase.advanced(by: (cc == 1 ? 0 : ch) * deg)
+						let coeffs = cBase.advanced(by: (cc == 1 ? 0 : ch) * slots)
 						let p = out.channelPointer(ch)
-						if cheb {
-							// Clenshaw recurrence: sum_{k=0..<deg} c_k T_k(x)
-							for i in 0..<n {
-								let x = p[i]
-								let twoX = x + x
-								var b1: Element = .zero
-								var b2: Element = .zero
-								if deg >= 2 {
-									for k in stride(from: deg - 1, through: 1, by: -1) {
-										let b0 = twoX * b1 - b2 + coeffs[k]
-										b2 = b1
-										b1 = b0
-									}
-								}
-								p[i] = x * b1 - b2 + coeffs[0]
+						Element.Copy(x: UnsafePointer(p), inc: 1, y: xTmp, inc: 1, length: n)
+						switch mode {
+						case .descending:
+							if slots == 1 {
+								Element.Fill(x: coeffs[0], y: p, inc: 1, length: n)
+							} else {
+								Element.EvaluatePolynomial(
+									descendingCoeffs: coeffs,
+									coeffInc: 1,
+									degree: slots - 1,
+									x: UnsafePointer(xTmp),
+									inc: 1,
+									y: p,
+									inc: 1,
+									length: n
+								)
 							}
-						} else {
-							// Horner rule: coeffs = [a_M, ..., a_1, a_0] (vDSP.evaluatePolynomial convention)
-							for i in 0..<n {
-								let x = p[i]
-								var acc = coeffs[0]
-								for k in 1..<deg {
-									acc = acc * x + coeffs[k]
-								}
-								p[i] = acc
+						case .ascending:
+							if slots == 1 {
+								Element.Fill(x: coeffs[0], y: p, inc: 1, length: n)
+							} else {
+								Element.EvaluatePolynomialAscending(
+									coeffs: coeffs,
+									coeffInc: 1,
+									degree: slots - 1,
+									x: UnsafePointer(xTmp),
+									inc: 1,
+									y: p,
+									inc: 1,
+									length: n
+								)
 							}
+						case .chebyshev:
+							Element.EvaluateChebyshev(
+								coeffs: coeffs,
+								count: slots,
+								x: UnsafePointer(xTmp),
+								inc: 1,
+								y: p,
+								inc: 1,
+								length: n
+							)
 						}
 					}
 				}
@@ -113,7 +180,7 @@ public enum PolynomialShaper {
 				coefficients: coefficients,
 				coeffChannelCount: coeffChannelCount,
 				maxDegree: maxDegree,
-				isChebyshev: isChebyshev,
+				basis: basis,
 				extract: extract
 			)
 		}
@@ -123,7 +190,7 @@ public enum PolynomialShaper {
 public func polynomial<S: Stream, C: Collection>(_ source: S, coefficients: C) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>>
 where C.Element == Float64 {
 	let arr = Array(coefficients)
-	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), isChebyshev: false) { (0, $0) }
+	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), basis: .descending) { (0, $0) }
 }
 
 @_disfavoredOverload
@@ -131,10 +198,16 @@ public func polynomial<S: Stream>(_ source: S, coefficients: Float64...) -> Poly
 	polynomial(source, coefficients: coefficients)
 }
 
+public func polynomial<S: Stream, C: Collection>(_ source: S, ascendingCoefficients coefficients: C) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>>
+where C.Element == Float64 {
+	let arr = Array(coefficients)
+	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), basis: .ascending) { (0, $0) }
+}
+
 public func harmonics<S: Stream, C: Collection>(_ source: S, coefficients: C) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>>
 where C.Element == Float64 {
 	let arr = Array(coefficients)
-	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), isChebyshev: true) { (0, $0) }
+	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), basis: .chebyshev) { (0, $0) }
 }
 
 @_disfavoredOverload

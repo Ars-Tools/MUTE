@@ -3,6 +3,8 @@
 //  MUTE.DSP — Stream Protocol, Kernel, RenderContext, RenderFlags, Workspace & Back-Edge Rewriting
 //
 
+@_exported import enum Auxiliary.Autorelease
+import Auxiliary
 @_exported import Signal
 @_exported import typealias CoreMedia.CMTime
 import Darwin
@@ -65,51 +67,29 @@ public struct RenderContext<Element: DSPScalar>: @unchecked Sendable {
 	}
 }
 
-// MARK: - Workspace (RAII 64-Byte Aligned Caller Scratch Arena)
+// MARK: - Workspace (Delegated to `MUCE.Auxiliary.Workspace.Arena`)
 
 /// RAII 64-byte aligned arena memory holder allocated off-RT for caller reuse across render blocks.
-public final class Workspace: @unchecked Sendable {
-	public private(set) var byteCapacity: Int
-	public private(set) var baseAddress: UnsafeMutableRawPointer?
+public typealias Workspace = Auxiliary.Workspace.Arena
 
-	public init(byteCapacity: Int = 0) {
-		self.byteCapacity = 0
-		self.baseAddress = nil
-		if byteCapacity > 0 {
-			ensureCapacity(byteCapacity)
-		}
+extension Auxiliary.Workspace.Arena {
+	@inlinable
+	public convenience init(byteCapacity: Int) {
+		self.init(byteCount: byteCapacity)
 	}
 
 	@inlinable
-	public convenience init(byteCount: Int) {
-		self.init(byteCapacity: byteCount)
-	}
+	@inline(__always)
+	public var byteCapacity: Int { byteCount }
 
-	/// Ensures at least `requiredBytes` of 64-byte aligned scratch memory is allocated (call off-RT during setup).
-	public func ensureCapacity(_ requiredBytes: Int) {
-		let aligned = align64(requiredBytes)
-		guard aligned > byteCapacity else { return }
-		var raw: UnsafeMutableRawPointer? = nil
-		guard Darwin.posix_memalign(&raw, 64, max(64, aligned)) == 0, let valid = raw else {
-			preconditionFailure("DSP.Workspace failed to allocate \(aligned) bytes")
-		}
-		Darwin.memset(valid, 0, max(64, aligned))
-		if let old = baseAddress {
-			Darwin.free(old)
-		}
-		baseAddress = valid
-		byteCapacity = max(64, aligned)
-	}
+	@inlinable
+	@inline(__always)
+	public var pointer: UnsafeMutableRawPointer? { baseAddress }
 
+	@inlinable
 	public func reset() {
-		if let ptr = baseAddress, byteCapacity > 0 {
-			Darwin.memset(ptr, 0, byteCapacity)
-		}
-	}
-
-	deinit {
-		if let ptr = baseAddress {
-			Darwin.free(ptr)
+		if let ptr = baseAddress, byteCount > 0 {
+			Darwin.memset(ptr, 0, byteCount)
 		}
 	}
 }
@@ -143,7 +123,7 @@ public struct Kernel<Element: DSPScalar>: Sendable {
 	@inlinable
 	@inline(__always)
 	public func makeWorkspace() -> Workspace {
-		Workspace(byteCapacity: workspaceByteCount)
+		Workspace(byteCount: workspaceByteCount)
 	}
 
 	@inlinable
@@ -162,12 +142,11 @@ public struct Kernel<Element: DSPScalar>: Sendable {
 			render(context, output)
 		} else {
 			// Safe fallback only when a caller omits Workspace in offline tests/snippets:
-			withUnsafeTemporaryAllocation(byteCount: workspaceByteCount + 64, alignment: 64) { raw in
-				let base = raw.baseAddress!
-				let alignedAddr = (Int(bitPattern: base) + 63) & ~63
-				let alignedPtr = UnsafeMutableRawPointer(bitPattern: alignedAddr)!
+			let bytes = workspaceByteCount
+			Auxiliary.Workspace.alloc(byteCount: bytes, alignment: 64) { raw in
+				let slice = raw.consume(prefix: bytes)
 				var sub = context
-				sub.workspace = alignedPtr
+				sub.workspace = slice.baseAddress
 				render(sub, output)
 			}
 		}
@@ -206,27 +185,8 @@ public protocol Stream<Element>: Sendable {
 
 // MARK: - Internal Graph Cycle-Detection & Automatic Back-Edge Weakening
 
-/// Shared gate object unified across mutually-connected `Buffer.Lazy` / `Placeholder` nodes to prevent AB-BA deadlocks.
-public final class UpdateGate: @unchecked Sendable {
-	@usableFromInline let mutex = Mutex<Void>(())
-	@usableFromInline let ownerThread = Atomic<UInt>(0)
-
-	public init() {}
-
-	@inlinable
-	@inline(__always)
-	public func withGate<R>(_ body: () throws -> R) rethrows -> R {
-		let tid = UInt(bitPattern: Darwin.pthread_self())
-		if ownerThread.load(ordering: .acquiring) == tid {
-			return try body()
-		}
-		return try mutex.withLock { _ in
-			ownerThread.store(tid, ordering: .releasing)
-			defer { ownerThread.store(0, ordering: .releasing) }
-			return try body()
-		}
-	}
-}
+/// Shared re-entrant gate unified across mutually-connected `Buffer.Lazy` / `Placeholder` nodes to prevent AB-BA deadlocks.
+public typealias UpdateGate = Auxiliary.ReentrantGate
 
 /// Reference-type mutable graph anchors (`Buffer.Lazy`, `Placeholder`) that participate in cycle detection.
 public protocol _GraphAnchorNode: AnyObject, Sendable {
@@ -354,10 +314,4 @@ func _weakenExistentialStream<Element: DSPScalar>(
 		return erased
 	}
 	return stream
-}
-
-@usableFromInline
-final class WeakBox<Object: AnyObject>: @unchecked Sendable {
-	@usableFromInline weak var value: Object?
-	@usableFromInline init(_ value: Object) { self.value = value }
 }

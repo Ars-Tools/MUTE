@@ -79,13 +79,12 @@ extension Framewise {
 				let winLen = max(1, win.count)
 				let minFrame = max(4, (winLen * Int(margin.numerator) - 1) / max(1, Int(margin.denominator)) + 1)
 				let log2n = Int.bitWidth - (minFrame - 1).leadingZeroBitCount
+				let log2nLen = vDSP_Length(log2n)
 				let frame = 1 << log2n
 				let normScale = scale / Float64(frame)
 				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
 				let worker = try value(interval, frame)
-				guard let fftBox = SpectralFilter.FFTSetupBox(log2n: log2n) else {
-					throw DSPError.allocationFailed("vDSP_create_fftsetupD(\(log2n))")
-				}
+				let fftSetup = try SpectralFilter.makeFFTSetup(log2n: log2n)
 
 				let period = capacity + frame * 2
 				let olaBuffer = Buffer(stream: outCh + inCh, period: period)
@@ -133,13 +132,13 @@ extension Framewise {
 							for k in 0..<winLen { dst[k] = ib[ch * period + ((off + k) % period)] * win[k] }
 						}
 						var pIn = DSPDoubleSplitComplex(realp: memory, imagp: memory.advanced(by: inCh * frame))
-						vDSP_fftm_ziptD(fftBox.setup, &pIn, 1, vDSP_Stride(frame), &workSplit, fftBox.log2n, vDSP_Length(inCh), FFTDirection(kFFTDirection_Forward))
+						vDSP_fftm_ziptD(fftSetup.pointer, &pIn, 1, vDSP_Stride(frame), &workSplit, log2nLen, vDSP_Length(inCh), FFTDirection(kFFTDirection_Forward))
 						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.irSlice, views.iiSlice, &views.orSlice, &views.oiSlice)
 						var pOut = DSPDoubleSplitComplex(
 							realp: memory.advanced(by: 2 * inCh * frame),
 							imagp: memory.advanced(by: (2 * inCh + outCh) * frame)
 						)
-						vDSP_fftm_ziptD(fftBox.setup, &pOut, 1, vDSP_Stride(frame), &workSplit, fftBox.log2n, vDSP_Length(outCh), FFTDirection(kFFTDirection_Inverse))
+						vDSP_fftm_ziptD(fftSetup.pointer, &pOut, 1, vDSP_Stride(frame), &workSplit, log2nLen, vDSP_Length(outCh), FFTDirection(kFFTDirection_Inverse))
 						for ch in 0..<outCh {
 							let src = views.orSlice[2 * inCh + ch]
 							for k in 0..<winLen {

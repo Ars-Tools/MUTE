@@ -1,6 +1,6 @@
 //
 //  Basic+Logical.swift
-//  MUTE.DSP — Sample-by-Sample Logical Operators (`!`, `||`, `&&`, `^`) (`> 0` truthiness)
+//  MUTE.DSP — Sample-by-Sample Logical Operators (`!`, `||`, `&&`, `^`) (`MUSE.AltVec.Logical*`)
 //
 
 import Foundation
@@ -8,18 +8,19 @@ import Signal
 
 public enum NotOp<Element: DSPScalar>: UnaryKernelOp {
 	@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { y[i] = (x[i] > .zero) ? .zero : 1 }
+		Element.LogicalNot(x: x, inc: 1, out: y, inc: 1, length: count)
 	}
 }
 
 public enum OrOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { .zero }
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = (lhs[i] > .zero || rhs[i] > .zero) ? 1 : .zero }
+		Element.LogicalOr(lhs: lhs, inc: 1, rhs: rhs, inc: 1, out: out, inc: 1, length: count)
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let r = rhs > .zero
-		for i in 0..<count { out[i] = (r || lhs[i] > .zero) ? 1 : .zero }
+		withUnsafePointer(to: rhs) { rPtr in
+			Element.LogicalOr(lhs: lhs, inc: 1, rhs: rPtr, inc: 0, out: out, inc: 1, length: count)
+		}
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
@@ -29,11 +30,12 @@ public enum OrOp<Element: DSPScalar>: BinaryKernelOp {
 public enum AndOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { 1 }
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = (lhs[i] > .zero && rhs[i] > .zero) ? 1 : .zero }
+		Element.LogicalAnd(lhs: lhs, inc: 1, rhs: rhs, inc: 1, out: out, inc: 1, length: count)
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let r = rhs > .zero
-		for i in 0..<count { out[i] = (r && lhs[i] > .zero) ? 1 : .zero }
+		withUnsafePointer(to: rhs) { rPtr in
+			Element.LogicalAnd(lhs: lhs, inc: 1, rhs: rPtr, inc: 0, out: out, inc: 1, length: count)
+		}
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
@@ -43,11 +45,12 @@ public enum AndOp<Element: DSPScalar>: BinaryKernelOp {
 public enum XorOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { .zero }
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = ((lhs[i] > .zero) != (rhs[i] > .zero)) ? 1 : .zero }
+		Element.LogicalXor(lhs: lhs, inc: 1, rhs: rhs, inc: 1, out: out, inc: 1, length: count)
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let r = rhs > .zero
-		for i in 0..<count { out[i] = ((lhs[i] > .zero) != r) ? 1 : .zero }
+		withUnsafePointer(to: rhs) { rPtr in
+			Element.LogicalXor(lhs: lhs, inc: 1, rhs: rPtr, inc: 0, out: out, inc: 1, length: count)
+		}
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)

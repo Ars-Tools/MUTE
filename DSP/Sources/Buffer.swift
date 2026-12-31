@@ -1,29 +1,35 @@
 //
 //  Buffer.swift
-//  MUTE.DSP — Planar Ring / Offline Buffer & Generic `Buffer.Static<Element>`
+//  MUTE.DSP — Planar Ring / Offline Buffer & Generic `Buffer.Static<Element>` (`MUCE.Auxiliary.Autorelease.Memory`)
 //
 
-import Accelerate
+import Auxiliary
 import CoreMedia
-import Darwin
 import Foundation
 import func KSP.mix_linear
-import func KSP.periodic_lookup_with_static
 
-/// Concrete `Float64` planar circular/offline buffer (`[stream][period]`), backed by `MemorySlab`
-/// (supporting `.heap`, `.virtualMemory` `mmap`, and `.mappedFile(URL)`).
+/// Concrete `Float64` planar circular/offline buffer (`[stream][period]`), backed by `MUCE.Auxiliary.Autorelease.Memory`
+/// (supporting `.heap`, `.virtualMemory`, `.mirroredRing`, and `.mappedFile(URL)`).
 /// Also serves as the namespace for `Buffer.Static<Element>`, `Buffer.Lazy<Element>`, `Buffer.Loop<Element>`, and `Buffer.Tap<Element>`.
 public struct Buffer: @unchecked Sendable {
 	public let stream: Int
 	public let period: Int
-	@usableFromInline let slab: MemorySlab
+	@usableFromInline let memory: Autorelease.Memory
+	public let memoryBackingKind: MemoryBacking.ResolvedKind
 	@usableFromInline let offset: Int
 
 	@usableFromInline
-	init(stream: Int, period: Int, slab: MemorySlab, offset: Int) {
+	init(
+		stream: Int,
+		period: Int,
+		memory: Autorelease.Memory,
+		kind: MemoryBacking.ResolvedKind,
+		offset: Int
+	) {
 		self.stream = stream
 		self.period = period
-		self.slab = slab
+		self.memory = memory
+		self.memoryBackingKind = kind
 		self.offset = offset
 	}
 
@@ -33,23 +39,19 @@ public struct Buffer: @unchecked Sendable {
 		let r = Swift.max(1, rows)
 		let c = Swift.max(1, cols)
 		let bytes = r * c * MemoryLayout<Float64>.stride
-		// Fallback to .heap if .automatic fails only under extreme pressure:
-		let allocated = (try? MemorySlab(byteCount: bytes, backing: backing))
-			?? (try! MemorySlab(byteCount: bytes, backing: .heap))
+		let allocated = (try? backing.makeMemory(byteCount: bytes))
+			?? (Autorelease.Memory(byteCount: bytes, alignment: 64, zeroed: true), .heap)
 		self.stream = rows
 		self.period = cols
-		self.slab = allocated
+		self.memory = allocated.memory
+		self.memoryBackingKind = allocated.kind
 		self.offset = 0
-	}
-
-	public var memoryBackingKind: MemorySlab.ResolvedKind {
-		slab.kind
 	}
 
 	@inlinable
 	@_transparent
 	public var start: UnsafeMutablePointer<Float64> {
-		slab.pointer.advanced(by: offset).assumingMemoryBound(to: Float64.self)
+		memory.start.advanced(by: offset).assumingMemoryBound(to: Float64.self)
 	}
 
 	@inlinable
@@ -148,14 +150,20 @@ extension Buffer {
 	@inlinable
 	@_transparent
 	public func read(cursor: UnsafePointer<Float64>, length: Int, target: UnsafeMutablePointer<Float64>, stride: Int) {
+		guard length > 0, period > 0, stream > 0 else { return }
 		let source = UnsafePointer(start)
+		let invPeriod = 1.0 / Float64(period)
 		for ch in (0..<stream).reversed() {
-			periodic_lookup_with_static(
-				source.advanced(by: ch * period),
-				cursor,
-				target.advanced(by: ch * stride),
-				period,
-				length
+			let dst = target.advanced(by: ch * stride)
+			Float64.Scale(x: cursor, inc: 1, y: invPeriod, z: dst, inc: 1, length: length)
+			Float64.LookupPeriodicLinear(
+				table: source.advanced(by: ch * period),
+				tableLength: period,
+				phase01: UnsafePointer(dst),
+				inc: 1,
+				result: dst,
+				inc: 1,
+				length: length
 			)
 		}
 	}
@@ -236,7 +244,7 @@ extension Buffer {
 
 extension Buffer {
 	/// Reference-counted static audio/wavetable sample buffer generic over `Element: DSPScalar`,
-	/// supporting `.heap`, `.virtualMemory` (`mmap`), and `.mappedFile(URL)` backing.
+	/// supporting `.heap`, `.virtualMemory`, `.mirroredRing`, and `.mappedFile(URL)` backing.
 	public final class Static<Element: DSPScalar>: Stream, @unchecked Sendable {
 		public let count: Int
 		public let period: Int
@@ -272,8 +280,8 @@ extension Buffer {
 			}
 		}
 
-		public var backingKind: MemorySlab.ResolvedKind {
-			storage.slab.kind
+		public var backingKind: MemoryBacking.ResolvedKind {
+			storage.backingKind
 		}
 
 		@inlinable

@@ -1,24 +1,33 @@
 //
 //  Buffer+IO.swift
-//  MUTE.DSP — File-Mapped `Buffer` Initializers & Offline `Stream` Rendering into `Buffer`
+//  MUTE.DSP — File-Mapped `Buffer` Initializers (`MUCE.Auxiliary.Autorelease.Memory`) & Offline `Stream` Rendering
 //
 
+import Auxiliary
 import CoreMedia
 import Foundation
 
 extension Buffer {
 	public init(raw path: String, offset: Int = 0, stream: Int) throws {
-		let url = URL(fileURLWithPath: path)
-		let slab = try MemorySlab(byteCount: 64, backing: .mappedFile(url, readOnly: true, removeOnDeinit: false))
-		let p = max(1, (slab.byteCount - offset) / max(1, stream) / MemoryLayout<Float64>.stride)
-		self.init(stream: stream, period: p, slab: slab, offset: offset)
+		let mem: Autorelease.Memory
+		do {
+			mem = try Autorelease.Memory(ro: path)
+		} catch {
+			throw DSPError.allocationFailed("Autorelease.Memory(ro: \(path)): \(error)")
+		}
+		let p = max(1, (mem.count - offset) / max(1, stream) / MemoryLayout<Float64>.stride)
+		self.init(stream: stream, period: p, memory: mem, kind: .mappedFile, offset: offset)
 	}
 
 	public init(raw path: String, offset: Int = 0, period: Int) throws {
-		let url = URL(fileURLWithPath: path)
-		let slab = try MemorySlab(byteCount: 64, backing: .mappedFile(url, readOnly: true, removeOnDeinit: false))
-		let s = max(1, (slab.byteCount - offset) / max(1, period) / MemoryLayout<Float64>.stride)
-		self.init(stream: s, period: period, slab: slab, offset: offset)
+		let mem: Autorelease.Memory
+		do {
+			mem = try Autorelease.Memory(ro: path)
+		} catch {
+			throw DSPError.allocationFailed("Autorelease.Memory(ro: \(path)): \(error)")
+		}
+		let s = max(1, (mem.count - offset) / max(1, period) / MemoryLayout<Float64>.stride)
+		self.init(stream: s, period: period, memory: mem, kind: .mappedFile, offset: offset)
 	}
 
 	public init(ro path: String, offset: Int = 0, period: Int) throws {
@@ -26,10 +35,14 @@ extension Buffer {
 	}
 
 	public init(stream: Int, period: Int, offset: Int = 0, backing storage: String, release: Bool) throws {
-		let url = URL(fileURLWithPath: storage)
 		let minBytes = stream * period * MemoryLayout<Float64>.stride + offset
-		let slab = try MemorySlab(byteCount: minBytes, backing: .mappedFile(url, readOnly: false, removeOnDeinit: release))
-		self.init(stream: stream, period: period, slab: slab, offset: offset)
+		let mem: Autorelease.Memory
+		do {
+			mem = try Autorelease.Memory(rw: storage, minimum: minBytes, release: release)
+		} catch {
+			throw DSPError.allocationFailed("Autorelease.Memory(rw: \(storage)): \(error)")
+		}
+		self.init(stream: stream, period: period, memory: mem, kind: .mappedFile, offset: offset)
 	}
 
 	public init<S: Stream>(

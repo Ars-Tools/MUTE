@@ -12,21 +12,20 @@ public enum Click {
 	@usableFromInline
 	final class TriggerSlots: @unchecked Sendable {
 		@usableFromInline let count: Int
+		@usableFromInline let memory: Autorelease.Memory
 		@usableFromInline let targets: UnsafeMutablePointer<Atomic<Int64>>
 
 		@usableFromInline
 		init(count: Int) {
-			self.count = count
-			let ptr = UnsafeMutablePointer<Atomic<Int64>>.allocate(capacity: max(1, count))
-			for i in 0..<max(1, count) {
+			let n = max(1, count)
+			let mem = Autorelease.Memory(byteCount: n * MemoryLayout<Atomic<Int64>>.stride, alignment: 64, zeroed: false)
+			let ptr = mem.start.assumingMemoryBound(to: Atomic<Int64>.self)
+			for i in 0..<n {
 				ptr.advanced(by: i).initialize(to: Atomic<Int64>(.min))
 			}
+			self.count = count
+			self.memory = mem
 			self.targets = ptr
-		}
-
-		deinit {
-			targets.deinitialize(count: max(1, count))
-			targets.deallocate()
 		}
 	}
 

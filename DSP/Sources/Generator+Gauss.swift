@@ -1,9 +1,8 @@
 //
 //  Generator+Gauss.swift
-//  MUTE.DSP — Lock-Free Gaussian White Noise Generator (`Gauss.Kr`)
+//  MUTE.DSP — Lock-Free Gaussian White Noise Generator (`Gauss.Kr`, Delegated to `MUSE.AltVec` & `MUCE.Auxiliary`)
 //
 
-import Darwin
 import Foundation
 import Signal
 import simd
@@ -31,12 +30,12 @@ public enum Gauss {
 			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
 			let chCount = count
-			let box = TripleBufferMailbox<SIMD2<Float64>>(count: chCount, repeating: SIMD2<Float64>(0.0, 1.0))
+			let box = TripleBufferMailbox<SIMD2<Float64>>(repeating: SIMD2<Float64>(0.0, 1.0), count: chCount)
 			let bag = SubscriptionBag()
 			let ext = extract
 			bag.insert(distribution.subscribe { [box] raw in
 				let (idx, ms) = ext(raw)
-				box.writeElement(at: idx, value: ms)
+				box.writeElement(at: idx, ms)
 			})
 			let rng = Uniform.PRNGState(count: chCount, baseSeed: seed)
 
@@ -45,30 +44,18 @@ public enum Gauss {
 					rng.reset()
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				withExtendedLifetime(bag) {
 					let distPtr = box.readPointer()
 					for ch in 0..<chCount {
 						let ms = distPtr[ch]
-						let mean = ms.x
-						let sigma = ms.y
+						let mean = Element(ms.x)
+						let sigma = Element(ms.y)
 						var st = rng.states[ch]
 						let dst = out.channelPointer(ch)
-						var i = 0
-						while i + 1 < n {
-							let u1 = max(1e-15, Uniform.PRNGState.nextUnit01(&st))
-							let u2 = Uniform.PRNGState.nextUnit01(&st)
-							let r = Darwin.sqrt(-2.0 * Darwin.log(u1)) * sigma
-							let cs = __sincospi_stret(2.0 * u2)
-							dst[i]     = Element(fma(r, cs.__cosval, mean))
-							dst[i + 1] = Element(fma(r, cs.__sinval, mean))
-							i += 2
-						}
-						if i < n {
-							let u1 = max(1e-15, Uniform.PRNGState.nextUnit01(&st))
-							let u2 = Uniform.PRNGState.nextUnit01(&st)
-							let r = Darwin.sqrt(-2.0 * Darwin.log(u1)) * sigma
-							let cs = __sincospi_stret(2.0 * u2)
-							dst[i] = Element(fma(r, cs.__cosval, mean))
+						Element.FillStandardNormal(state: &st, result: dst, inc: 1, length: n)
+						if sigma != 1 || mean != .zero {
+							Element.FMA(x: UnsafePointer(dst), inc: 1, scalarY: sigma, scalarZ: mean, w: dst, inc: 1, length: n)
 						}
 						rng.states[ch] = st
 					}
