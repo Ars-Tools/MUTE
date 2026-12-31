@@ -1,52 +1,81 @@
 //
 //  Adaptive+GSO.swift
-//  MUTE
+//  MUTE.FSP — Adaptive Gram-Schmidt Orthogonalizer (`GSO.Residual`)
 //
-//  Created by Kota on 8/16/R7.
-//
-import typealias CoreMedia.CMTime
-import protocol DSP.Stream
-import typealias DSP.Instance
-import func KSP.gso_create
-import func KSP.gso_destroy
-import func KSP.gso_lambda
-import func KSP.gso_residual
-import typealias Auxiliary.Autorelease
+
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
 import Signal
-@usableFromInline
-enum GSO {
-    @usableFromInline
-	struct Residual<Signal: SignalProtocol<Float64>> {
-        @usableFromInline let source: Stream
-        @usableFromInline let signal: Signal
+
+public enum GSO {
+	public struct Residual<Source: DSP.Stream, Sig: Signal<Float64>>: DSP.Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let signal: Sig
+
+		public init(source: Source, signal: Sig) {
+			self.source = source
+			self.signal = signal
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+			let chCount = upstream.count
+			let obj = Autorelease.Object(object: gso_create(chCount)) { gso_destroy($0) }
+
+			let lamBox = ScalarMailbox<Float64>(initial: 0.99)
+			let bag = SubscriptionBag()
+			bag.insert(signal.subscribe { [lamBox] val in lamBox.write(val) })
+			gso_lambda(obj.reference, lamBox.read())
+
+			let f64Bytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+			return DSP.Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: f64Bytes + upstream.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let lam = withExtendedLifetime(bag) { lamBox.read() }
+				gso_lambda(obj.reference, lam)
+
+				upstream.render(ctx.advancingWorkspace(by: f64Bytes), out)
+				let f64Mem = ws.assumingMemoryBound(to: Float64.self)
+				for ch in 0..<chCount {
+					let src = out.channelPointer(ch)
+					let dst = f64Mem.advanced(by: ch * n)
+					for i in 0..<n { dst[i] = src[i].float64Value }
+				}
+				gso_residual(obj.reference, f64Mem, n, f64Mem, n, n)
+				for ch in 0..<chCount {
+					let src = f64Mem.advanced(by: ch * n)
+					let dst = out.channelPointer(ch)
+					for i in 0..<n { dst[i] = Element(src[i]) }
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), signal: signal)
+		}
 	}
 }
-extension GSO.Residual: Stream {
-    @inlinable
-	var count: Int {
-		source.count
-	}
-    @inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let object = Autorelease.Object(object: gso_create(source.count)) {
-			gso_destroy($0)
-		}
-		let cancel = signal.sink {
-			gso_lambda(object.reference, $0)
-		}
-		return { [cancel] in
-			kernel($0, $1, $2, $3)
-			gso_residual(object.reference,
-						 $2, $3,
-						 $2, $3,
-						 $1)
-		}
-	}
-}
-public func orthogonalize(_ source: Stream, λ signal: some Signal<Float64>) -> some Stream {
+
+public func orthogonalize<S: DSP.Stream, Sig: Signal<Float64>>(_ source: S, λ signal: Sig) -> GSO.Residual<S, Sig> {
 	GSO.Residual(source: source, signal: signal)
 }
-public func orthogonalize(_ source: Stream, λ: Float64) -> some Stream {
+
+public func orthogonalize<S: DSP.Stream>(_ source: S, λ: Float64) -> GSO.Residual<S, JustSignal<Float64>> {
 	orthogonalize(source, λ: JustSignal(λ))
 }

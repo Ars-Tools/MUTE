@@ -1,105 +1,216 @@
 //
 //  Graph+Oversample.swift
-//  MUTE
+//  MUTE.DSP — Integer-Factor Polyphase Anti-Aliased Oversampling (`Oversample.Ne`)
 //
-//  Created by Kota on 7/11/R7.
-//
-import func CoreMedia.memmove
-import func CoreMedia.CMTimeMultiplyByRatio
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-import typealias Synchronization.Mutex
-import func KSP.vvi0
+
+import Accelerate
+import Darwin
+import Foundation
 import func KSP.i0
+import func KSP.vvi0
+
 public enum Oversample {
-	@usableFromInline
-	struct Ne {
-		@usableFromInline let stream: Stream
-		@usableFromInline let factor: Int // decimation rate
-		@usableFromInline let window: Array<Float64>
-	}
-	public enum SmoothWindow: Sendable & Hashable {
+	public enum SmoothWindow: Sendable, Hashable {
 		case pulse(Int)
 		case rect(Int)
 		case kaiser(Int, Float64)
 		case gauss(Int, Float64)
 		case sinc(Int, Float64)
-		case raw(Array<Float64>)
-	}
-}
-extension Oversample.Ne: Stream {
-	@inlinable
-	var count: Int {
-		stream.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let Δt = CMTimeMultiplyByRatio(interval, multiplier: 1, divisor: .init(factor))
-		let bs = capacity * factor
-		let ow = max(0, window.count - factor)
-		let period = bs + ow
-		let number = stream.count
-		let stream = try stream(interval: Δt, capacity: bs, instance: &instance)
-		let buffer = Buffer(stream: number, period: period)
-		return {
-			stream($0, $1 * factor, buffer.start.advanced(by: ow), period)
-			for (source, var target) in zip(fold(target: buffer), fold(start: $2, count: $1, stream: number, period: $3)) {
-				vDSP.downsample(source, decimationFactor: factor, filter: window, result: &target)
-//				memmove(source.baseAddress, source.baseAddress?.advanced(by: $1 * factor), ow * MemoryLayout<Float64>.stride)
+		case raw([Float64])
+
+		public var coefficients: [Float64] {
+			switch self {
+			case .pulse(let length):
+				let n = max(1, length)
+				var w = [Float64](repeating: 0.0, count: n)
+				w[n / 2] = 1.0
+				return w
+			case .rect(let length):
+				let n = max(1, length)
+				return [Float64](repeating: 1.0 / Float64(n), count: n)
+			case .kaiser(let length, let factor):
+				let n = max(1, length)
+				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
+					guard let memory = buf.baseAddress else { count = 0; return }
+					vDSP.formRamp(withInitialValue: -1.0, increment: 2.0 / Float64(max(1, n - 1)), result: &buf)
+					vDSP.square(buf, result: &buf)
+					vDSP.add(multiplication: (buf, -1.0), 1.0, result: &buf)
+					for i in 0..<n { if buf[i] < 0 { buf[i] = 0 } }
+					vForce.sqrt(buf, result: &buf)
+					vDSP.multiply(factor * .pi, buf, result: &buf)
+					vvi0(memory, memory, n)
+					vDSP.divide(buf, i0(factor * .pi), result: &buf)
+					let sum = max(1e-12, vDSP.sum(buf))
+					vDSP.divide(buf, sum, result: &buf)
+					count = n
+				}
+			case .gauss(let length, let factor):
+				let n = max(1, length)
+				return [Float64](unsafeUninitializedCapacity: n) { buf, count in
+					vDSP.formRamp(withInitialValue: Float64(-n / 2), increment: 1.0, result: &buf)
+					vDSP.square(buf, result: &buf)
+					vDSP.multiply(-.pi * (factor * factor) / Float64(n), buf, result: &buf)
+					vForce.exp(buf, result: &buf)
+					let sum = max(1e-12, vDSP.sum(buf))
+					vDSP.divide(buf, sum, result: &buf)
+					count = n
+				}
+			case .sinc(let length, let factor):
+				let n = max(1, length)
+				var w = [Float64](repeating: 0.0, count: n)
+				let mid = Float64(n - 1) * 0.5
+				for i in 0..<n {
+					let x = (Float64(i) - mid) * factor * .pi
+					w[i] = (Swift.abs(x) < 1e-12) ? 1.0 : (Darwin.sin(x) / x)
+				}
+				let sum = max(1e-12, vDSP.sum(w))
+				vDSP.divide(w, sum, result: &w)
+				return w
+			case .raw(let k):
+				return k.isEmpty ? [1.0] : k
 			}
-			copy(x: buffer.start, ldx: period, y: buffer.start.advanced(by: $1 * factor), ldy: period, rows: number, cols: ow)
+		}
+	}
+
+	@usableFromInline
+	final class OverlapHistory<Element: DSPScalar>: @unchecked Sendable {
+		@usableFromInline let history: UnsafeMutablePointer<Element>
+		@usableFromInline let channels: Int
+		@usableFromInline let overlap: Int
+
+		@usableFromInline
+		init(channels: Int, overlap: Int) {
+			self.channels = channels
+			self.overlap = overlap
+			let total = max(1, channels * max(1, overlap))
+			let ptr = UnsafeMutablePointer<Element>.allocate(capacity: total)
+			ptr.initialize(repeating: .zero, count: total)
+			self.history = ptr
+		}
+
+		deinit {
+			history.deallocate()
+		}
+
+		@inlinable
+		func reset() {
+			if overlap > 0 {
+				Element.clear(history, count: channels * overlap)
+			}
+		}
+	}
+
+	public struct Ne<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let factor: Int
+		public let window: [Float64]
+
+		public init(source: Source, factor: Int, window: [Float64]) {
+			self.source = source
+			self.factor = factor
+			self.window = window
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard factor >= 1 else { throw DSPError.invalidConfiguration("Oversample factor must be >= 1") }
+			guard !window.isEmpty else { throw DSPError.invalidConfiguration("Oversample window must be non-empty") }
+
+			let upRate = sampleRate * Float64(factor)
+			let upCap = capacity * factor
+			let upstream = try source(sampleRate: upRate, capacity: upCap)
+			let chCount = upstream.count
+			let fac = factor
+			let tapLen = window.count
+			let overlap = max(0, tapLen - 1)
+			let rowStride = overlap + upCap
+			let scratchBytes = align64(chCount * rowStride * MemoryLayout<Element>.stride)
+			let reversedKernel = window.reversed().map { Element($0) }
+			let state = OverlapHistory<Element>(channels: chCount, overlap: overlap)
+
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + upstream.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) {
+					state.reset()
+				}
+				let n = ctx.frameCount
+				let upFrames = n * fac
+				let workBase = ws.assumingMemoryBound(to: Element.self)
+
+				if overlap > 0 {
+					for ch in 0..<chCount {
+						Element.copy(
+							from: UnsafePointer(state.history.advanced(by: ch * overlap)),
+							to: workBase.advanced(by: ch * rowStride),
+							count: overlap
+						)
+					}
+				}
+
+				let upDest = PlanarMutableBuffer<Element>.strided(
+					base: workBase.advanced(by: overlap),
+					channelCount: chCount,
+					frameCount: upFrames,
+					stride: rowStride
+				)
+				let upCtx = RenderContext<Element>(
+					sampleTime: ctx.sampleTime * Int64(fac),
+					frameCount: upFrames,
+					flags: ctx.flags,
+					inputs: .empty,
+					workspace: ws.advanced(by: scratchBytes)
+				)
+				upstream.render(upCtx, upDest)
+
+				reversedKernel.withUnsafeBufferPointer { kBuf in
+					let kPtr = kBuf.baseAddress!
+					for ch in 0..<chCount {
+						let sigRow = UnsafePointer(workBase.advanced(by: ch * rowStride))
+						let dstRow = out.channelPointer(ch)
+						for i in 0..<n {
+							var acc: Element = .zero
+							let baseIdx = i * fac
+							for k in 0..<tapLen {
+								acc += sigRow[baseIdx + k] * kPtr[k]
+							}
+							dstRow[i] = acc
+						}
+						if overlap > 0 {
+							Element.copy(
+								from: sigRow.advanced(by: upFrames),
+								to: state.history.advanced(by: ch * overlap),
+								count: overlap
+							)
+						}
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), factor: factor, window: window)
 		}
 	}
 }
-extension Oversample.SmoothWindow {
-	@inlinable
-	public var coefficients: Array<Float64> {
-		switch self {
-		case.pulse(let length):
-			.init(unsafeUninitializedCapacity: length) {
-				vDSP.clear(&$0)
-				$0[length/2] = 1
-				$1 = $0.count
-			}
-		case.rect(let length):
-			.init(repeating: 1 / .init(length), count: length)
-		case.kaiser(let length, let factor):
-			.init(unsafeUninitializedCapacity: length) {
-				guard let memory = $0.baseAddress else { return }
-				vDSP.formRamp(withInitialValue: -1, increment: 2 / .init($0.count), result: &$0)
-				vDSP.square($0, result: &$0)
-				vDSP.add(multiplication: ($0, -1), 1, result: &$0)
-				vForce.sqrt($0, result: &$0)
-				vDSP.multiply(factor * .pi, $0, result: &$0)
-				vvi0(memory, memory, $0.count)
-				vDSP.divide($0, i0(factor * .pi), result: &$0)
-				$1 = $0.count
-			}
-		case.gauss(let length, let factor):
-			.init(unsafeUninitializedCapacity: length) {
-				vDSP.formRamp(withInitialValue: .init(-length/2), increment: 1, result: &$0)
-				vDSP.square($0, result: &$0)
-				vDSP.multiply(-.pi * (factor * factor) / .init(length), $0, result: &$0)
-				vForce.exp($0, result: &$0)
-				vDSP.multiply(factor / .pi / .init(length).squareRoot(), $0, result: &$0)
-				$1 = $0.count
-			}
-		case.sinc(let length, let factor):
-			.init(unsafeUninitializedCapacity: 2 * length) {
-				vDSP.formRamp(withInitialValue: .init(-length/2) * factor * .pi, increment: factor * .pi, result: &$0[..<length])
-				vForce.sin($0[..<length], result: &$0[length...])
-				vDSP.divide($0[length...], $0[..<length], result: &$0[..<length])
-				$0[length/2] = 1
-				$1 = length
-			}
-		case.raw(let kernel):
-			kernel
-		}
-	}
+
+public func oversample<S: Stream, C: Collection>(_ source: S, factor: Int, smooth window: C) -> Oversample.Ne<S>
+where C.Element == Float64 {
+	Oversample.Ne(source: source, factor: factor, window: Array(window))
 }
-public func oversample(_ source: Stream, factor: Int, smooth window: some Collection<Float64>) -> some Stream {
-	Oversample.Ne(stream: source, factor: factor, window: .init(window))
-}
-public func oversample(_ source: Stream, factor: Int, smooth window: Oversample.SmoothWindow) -> some Stream {
-	oversample(source, factor: factor, smooth: window.coefficients)
+
+public func oversample<S: Stream>(_ source: S, factor: Int, smooth window: Oversample.SmoothWindow) -> Oversample.Ne<S> {
+	Oversample.Ne(source: source, factor: factor, window: window.coefficients)
 }

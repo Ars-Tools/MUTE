@@ -1,320 +1,253 @@
 //
 //  Waveshape+Power.swift
-//  MUTE
+//  MUTE.DSP — Power, Exponential, Logarithmic & Vandermonde Basis Waveshapers (`He`, `Kr`, `Ar`, `Xe`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-import typealias Synchronization.Mutex
-import func Accelerate.vvfabs
-import func Accelerate.vvpows
-import func Accelerate.vvpow
-import func Accelerate.vvcopysign
-import func vFORCE.vvfabs
-import func vFORCE.vvpows
-import func vFORCE.vvpow
-import func vFORCE.vvcopysign
-import func Layout.broadcast
-import func KSP.vvexp10
-// MARK: Pow
-@usableFromInline
-enum Pow {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
-		@usableFromInline let sign: Bool
-		@usableFromInline let significand: Stream
-		@usableFromInline let exponent: Signal
-	}
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let sign: Bool
-		@usableFromInline let significand: Stream
-		@usableFromInline let exponent: Stream
-	}
-	@usableFromInline
-	struct Xe {
-		@usableFromInline let sign: Bool
-		@usableFromInline let significand: Stream
-		@usableFromInline let count: Int
-	}
+
+import Foundation
+import Signal
+
+public enum PowerOps {
+	public enum LogOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog(x, into: y, count: count) } }
+	public enum Log2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog2(x, into: y, count: count) } }
+	public enum Log10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog10(x, into: y, count: count) } }
+	public enum Log1pOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog1p(x, into: y, count: count) } }
+	public enum ExpOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp(x, into: y, count: count) } }
+	public enum Exp2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp2(x, into: y, count: count) } }
+	public enum Exp10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp10(x, into: y, count: count) } }
+	public enum Expm1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExpm1(x, into: y, count: count) } }
+	public enum SqrtOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvSqrt(x, into: y, count: count) } }
 }
-extension Pow.Kr: Stream {
-	@inlinable
-	var count: Int {
-		significand.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try significand(interval: interval, capacity: capacity, instance: &instance)
-		let factor = Mutex<Array<Float64>>(.init(repeating: 1, count: significand.count))
-		let cancel = exponent.sink { index, value in
-			factor.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = value
-				default:
-					assertionFailure("out of range")
+
+public enum Pow {
+	public struct Kr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let sign: Bool
+		public let significand: Source
+		public let exponent: Sig
+		public let expCount: Int
+		public let extract: @Sendable (Sig.Element) -> (Int, Element)
+
+		public init(
+			sign: Bool,
+			significand: Source,
+			exponent: Sig,
+			expCount: Int,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, Element)
+		) {
+			self.sign = sign
+			self.significand = significand
+			self.exponent = exponent
+			self.expCount = expCount
+			self.extract = extract
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(significand.count, expCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try significand(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let outCh = try strictBroadcast(lhs: xc, rhs: expCount)
+			let binding = KrChannelBinding<Element>(signal: exponent, channelCount: expCount, initial: 1, transform: extract)
+			let keepSign = sign
+			let scratchBytes = keepSign ? align64(capacity * MemoryLayout<Element>.stride) : 0
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + xk.workspaceByteCount
+			) { ctx, out in
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
+				if xc == outCh {
+					xk.render(subCtx, out)
+				} else {
+					xk.render(subCtx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+				}
+				binding.withValues { ev, es in
+					for ch in 0..<outCh {
+						let e = ev[ch * es]
+						let p = out.channelPointer(ch)
+						if keepSign, let ws = ctx.workspace {
+							let mag = ws.assumingMemoryBound(to: Element.self)
+							Element.vAbs(UnsafePointer(p), into: mag, count: n)
+							Element.vvPows(base: UnsafePointer(mag), exp: e, into: mag, count: n)
+							Element.vvCopysign(mag: UnsafePointer(mag), sign: UnsafePointer(p), into: p, count: n)
+						} else {
+							Element.vvPows(base: UnsafePointer(p), exp: e, into: p, count: n)
+						}
+					}
 				}
 			}
 		}
-		return if sign {
-			{ moment, length, target, stride in
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				kernel(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-                    guard let memory = $0.baseAddress else { return }
-                    for (offset, var element) in factor.enumerated() {
-                        let target = target.advanced(by: offset * stride)
-                        vvfabs(memory, target, length)
-                        vvpow(memory, &element, memory, length)
-                        vvcopysign(target, memory, target, length)
-                    }
-                }
-			}
-		} else {
-			{ moment, length, target, stride in
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				kernel(moment, length, target, stride)
-                for (offset, var element) in factor.enumerated() {
-                    let target = target.advanced(by: offset * stride)
-                    vvpow(target, &element, target, length)
-                }
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(significand, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				sign: sign,
+				significand: _weakenStreamBackEdges(significand, targeting: ids),
+				exponent: exponent,
+				expCount: expCount,
+				extract: extract
+			)
 		}
 	}
-}
-extension Pow.Ar: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: significand.count, y: exponent.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xc = significand.count
-		let yc = exponent.count
-		let xk = try significand(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try exponent(interval: interval, capacity: capacity, instance: &instance)
-		return switch (broadcast(x: xc, y: yc), sign) {
-		case (xc, true):
-			{ moment, length, target, stride in
-				xk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length + length) {
-					guard let buffer = $0.baseAddress else { return }
-					let memory = buffer.advanced(by: length)
-					let ys = broadcast(target: xc, source: yc, stride: length)
-					yk(moment, length, memory, length)
-                    for offset in (0..<xc).reversed() {
-                        vvfabs(buffer, target.advanced(by: offset * stride), length)
-                        vvpow(buffer, memory.advanced(by: offset * ys), buffer, length)
-                        vvcopysign(target.advanced(by: offset * stride), buffer, target.advanced(by: offset * stride), length)
-                    }
-				}
-			}
-		case (xc, false):
-			{ moment, length, target, stride in
-				xk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let memory = $0.baseAddress else { return }
-					let ys = broadcast(target: xc, source: yc, stride: length)
-					yk(moment, length, memory, length)
-                    for offset in (0..<xc).reversed() {
-                        vvpow(target.advanced(by: offset * stride), memory.advanced(by: offset * ys), target.advanced(by: offset * stride), length)
-                    }
-				}
-			}
-		case (yc, true):
-			{ moment, length, target, stride in
-				yk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length + length) {
-					guard let buffer = $0.baseAddress else { return }
-					let memory = buffer.advanced(by: length)
-					let xs = broadcast(target: yc, source: xc, stride: length)
-					xk(moment, length, memory, length)
-                    for offset in (0..<yc).reversed() {
-                        vvfabs(buffer, memory.advanced(by: offset * xs), length)
-                        vvpow(buffer, target.advanced(by: offset * stride), buffer, length)
-                        vvcopysign(target.advanced(by: offset * stride), buffer, memory.advanced(by: offset * xs), length)
-                    }
-				}
-			}
-		case (yc, false):
-			{ moment, length, target, stride in
-				yk(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-                    guard let memory = $0.baseAddress else { return }
-                    let xs = broadcast(target: yc, source: xc, stride: length)
-                    xk(moment, length, memory, length)
-                    for offset in (0..<yc).reversed() {
-                        vvpow(target.advanced(by: offset * stride), target.advanced(by: offset * stride), memory.advanced(by: offset * xs), length)
-                    }
-                }
-			}
-		default:
-			throw Error.invalidChannel
+
+	public struct Ar<BaseStream: Stream, ExpStream: Stream>: Stream, _GraphRewrite
+	where BaseStream.Element == ExpStream.Element {
+		public typealias Element = BaseStream.Element
+		public let sign: Bool
+		public let significand: BaseStream
+		public let exponent: ExpStream
+
+		public init(sign: Bool, significand: BaseStream, exponent: ExpStream) {
+			self.sign = sign
+			self.significand = significand
+			self.exponent = exponent
 		}
-	}
-}
-extension Pow.Xe: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		guard significand.count == 1 else { throw Error.unmatchChannel }
-		if 1 < count {
-			let xₖ = try significand(interval: interval, capacity: capacity, instance: &instance)
-			return {
-				let w = fold(start: $2, count: $1, stream: count, period: $3) as Array
-				vDSP.fill(&w[0][0..<$1], with: 1)
-				xₖ($0, $1, $2.advanced(by: $3), $3)
-				let x = w[1]
-				for (y, var z) in zip(w.dropFirst(1), w.dropFirst(2)) {
-					vDSP.multiply(x, y, result: &z)
-				}
-			}
-		} else {
-			assert(count == 1)
-			return {
-				for var target in fold(start: $2, count: $1, stream: count, period: $3) {
-					vDSP.fill(&target, with: 1)
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(significand.count, exponent.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try significand(sampleRate: sampleRate, capacity: capacity)
+			let ek = try exponent(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let ec = ek.count
+			let outCh = try strictBroadcast(lhs: xc, rhs: ec)
+			let keepSign = sign
+			let xBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+			let eBytes = align64((ec + (keepSign ? 1 : 0)) * capacity * MemoryLayout<Element>.stride)
+			let totalScratch = xBytes + eBytes
+			let childWS = max(xk.workspaceByteCount, ek.workspaceByteCount)
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+				let eBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: ec + (keepSign ? 1 : 0), frameCount: n, stride: n)
+				xk.render(subCtx, xBuf)
+				ek.render(subCtx, eBuf.sliceChannels(0..<ec))
+				for ch in 0..<outCh {
+					let xp = UnsafePointer(xBuf.channelPointer(xc == 1 ? 0 : ch))
+					let ep = UnsafePointer(eBuf.channelPointer(ec == 1 ? 0 : ch))
+					let dst = out.channelPointer(ch)
+					if keepSign {
+						let mag = eBuf.channelPointer(ec)
+						Element.vAbs(xp, into: mag, count: n)
+						Element.vvPow(base: UnsafePointer(mag), exp: ep, into: mag, count: n)
+						Element.vvCopysign(mag: UnsafePointer(mag), sign: xp, into: dst, count: n)
+					} else {
+						Element.vvPow(base: xp, exp: ep, into: dst, count: n)
+					}
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(significand, into: &anchors)
+			_collectStreamAnchors(exponent, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				sign: sign,
+				significand: _weakenStreamBackEdges(significand, targeting: ids),
+				exponent: _weakenStreamBackEdges(exponent, targeting: ids)
+			)
+		}
+	}
+
+	/// 1-to-`count` Vandermonde polynomial basis expansion (`[1, x, x^2, ..., x^(count-1)]`) (`Pow.Xe`).
+	public struct Xe<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let significand: Source
+		public let count: Int
+
+		public init(significand: Source, count: Int) {
+			self.significand = significand
+			self.count = count
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let xk = try significand(sampleRate: sampleRate, capacity: capacity)
+			guard xk.count == 1 else {
+				throw DSPError.incompatibleChannelBroadcast(lhs: xk.count, rhs: 1)
+			}
+			let deg = count
+			return Kernel(
+				count: deg,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: xk.workspaceByteCount
+			) { ctx, out in
+				let n = ctx.frameCount
+				Element.fill(1, into: out.channelPointer(0), count: n)
+				if deg > 1 {
+					xk.render(ctx, out.sliceChannels(1..<2))
+					let x = UnsafePointer(out.channelPointer(1))
+					for k in 2..<deg {
+						Element.vMul(x, UnsafePointer(out.channelPointer(k - 1)), into: out.channelPointer(k), count: n)
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(significand, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(significand: _weakenStreamBackEdges(significand, targeting: ids), count: count)
+		}
 	}
 }
-public func pow(_ significand: Stream, _ exponent: some Signal<(Int, Float64)>, sign: Bool = false) -> some Stream {
-	Pow.Kr(sign: sign, significand: significand, exponent: exponent)
+
+public func pow<S: Stream, Sig: Signal>(_ significand: S, _ exponent: Sig, sign: Bool = false) -> Pow.Kr<S, Sig>
+where Sig.Element == (Int, S.Element) {
+	Pow.Kr(sign: sign, significand: significand, exponent: exponent, expCount: significand.count) { $0 }
 }
-public func pow(_ significand: Stream, _ exponent: some Signal<Float64>, sign: Bool = false) -> some Stream {
-	pow(significand, exponent.repeat(count: significand.count), sign: sign)
+
+public func pow<S: Stream, Sig: Signal>(_ significand: S, _ exponent: Sig, sign: Bool = false) -> Pow.Kr<S, Sig>
+where Sig.Element == S.Element {
+	Pow.Kr(sign: sign, significand: significand, exponent: exponent, expCount: 1) { (0, $0) }
 }
-public func pow(_ significand: Stream, _ exponent: some Sequence<Float64>, sign: Bool = false) -> some Stream {
-	pow(significand, exponent.prefix(count: significand.count), sign: sign)
+
+public func pow<S: Stream>(_ significand: S, _ exponent: S.Element, sign: Bool = false) -> Pow.Kr<S, JustSignal<S.Element>> {
+	Pow.Kr(sign: sign, significand: significand, exponent: JustSignal(exponent), expCount: 1) { (0, $0) }
 }
-public func pow(_ significand: Stream, _ exponent: Float64, sign: Bool = false) -> some Stream {
-	pow(significand, `repeat`(exponent, count: significand.count), sign: sign)
-}
-public func pow(_ significand: Stream, _ exponent: Stream, sign: Bool = false) -> some Stream {
+
+public func pow<B: Stream, E: Stream>(_ significand: B, _ exponent: E, sign: Bool = false) -> Pow.Ar<B, E>
+where B.Element == E.Element {
 	Pow.Ar(sign: sign, significand: significand, exponent: exponent)
 }
-public func vandermonde(of vector: Stream, degree count: Int) -> some Stream {
-	Pow.Xe(sign: false, significand: vector, count: count)
+
+public func vandermonde<S: Stream>(of vector: S, degree count: Int) -> Pow.Xe<S> {
+	Pow.Xe(significand: vector, count: count)
 }
-// MARK: Log
-@usableFromInline
-enum Log {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.log(x, result: &y)
-		}
-	}
-}
-@usableFromInline
-enum Log2 {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.log2(x, result: &y)
-		}
-	}
-}
-@usableFromInline
-enum Log10 {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.log10(x, result: &y)
-		}
-	}
-}
-@usableFromInline
-enum Log1p {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.log1p(x, result: &y)
-		}
-	}
-}
-public func log(_ source: Stream) -> some Stream {
-	Log.He(operand: source)
-}
-public func log2(_ source: Stream) -> some Stream {
-	Log2.He(operand: source)
-}
-public func log10(_ source: Stream) -> some Stream {
-	Log10.He(operand: source)
-}
-public func log1p(_ source: Stream) -> some Stream {
-	Log1p.He(operand: source)
-}
-// MARK: Exp
-@usableFromInline
-enum Exp {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.exp(x, result: &y)
-		}
-	}
-}
-@usableFromInline
-enum Exp2 {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.exp2(x, result: &y)
-		}
-	}
-}
-@usableFromInline
-enum Exp10 {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in 0..<stream {
-				vvexp10(y.advanced(by: offset * ldy),
-						x.advanced(by: offset * ldx),
-						length)
-			}
-		}
-	}
-}
-@usableFromInline
-enum Expm1 {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.expm1(x, result: &y)
-		}
-	}
-}
-public func exp(_ source: Stream) -> some Stream {
-	Exp.He(operand: source)
-}
-public func exp2(_ source: Stream) -> some Stream {
-	Exp2.He(operand: source)
-}
-public func exp10(_ source: Stream) -> some Stream {
-	Exp10.He(operand: source)
-}
-public func expm1(_ source: Stream) -> some Stream {
-	Expm1.He(operand: source)
-}
+
+@inlinable public func sqrt<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.SqrtOp<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func log<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.LogOp<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func log2<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Log2Op<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func log10<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Log10Op<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func log1p<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Log1pOp<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func exp<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.ExpOp<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func exp2<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Exp2Op<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func exp10<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Exp10Op<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func expm1<S: Stream>(_ source: S) -> UnaryOp.He<PowerOps.Expm1Op<S.Element>, S> { UnaryOp.He(operand: source) }

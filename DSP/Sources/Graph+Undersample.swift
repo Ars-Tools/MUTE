@@ -1,131 +1,137 @@
 //
 //  Graph+Undersample.swift
-//  MUTE
+//  MUTE.DSP — Rational-Factor Sub-Rate Evaluation & Interpolation (`Undersample.Ne`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import func Accelerate.vecLib.vDSP_vrampD
-import func Accelerate.vecLib.vDSP_vindexD
-import func Accelerate.vecLib.vDSP_vlintD
-import func Accelerate.vecLib.vDSP_vqintD
-import func CoreMedia.CMTimeAdd
-import func CoreMedia.CMTimeMultiply
-import func CoreMedia.CMTimeMultiplyByRatio
-import typealias Numerics.Rational64
-import typealias Accelerate.vDSP
+
+import Foundation
+import Numerics
+
 public enum Undersample {
-	public enum Interpolation: Sendable & Hashable {
+	public enum Interpolation: Sendable, Hashable {
 		case none
 		case linear
 		case quadratic
 	}
+
 	@usableFromInline
-	struct Ne {
-		@usableFromInline let stream: Stream
-		@usableFromInline let factor: Rational64
-		@usableFromInline let smooth: Interpolation
+	final class SubRateState<Element: DSPScalar>: @unchecked Sendable {
+		@usableFromInline let ring: SharedRingStorage<Element>
+		@usableFromInline var nextSubSample: Int64 = .min
+
+		@usableFromInline
+		init(channels: Int, period: Int) throws {
+			self.ring = try SharedRingStorage<Element>(channelCount: channels, period: period, backing: .heap)
+		}
 	}
-}
-extension Undersample.Ne: Stream {
-	@inlinable
-	var count: Int {
-		stream.count
-	}
-	@usableFromInline
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let Δτ = CMTimeMultiplyByRatio(interval, multiplier: factor.denominator, divisor: factor.numerator)
-		let fn = Int(factor.numerator)
-		let fd = Int(factor.denominator)
-		let factor = Float64(factor)
-		let number = stream.count
-		switch smooth {
-		case.quadratic:
-			let period = switch capacity.quotientAndRemainder(dividingBy: fd) {
-			case (let q, let r):
-				(q + r.signum()) * fn + 4
+
+	public struct Ne<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let factor: Rational64
+		public let smooth: Interpolation
+
+		public init(source: Source, factor: Rational64, smooth: Interpolation = .linear) {
+			self.source = source
+			self.factor = factor
+			self.smooth = smooth
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let ratio = Float64(factor.numerator) / Float64(max(1, factor.denominator))
+			guard ratio.isFinite && ratio > 0 else {
+				throw DSPError.invalidConfiguration("Undersample factor must be positive")
 			}
-			let kernel = try stream(interval: Δτ, capacity: period, instance: &instance)
-			let buffer = Buffer(stream: number, period: period)
-			return { t⁻, length, target, stride in
-				let t⁺ = CMTimeAdd(t⁻, CMTimeMultiply(interval, multiplier: .init(length)))
-				let s⁻ = t⁻.times(of: Δτ, rounding: .none)
-				let s⁺ = t⁺.times(of: Δτ, rounding: .none)
-				let u = Int(s⁻.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let v = Int(s⁺.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let w = ( s⁺.quotient + v ) - ( s⁻.quotient + u )
-				var phasor = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: s⁻.remainder.seconds, increment: factor, result: &phasor)
-				let memory = buffer.start
-				kernel(CMTimeMultiply(Δτ, multiplier: .init(s⁻.quotient + u)), w, memory.advanced(by: 2 + u), period)
-				for offset in (0..<number).reversed() {
-					vDSP_vqintD(memory.advanced(by: offset * period),
-								target, 1,
-								target.advanced(by: offset * stride), 1,
-								.init(length), .init(w + 2))
+			let subRate = sampleRate * ratio
+			let subCap = max(4, Int((Float64(capacity) * ratio).rounded(.up)) + 8)
+			let upstream = try source(sampleRate: subRate, capacity: subCap)
+			let chCount = upstream.count
+			let ringPeriod = max(32, subCap * 4)
+			let state = try SubRateState<Element>(channels: chCount, period: ringPeriod)
+			let scratchBytes = align64(chCount * subCap * MemoryLayout<Element>.stride)
+			let mode = smooth
+
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + upstream.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) {
+					state.ring.clearAll()
+					state.nextSubSample = .min
 				}
-				copy(x: memory.advanced(by: u + w - v), ldx: period,
-					 y: memory, ldy: period,
-					 rows: number, cols: 2 + v)
-			}
-		case.linear:
-			let period = switch capacity.quotientAndRemainder(dividingBy: fd) {
-			case (let q, let r):
-				(q + r.signum()) * fn + 2
-			}
-			let kernel = try stream(interval: Δτ, capacity: period, instance: &instance)
-			let buffer = Buffer(stream: number, period: period)
-			return { t⁻, length, target, stride in
-				let t⁺ = CMTimeAdd(t⁻, CMTimeMultiply(interval, multiplier: .init(length)))
-				let s⁻ = t⁻.times(of: Δτ, rounding: .none)
-				let s⁺ = t⁺.times(of: Δτ, rounding: .none)
-				let u = Int(s⁻.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let v = Int(s⁺.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let w = ( s⁺.quotient + v ) - ( s⁻.quotient + u )
-				var phasor = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: s⁻.remainder.seconds, increment: factor, result: &phasor)
-				let memory = buffer.start
-				kernel(CMTimeMultiply(Δτ, multiplier: .init(s⁻.quotient + u)), w, memory.advanced(by: 1 + u), period)
-				for offset in (0..<number).reversed() {
-					vDSP_vlintD(memory.advanced(by: offset * period),
-								target, 1,
-								target.advanced(by: offset * stride), 1,
-								.init(length), .init(w + 1))
+				let n = ctx.frameCount
+				let subStartExact = Float64(ctx.sampleTime) * ratio
+				let subEndExact = Float64(ctx.sampleTime + Int64(n)) * ratio
+				let neededMin = Int64(subStartExact.rounded(.down)) - 1
+				let neededMax = Int64(subEndExact.rounded(.up)) + 2
+
+				if state.nextSubSample == .min || neededMin < state.nextSubSample - Int64(ringPeriod) || neededMin > state.nextSubSample {
+					state.nextSubSample = neededMin
 				}
-				copy(x: memory.advanced(by: u + w - v), ldx: period,
-					 y: memory, ldy: period,
-					 rows: number, cols: 1 + v)
-			}
-		case.none:
-			let period = switch capacity.quotientAndRemainder(dividingBy: fd) {
-			case (let q, let r):
-				(q + r.signum()) * fn + 0
-			}
-			let kernel = try stream(interval: Δτ, capacity: period, instance: &instance)
-			let buffer = Buffer(stream: number, period: period)
-			return { t⁻, length, target, stride in
-				let t⁺ = CMTimeAdd(t⁻, CMTimeMultiply(interval, multiplier: .init(length)))
-				let s⁻ = t⁻.times(of: Δτ, rounding: .none)
-				let s⁺ = t⁺.times(of: Δτ, rounding: .none)
-				let u = Int(s⁻.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let v = Int(s⁺.remainder.convertScale(1, method: .roundAwayFromZero).value)
-				let w = ( s⁺.quotient + v ) - ( s⁻.quotient + u )
-				var phasor = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: s⁻.remainder.seconds, increment: factor, result: &phasor)
-				let memory = buffer.start
-				kernel(CMTimeMultiply(Δτ, multiplier: .init(s⁻.quotient + u)), w, memory.advanced(by: 0 + u), period)
-				for offset in (0..<number).reversed() {
-					vDSP_vindexD(memory.advanced(by: offset * period),
-								 target, 1,
-								 target.advanced(by: offset * stride), 1,
-								 .init(length))
+				while state.nextSubSample <= neededMax {
+					let countToGen = min(subCap, Int(neededMax - state.nextSubSample + 1))
+					let subBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: chCount, frameCount: countToGen, stride: countToGen)
+					let subCtx = RenderContext<Element>(
+						sampleTime: state.nextSubSample,
+						frameCount: countToGen,
+						flags: ctx.flags.subtracting(.reset),
+						inputs: .empty,
+						workspace: ws.advanced(by: scratchBytes)
+					)
+					upstream.render(subCtx, subBuf)
+					state.ring.writeWindow(startSample: state.nextSubSample, from: PlanarBuffer(subBuf), frameCount: countToGen)
+					state.nextSubSample += Int64(countToGen)
 				}
-				copy(x: memory.advanced(by: u + w - v), ldx: period,
-					 y: memory, ldy: period,
-					 rows: number, cols: 0 + v)
+
+				let p = state.ring.period
+				for ch in 0..<chCount {
+					let table = UnsafePointer(state.ring.base.advanced(by: ch * p))
+					let dst = out.channelPointer(ch)
+					for i in 0..<n {
+						let pos = Float64(ctx.sampleTime + Int64(i)) * ratio
+						let fl = pos.rounded(.down)
+						let frac = Element(pos - fl)
+						let idx0 = state.ring.positiveMod(Int64(fl))
+						switch mode {
+						case .none:
+							dst[i] = table[idx0]
+						case .linear:
+							let idx1 = (idx0 + 1 == p) ? 0 : (idx0 + 1)
+							let s0 = table[idx0]
+							let s1 = table[idx1]
+							dst[i] = s0 + frac * (s1 - s0)
+						case .quadratic:
+							let idxM1 = (idx0 == 0) ? (p - 1) : (idx0 - 1)
+							let idx1 = (idx0 + 1 == p) ? 0 : (idx0 + 1)
+							let ym1 = table[idxM1]
+							let y0 = table[idx0]
+							let y1 = table[idx1]
+							let c0 = y0
+							let c1 = Element(0.5) * (y1 - ym1)
+							let c2 = Element(0.5) * (y1 + ym1) - y0
+							dst[i] = c0 + frac * (c1 + frac * c2)
+						}
+					}
+				}
 			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), factor: factor, smooth: smooth)
 		}
 	}
 }
-public func undersample(_ source: Stream, factor: Rational64, smooth: Undersample.Interpolation = .linear) -> some Stream {
-	Undersample.Ne(stream: source, factor: factor, smooth: smooth)
+
+public func undersample<S: Stream>(_ source: S, factor: Rational64, smooth: Undersample.Interpolation = .linear) -> Undersample.Ne<S> {
+	Undersample.Ne(source: source, factor: factor, smooth: smooth)
 }

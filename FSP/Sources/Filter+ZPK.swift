@@ -1,46 +1,46 @@
 //
 //  Filter+ZPK.swift
-//  MUTE
+//  MUTE.FSP — Zero-Pole-Gain Cascade Adapter (`Filter.ZPK.Rn`)
 //
-//  Created by Kota on 10/7/26.
-//
-import protocol Accelerate.AccelerateBuffer
+
+import Accelerate
+import CLK
+import DSP
+import Numerics
 import Signal
-import typealias Numerics.Complex128
-import protocol DSP.Stream
-import typealias DSP.Instance
-import typealias DSP.Filter
-import typealias CLK.CMTime
-import func DSP.filter
-extension Filter {
-    @usableFromInline
-    enum ZPK {
-        @usableFromInline
-        struct Rn<Signal: SignalProtocol<Model.ZPK>> {
-            @usableFromInline let signal: Signal
-            @usableFromInline let count: Int
-        }
-    }
+
+extension DSP.Filter {
+	public enum ZPK {
+		public struct Rn<Sig: Signal<Model.ZPK>>: DSP.Filter.BiquadSeries, Sendable {
+			public typealias BiquadSeriesCollection = [(b: SIMD3<Float64>, a: SIMD3<Float64>)]
+			public typealias BiquadSeriesCoefficients = MapSignal<Sig, (Range<Int>, BiquadSeriesCollection)>
+			public typealias Scalar = Float64
+			public typealias B = [Float64]
+			public typealias A = [Float64]
+
+			public let signal: Sig
+			public let count: Int
+
+			public init(signal: Sig, count: Int) {
+				self.signal = signal
+				self.count = count
+			}
+
+			@inlinable
+			public func coefficients(for Tₛ: CMTime) -> MapSignal<Sig, (Range<Int>, BiquadSeriesCollection)> {
+				signal.map { zpk in
+					let cascade = Model.Cascade(zpk: zpk)
+					return (0..<cascade.count, cascade.map { (b: $0.b, a: $0.a) })
+				}
+			}
+		}
+	}
 }
-extension Filter.ZPK.Rn: DSP.Filter.BiquadSeries {
-    @usableFromInline
-    typealias BiquadSeriesCollection = Array<(b: SIMD3<Float64>, a: SIMD3<Float64>)>
-    @usableFromInline
-    typealias BiquadSeriesCoefficients = MapSignal<Signal, (Range<Int>, BiquadSeriesCollection)>
-    @usableFromInline
-    typealias Scalar = Float64
-    @usableFromInline
-    typealias B = Array<Float64>
-    @usableFromInline
-    typealias A = Array<Float64>
-    @inlinable
-    func coefficients(for Tₛ: CMTime) -> MapSignal<Signal, (Range<Int>, BiquadSeriesCollection)> {
-        signal.map {
-            let cascade = Model.Cascade(zpk: $0)
-            return (0..<cascade.count, cascade.map { (b: $0.b, a: $0.a) })
-        }
-    }
-}
-public func filter(_ source: Stream, zpk: some Signal<Model.ZPK>, count: Int) -> some Stream {
-    filter(source, sos: Filter.ZPK.Rn.init(signal: zpk, count: count))
+
+public func filter<S: DSP.Stream, Sig: Signal<Model.ZPK>>(
+	_ source: S,
+	zpk: Sig,
+	count: Int
+) -> some DSP.Stream<S.Element> {
+	DSP.filter(source, sos: DSP.Filter.ZPK.Rn(signal: zpk, count: count))
 }

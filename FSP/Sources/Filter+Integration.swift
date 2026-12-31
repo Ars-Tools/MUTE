@@ -1,102 +1,122 @@
 //
 //  Filter+Integration.swift
-//  MUTE
+//  MUTE.FSP — Discrete-Time Trapezoidal Integration (`∫` & `Σₜ`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import struct Synchronization.Mutex
-import func Layout.broadcast
-import func KSP.calculus_integration
-import protocol DSP.Stream
-import typealias DSP.Instance
-import typealias CLK.CMTime
-import func DSP.φ
+
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
+
 prefix operator ∫
-public prefix func ∫(x: Stream) -> some Stream { // cumsum(f(t)) without reset trigger
-    filter(x, sos: .raw(b: .init(0.5, 0.5, 0), a: .init( 1, -1, 0)))
+
+public prefix func ∫ <S: DSP.Stream>(x: S) -> some DSP.Stream<S.Element> {
+	filter(x, sos: Model.Cascade.Rn.Section.raw(b: SIMD3<Float64>(0.5, 0.5, 0), a: SIMD3<Float64>(1, -1, 0)))
 }
-@usableFromInline
-enum Integration {
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let operand: Stream
-		@usableFromInline let reset: Stream
-	}
-}
-extension Integration.Ar: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: operand.count, y: reset.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xc = operand.count
-		let yc = reset.count
-		let xk = try operand(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try reset(interval: interval, capacity: capacity, instance: &instance)
-		switch broadcast(x: xc, y: yc) {
-		case xc:
-			let status = Mutex<Array<SIMD2<Float64>>>(.init(repeating: .zero, count: xc))
-			return { moment, length, result, stride in
-				xk(moment, length, result, stride)
-				let ys = broadcast(target: xc, source: yc, stride: length)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let source = $0.baseAddress else { return }
-					yk(moment, length, source, length)
-					status.withLock {
-						for (offset, element) in $0.indices.enumerated() {
-							assert(0..<xc ~= offset)
-							calculus_integration(result.advanced(by: offset * stride),
-												 source.advanced(by: offset * ys),
-												 result.advanced(by: offset * stride),
-												 &$0[element], length)
-						}
-					}
+
+public enum Integration {
+	public struct Ar<Operand: DSP.Stream, Reset: DSP.Stream>: DSP.Stream, _GraphRewrite
+	where Operand.Element == Reset.Element {
+		public typealias Element = Operand.Element
+		public let operand: Operand
+		public let reset: Reset
+
+		public init(operand: Operand, reset: Reset) {
+			self.operand = operand
+			self.reset = reset
+		}
+
+		@inlinable
+		public var count: Int { fspPreviewBroadcast(operand.count, reset.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try operand(sampleRate: sampleRate, capacity: capacity)
+			let yk = try reset(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let yc = yk.count
+			let outCh = try strictBroadcast(lhs: xc, rhs: yc)
+
+			let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: outCh)
+			let elemBytes = align64((xc + yc) * capacity * MemoryLayout<Element>.stride)
+			let f64Bytes = align64((xc + yc + outCh) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemBytes + f64Bytes
+			let childWS = max(xk.workspaceByteCount, yk.workspaceByteCount)
+
+			return DSP.Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let stPtr = state.start.assumingMemoryBound(to: SIMD2<Float64>.self)
+				if ctx.flags.contains(.reset) {
+					for ch in 0..<outCh { stPtr[ch] = .zero }
 				}
-			}
-		case yc:
-			let status = Mutex<Array<SIMD2<Float64>>>(.init(repeating: .zero, count: yc))
-			return { moment, length, result, stride in
-				yk(moment, length, result, stride)
-				let xs = broadcast(target: yc, source: xc, stride: length)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let source = $0.baseAddress else { return }
-					xk(moment, length, source, length)
-					status.withLock {
-						for (offset, element) in $0.indices.enumerated() {
-							assert(0..<yc ~= offset)
-							calculus_integration(source.advanced(by: offset * xs),
-												 result.advanced(by: offset * stride),
-												 result.advanced(by: offset * stride),
-												 &$0[element], length)
-						}
-					}
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+				let yBuf = PlanarMutableBuffer<Element>.fromWorkspace(
+					ws,
+					byteOffset: xc * capacity * MemoryLayout<Element>.stride,
+					channelCount: yc,
+					frameCount: n,
+					stride: n
+				)
+				xk.render(subCtx, xBuf)
+				yk.render(subCtx, yBuf)
+
+				let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+				let yF64 = xF64.advanced(by: xc * n)
+				let zF64 = yF64.advanced(by: yc * n)
+				for ch in 0..<xc {
+					let s = xBuf.channelPointer(ch)
+					let d = xF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
 				}
-			}
-		case let zc:
-			let status = Mutex<Array<SIMD2<Float64>>>(.init(repeating: .zero, count: zc))
-			return { moment, length, result, stride in
-				let xs = broadcast(target: zc, source: xc, stride: length)
-				let ys = broadcast(target: zc, source: yc, stride: length)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: ( xc + yc ) * length) {
-					guard let x = $0.baseAddress else { return }
-					let y = x.advanced(by: xc * length)
-					xk(moment, length, x, length)
-					yk(moment, length, y, length)
-					status.withLock {
-						for (offset, element) in $0.indices.enumerated() {
-							assert(0..<zc ~= offset)
-							calculus_integration(x.advanced(by: offset * xs),
-												 y.advanced(by: offset * ys),
-												 result.advanced(by: offset * stride),
-												 &$0[element], length)
-						}
-					}
+				for ch in 0..<yc {
+					let s = yBuf.channelPointer(ch)
+					let d = yF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
+				}
+
+				let xs = xc == 1 ? 0 : n
+				let ys = yc == 1 ? 0 : n
+				for ch in 0..<outCh {
+					calculus_integration(
+						xF64.advanced(by: ch * xs),
+						yF64.advanced(by: ch * ys),
+						zF64.advanced(by: ch * n),
+						stPtr.advanced(by: ch),
+						n
+					)
+					let dst = out.channelPointer(ch)
+					let src = zF64.advanced(by: ch * n)
+					for i in 0..<n { dst[i] = Element(src[i]) }
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(operand, into: &anchors)
+			_collectStreamAnchors(reset, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				operand: _weakenStreamBackEdges(operand, targeting: ids),
+				reset: _weakenStreamBackEdges(reset, targeting: ids)
+			)
+		}
 	}
 }
-public func Σₜ(_ x: Stream, reset: Stream = φ(count: 1)) -> some Stream {
+
+public func Σₜ<X: DSP.Stream, R: DSP.Stream>(_ x: X, reset: R) -> Integration.Ar<X, R>
+where X.Element == R.Element {
 	Integration.Ar(operand: x, reset: reset)
+}
+
+public func Σₜ<X: DSP.Stream>(_ x: X) -> some DSP.Stream<X.Element> {
+	Integration.Ar(operand: x, reset: φ(X.Element.self, count: 1))
 }

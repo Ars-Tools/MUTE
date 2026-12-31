@@ -1,219 +1,263 @@
 //
 //  Generator+Sin.swift
-//  MUTE
+//  MUTE.DSP — Sinusoidal Oscillator (`Sin.Kr` & `Sin.Ar`) Over `Float32` & `Float64`
 //
-//  Created by Kota on 7/10/R7.
-//
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-import func KSP.sinosc_bundle_create
-import func KSP.sinosc_bundle_execute
-import func KSP.sinosc_bundle_destroy
-import func Layout.zip
-import func Layout.broadcast
-import func simd.__sincospi_stret
-import func simd.fma
-import func CLK.times
-import typealias Auxiliary.Autorelease
-@usableFromInline
-enum Sin {
-	@usableFromInline
-	struct Kr<Freq: Signal<(Int, Frequency)>, Rate: Signal<(Int, Float64)>> {
-		@usableFromInline let freqs: Freq
-		@usableFromInline let ratio: Rate
-		@usableFromInline let count: Int
+
+import Foundation
+import Signal
+import simd
+
+public enum SinPhaseOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+
+	@inlinable @inline(__always)
+	public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		Element.vSub(lhs, rhs, into: out, count: count)
+		Element.vsMul(UnsafePointer(out), 2, into: out, count: count)
+		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
 	}
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let offset: Stream
+
+	@inlinable @inline(__always)
+	public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		Element.vsmsa(lhs, 2, -2 * rhs, into: out, count: count)
+		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
+	}
+
+	@inlinable @inline(__always)
+	public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		Element.vsmsa(rhs, -2, 2 * lhs, into: out, count: count)
+		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
 	}
 }
-extension Sin.Kr: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let factor = Mutex<(Array<Float64>, Array<Float64>, Array<Float64>)>((
-			.init(repeating: 1, count: count),
-			.init(repeating: 0, count: count),
-			.init(repeating: 0, count: count)
-		))
-		let ratio = ratio.sink { index, value in
-			factor.withLock {
-				switch (index, index) {
-				case ($0.0.indices, $0.1.indices):
-					let e = __sincospi_stret(fma(2, value, 1))
-					$0.0[index] = e.__cosval
-					$0.1[index] = e.__sinval
-				default:
-					assertionFailure("out of range")
+
+public enum Sin {
+	/// Control-rate sinusoidal oscillator (`Sin.Kr`) using lock-free `KrChannelBinding` + `vvSinPi`
+	/// with isolated per-instance phase accumulators (`sin(2π * (phase - ratio))` matching legacy convention `cos` at `ratio = 0.25`, `sin` at `ratio = 0.0`).
+	public struct Kr<Element: DSPScalar, FreqSig: Signal, RatioSig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let freqs: FreqSig
+		public let freqCount: Int
+		public let extractFreq: @Sendable (FreqSig.Element, Float64) -> (Int, Float64)
+		public let ratio: RatioSig
+		public let ratioCount: Int
+		public let extractRatio: @Sendable (RatioSig.Element) -> (Int, Float64)
+
+		public init(
+			freqs: FreqSig, freqCount: Int, extractFreq: @escaping @Sendable (FreqSig.Element, Float64) -> (Int, Float64),
+			ratio: RatioSig, ratioCount: Int, extractRatio: @escaping @Sendable (RatioSig.Element) -> (Int, Float64)
+		) {
+			self.freqs = freqs
+			self.freqCount = freqCount
+			self.extractFreq = extractFreq
+			self.ratio = ratio
+			self.ratioCount = ratioCount
+			self.extractRatio = extractRatio
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(freqCount, ratioCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let outCh = try strictBroadcast(lhs: freqCount, rhs: ratioCount)
+			let fc = freqCount
+			let rc = ratioCount
+			let extF = extractFreq
+			let fBind = KrChannelBinding<Float64>(signal: freqs, channelCount: fc, initial: 0.0) { raw in extF(raw, sampleRate) }
+			let rBind = KrChannelBinding<Float64>(signal: ratio, channelCount: rc, initial: 0.0, transform: extractRatio)
+			let state = Phasor.PhaseAccumulator(count: outCh)
+
+			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					state.reset()
+				}
+				let n = ctx.frameCount
+				fBind.withValues { fv, fs in
+					rBind.withValues { rv, rs in
+						for ch in 0..<outCh {
+							let dt = fv[(fc == 1 ? 0 : ch) * fs]
+							let phaseOff = rv[(rc == 1 ? 0 : ch) * rs]
+							let ph0 = state.phases[ch]
+							let dst = out.channelPointer(ch)
+							Element.ramp(initial: Element(2.0 * (ph0 - phaseOff)), increment: Element(2.0 * dt), into: dst, count: n)
+							Element.vvSinPi(UnsafePointer(dst), into: dst, count: n)
+							var nextPh = ph0 + Float64(n) * dt
+							nextPh -= nextPh.rounded(.down)
+							state.phases[ch] = nextPh
+						}
+					}
 				}
 			}
 		}
-		let freqs = freqs.sink { index, value in
-			factor.withLock {
-				switch index {
-				case $0.2.indices:
-					$0.2[index] = value.increment(for: interval)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-		}
-		switch count {
-		case ...0:
-			throw Error.invalidChannel
-		case ..<8:
-			return {
-				let (c, s, ω) = withExtendedLifetime((ratio, freqs)) { factor.withLock(\.self) }
-				let r = vDSP.hypot(c, s)
-				let θ = vForce.atan2(x: c, y: s)
-				var phasor = UnsafeMutableBufferPointer(start: $2, count: $1)
-				vDSP.formRamp(withInitialValue: .init($0.times(of: interval, rounding: .some(.roundHalfAwayFromZero)).quotient), increment: 1, result: &phasor)
-				for (r, θ, ω, var target) in zip(r, θ, ω, fold(start: $2, count: $1, stream: count, period: $3)).reversed() {
-					vDSP.add(multiplication: (phasor, 2 * .pi * ω), -θ, result: &target)
-					vForce.cos(target, result: &target)
-					vDSP.multiply(r, target, result: &target)
-				}
-			}
-		default:
-			let memory = Autorelease.Object(object: sinosc_bundle_create(count)) {
-				sinosc_bundle_destroy($0)
-			}
-			return {
-				let (c, s, ω) = withExtendedLifetime((ratio, freqs)) { factor.withLock(\.self) }
-				sinosc_bundle_execute(memory.reference,
-									  c, 1,
-									  s, 1,
-									  ω, 1,
-									  $2, $3,
-									  $0.samples(for: interval), $1)
-			}
-		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
+
+	public typealias Ar<Phase: Stream, Offset: Stream> = BinaryOp.Ar<SinPhaseOp<Phase.Element>, Phase, Offset>
+		where Phase.Element == Offset.Element
 }
-extension Sin.Ar: OperatorBinary.DSP {
-	@inlinable
-	var lhs: Stream {
-		phasor
-	}
-	@inlinable
-	var rhs: Stream {
-		offset
-	}
-	@inlinable
-	func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-		vDSP.multiply(subtraction: (x, y), 2, result: &z)
-		vForce.sinPi(z, result: &z)
-	}
+
+// MARK: - Phase-Driven `sin(phase:ratio:)` Overloads
+
+@inlinable
+public func sin<P: Stream, R: Stream>(phase: P, ratio: R) -> BinaryOp.Ar<SinPhaseOp<P.Element>, P, R>
+where P.Element == R.Element {
+	BinaryOp.Ar(lhs: phase, rhs: ratio)
 }
-// Phase Ar
-public func sin(phase: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	Sin.Ar(phasor: phase, offset: const(ratio, count: phase.count))
+
+@inlinable
+public func sin<P: Stream>(phase: P, ratio: P.Element = .zero) -> BinaryOp.ScalarHe<SinPhaseOp<P.Element>, P> {
+	BinaryOp.ScalarHe(stream: phase, scalar: ratio, scalarIsLHS: false)
 }
-public func sin(phase: Stream, ratio: some Signal<Float64>) -> some Stream {
-	sin(phase: phase, ratio: ratio.repeat(count: phase.count))
+
+@inlinable
+public func sin<P: Stream, Sig: Signal>(phase: P, ratio: Sig) -> BinaryOp.Kr<SinPhaseOp<P.Element>, P, Sig>
+where Sig.Element == P.Element {
+	BinaryOp.Kr(stream: phase, control: ratio, controlCount: 1, scalarIsLHS: false) { (0, $0) }
 }
-public func sin(phase: Stream, ratio: some Collection<Float64>) -> some Stream {
-	sin(phase: phase, ratio: ratio.prefix(count: phase.count))
+
+@inlinable
+public func sin<P: Stream, Sig: Signal>(phase: P, ratio: Sig) -> BinaryOp.Kr<SinPhaseOp<P.Element>, P, Sig>
+where Sig.Element == (Int, P.Element) {
+	BinaryOp.Kr(stream: phase, control: ratio, controlCount: phase.count, scalarIsLHS: false) { $0 }
 }
-@_disfavoredOverload
-public func sin(phase: Stream, ratio: Float64...) -> some Stream {
-	sin(phase: phase, ratio: ratio)
+
+@inlinable
+public func sin<P: Stream, C: Collection>(phase: P, ratio: C) -> BinaryOp.Kr<SinPhaseOp<P.Element>, P, SequenceSignal<Array<(Int, P.Element)>>>
+where C.Element == P.Element, C: Sendable {
+	BinaryOp.Kr(stream: phase, control: ratio.indexedSignal(), controlCount: ratio.count, scalarIsLHS: false) { $0 }
 }
-public func sin(phase: Stream, ratio: Stream) -> some Stream {
-	Sin.Ar(phasor: phase, offset: ratio)
-}
-// Freqs Ar
-public func sin(freqs: Stream, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
+
+// MARK: - Audio-Rate Frequency `sin(freqs: Stream, ...)` Overloads
+
+@inlinable
+public func sin<F: Stream>(freqs: F, ratio: F.Element = .zero) -> BinaryOp.ScalarHe<SinPhaseOp<F.Element>, Phasor.Ar<F>> {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
-public func sin(freqs: Stream, ratio: some Signal<Float64>) -> some Stream {
+
+@inlinable
+public func sin<F: Stream, R: Stream>(freqs: F, ratio: R) -> BinaryOp.Ar<SinPhaseOp<F.Element>, Phasor.Ar<F>, R>
+where F.Element == R.Element {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
-public func sin(freqs: Stream, ratio: some Collection<Float64>) -> some Stream {
+
+@inlinable
+public func sin<F: Stream, Sig: Signal>(freqs: F, ratio: Sig) -> BinaryOp.Kr<SinPhaseOp<F.Element>, Phasor.Ar<F>, Sig>
+where Sig.Element == F.Element {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }
-@_disfavoredOverload
-public func sin(freqs: Stream, ratio: Float64...) -> some Stream {
-	sin(phase: phasor(freqs: freqs), ratio: ratio)
+
+// MARK: - Control-Rate `Signal` & Constant Frequency `sin(freqs:...)` Overloads
+
+public func sin<Element: DSPScalar, FSig: Signal, F: Frequency>(
+	_ type: Element.Type = Float64.self,
+	freqs: FSig,
+	ratio: Float64 = 0.25,
+	count: Int = 1
+) -> Sin.Kr<Element, FSig, JustSignal<Float64>> where FSig.Element == F {
+	Sin.Kr(
+		freqs: freqs, freqCount: 1, extractFreq: { f, sr in (0, f.increment(sampleRate: sr)) },
+		ratio: JustSignal(ratio), ratioCount: count, extractRatio: { (0, $0) }
+	)
 }
-// Pub<Freq>
-public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
-	Sin.Kr(freqs: freqs, ratio: ratio, count: count)
+
+public func sin<FSig: Signal>(
+	freqs: FSig,
+	ratio: Float64 = 0.25,
+	count: Int = 1
+) -> Sin.Kr<Float64, FSig, JustSignal<Float64>> where FSig.Element == any Frequency {
+	Sin.Kr(
+		freqs: freqs, freqCount: 1, extractFreq: { f, sr in (0, f.increment(sampleRate: sr)) },
+		ratio: JustSignal(ratio), ratioCount: count, extractRatio: { (0, $0) }
+	)
 }
-public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<Float64>, count: Int) -> some Stream {
-	sin(freqs: freqs, ratio: ratio.repeat(count: count), count: count)
+
+public func sin<FSig: Signal, RSig: Signal, F: Frequency>(
+	freqs: FSig,
+	ratio: RSig,
+	count: Int = 1
+) -> Sin.Kr<Float64, FSig, RSig> where FSig.Element == F, RSig.Element == Float64 {
+	Sin.Kr(
+		freqs: freqs, freqCount: max(1, count), extractFreq: { f, sr in (0, f.increment(sampleRate: sr)) },
+		ratio: ratio, ratioCount: 1, extractRatio: { (0, $0) }
+	)
 }
-public func sin(freqs: some Signal<(Int, Frequency)>, ratio: some Collection<Float64>) -> some Stream {
-	Sin.Kr(freqs: freqs, ratio: ratio.prefix(count: ratio.count), count: ratio.count)
+
+public func sin<FSig: Signal, RSig: Signal>(
+	freqs: FSig,
+	ratio: RSig,
+	count: Int = 1
+) -> Sin.Kr<Float64, FSig, RSig> where FSig.Element == any Frequency, RSig.Element == Float64 {
+	Sin.Kr(
+		freqs: freqs, freqCount: max(1, count), extractFreq: { f, sr in (0, f.increment(sampleRate: sr)) },
+		ratio: ratio, ratioCount: 1, extractRatio: { (0, $0) }
+	)
 }
-@_disfavoredOverload
-public func sin(freqs: some Signal<(Int, Frequency)>, ratio: Float64...) -> some Stream {
-	sin(freqs: freqs, ratio: ratio)
+
+public func sin<FSig: Signal, F: Frequency>(
+	freqs: FSig,
+	ratio: Float64 = 0.25,
+	count: Int
+) -> Sin.Kr<Float64, FSig, JustSignal<Float64>> where FSig.Element == (Int, F) {
+	Sin.Kr(
+		freqs: freqs, freqCount: count, extractFreq: { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) },
+		ratio: JustSignal(ratio), ratioCount: 1, extractRatio: { (0, $0) }
+	)
 }
-public func sin(freqs: some Signal<(Int, Frequency)>, ratio: Stream) -> some Stream {
-	Sin.Ar(phasor: phasor(freqs: freqs, count: ratio.count), offset: ratio)
+
+public func sin<FSig: Signal, RSig: Signal, F: Frequency>(
+	freqs: FSig,
+	ratio: RSig,
+	count: Int
+) -> Sin.Kr<Float64, FSig, RSig> where FSig.Element == (Int, F), RSig.Element == (Int, Float64) {
+	Sin.Kr(
+		freqs: freqs, freqCount: count, extractFreq: { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) },
+		ratio: ratio, ratioCount: count, extractRatio: { $0 }
+	)
 }
-// Pub<Freq>
-public func sin(freqs: some Signal<Frequency>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
-	sin(freqs: freqs.repeat(count: count), ratio: ratio, count: count)
+
+public func sin<Element: DSPScalar, C: Collection>(
+	_ type: Element.Type = Float64.self,
+	freqs: C,
+	ratio: [Float64] = [0.25]
+) -> Sin.Kr<Element, SequenceSignal<Array<(Int, C.Element)>>, SequenceSignal<Array<(Int, Float64)>>>
+where C.Element: Frequency {
+	Sin.Kr(
+		freqs: freqs.indexedSignal(), freqCount: freqs.count, extractFreq: { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) },
+		ratio: ratio.indexedSignal(), ratioCount: ratio.count, extractRatio: { $0 }
+	)
 }
-public func sin(freqs: some Signal<Frequency>, ratio: some Signal<Float64>, count: Int) -> some Stream {
-	sin(freqs: freqs.repeat(count: count), ratio: ratio.repeat(count: count), count: count)
-}
-public func sin(freqs: some Signal<Frequency>, ratio: some Collection<Float64>) -> some Stream {
-	Sin.Kr(freqs: freqs.repeat(count: ratio.count), ratio: ratio.prefix(count: ratio.count), count: ratio.count)
-}
-@_disfavoredOverload
-public func sin(freqs: some Signal<Frequency>, ratio: Float64...) -> some Stream {
-	sin(freqs: freqs, ratio: ratio)
-}
-public func sin(freqs: some Signal<Frequency>) -> some Stream {
-	sin(freqs: freqs, ratio: 0.25)
-}
-public func sin(freqs: some Signal<Frequency>, ratio: Stream) -> some Stream {
-	sin(freqs: freqs.repeat(count: ratio.count), ratio: ratio)
-}
-//
-public func sin(freqs: some Collection<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	Sin.Kr(freqs: freqs.prefix(count: freqs.count), ratio: ratio, count: freqs.count)
-}
-public func sin(freqs: some Collection<Frequency>, ratio: some Signal<Float64>) -> some Stream {
-	sin(freqs: freqs, ratio: ratio.repeat(count: freqs.count))
-}
-public func sin(freqs: some Collection<Frequency>, ratio: some Collection<Float64>) -> some Stream {
-	sin(freqs: freqs, ratio: ratio.prefix(count: freqs.count))
-}
-@_disfavoredOverload
-public func sin(freqs: some Collection<Frequency>, ratio: Float64...) -> some Stream {
-	sin(freqs: freqs, ratio: ratio)
-}
-public func sin(freqs: some Collection<Frequency>, ratio: Stream) -> some Stream {
-	Sin.Ar(phasor: phasor(freqs: freqs), offset: ratio)
-}
-//
-@_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: some Signal<(Int, Float64)>) -> some Stream {
-	Sin.Kr(freqs: freqs.prefix(count: freqs.count), ratio: ratio, count: freqs.count)
-}
-@_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: some Signal<Float64>) -> some Stream {
-	sin(freqs: freqs, ratio: ratio.repeat(count: freqs.count))
-}
-@_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: some Collection<Float64>) -> some Stream {
-	sin(freqs: freqs, ratio: ratio.prefix(count: freqs.count))
-}
-@_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: Float64...) -> some Stream {
-	sin(freqs: freqs, ratio: ratio)
+
+public func sin(
+	freqs: [any Frequency],
+	ratio: [Float64] = [0.25]
+) -> Sin.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>, SequenceSignal<Array<(Int, Float64)>>> {
+	Sin.Kr(
+		freqs: freqs.indexedSignal(), freqCount: freqs.count, extractFreq: { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) },
+		ratio: ratio.indexedSignal(), ratioCount: ratio.count, extractRatio: { $0 }
+	)
 }
 
 @_disfavoredOverload
-public func sin(freqs: Frequency..., ratio: Stream) -> some Stream {
+public func sin(
+	freqs: (any Frequency)...,
+	ratio: Float64...
+) -> Sin.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>, SequenceSignal<Array<(Int, Float64)>>> {
+	sin(freqs: freqs, ratio: ratio.isEmpty ? [0.25] : ratio)
+}
+
+public func sin<Element: DSPScalar>(
+	_ type: Element.Type,
+	freqs: Float64...,
+	ratio: Float64 = 0.25
+) -> Sin.Kr<Element, SequenceSignal<Array<(Int, Float64)>>, SequenceSignal<Array<(Int, Float64)>>> {
+	sin(type, freqs: freqs, ratio: [ratio])
+}
+
+public func sin<R: Stream>(
+	freqs: (any Frequency)...,
+	ratio: R
+) -> BinaryOp.Ar<SinPhaseOp<Float64>, Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>, R>
+where R.Element == Float64 {
 	sin(phase: phasor(freqs: freqs), ratio: ratio)
 }

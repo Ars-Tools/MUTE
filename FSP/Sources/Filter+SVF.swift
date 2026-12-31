@@ -1,138 +1,305 @@
 //
 //  Filter+SVF.swift
-//  MUTE
+//  MUTE.FSP — Chamberlin / Topology-Preserving State-Variable Filter (`Filter.SVF.Kr` & `Filter.SVF.Ar`)
 //
-//  Created by Kota on 10/7/26.
-//
-import func DSP.`repeat`
-import typealias DSP.Filter
-import Signal
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Accelerate.vDSP
-import typealias CoreMedia.CMTime
-import func Layout.broadcast
-import func KSP.state_variable_filter_static
-import func KSP.state_variable_filter_active
-import protocol DSP.Frequency
-import protocol DSP.Stream
-import typealias DSP.Filter
-import typealias DSP.Instance
-extension Filter {
-    @usableFromInline
-    enum SVF {
-        @usableFromInline
-        struct Kr<Cutoff: Signal<(Int, Frequency)>, Factor: Signal<(Int, Float64)>> {
-            @usableFromInline let source: Stream
-            @usableFromInline let cutoff: Cutoff
-            @usableFromInline let factor: Factor
-        }
-        @usableFromInline
-        struct Ar {
-            @usableFromInline let source: Stream
-            @usableFromInline let cutoff: Stream
-            @usableFromInline let factor: Stream
-        }
-    }
-}
-extension Filter.SVF.Kr: Stream {
-    @usableFromInline
-    var count: Int {
-        source.count * 3
-    }
-    @usableFromInline
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-        let latest = Mutex<Array<(SIMD2<Float64>, Float64, Float64)>>(.init(repeating: (.zero, 0.0, 0.5.squareRoot()), count: source.count))
-        let cutoff = cutoff.sink { index, value in
-            latest.withLock {
-                switch index {
-                case $0.indices:
-                    $0[index].1 = value.increment(for: interval)
-                default:
-                    assertionFailure("out of range")
-                }
-            }
-        }
-        let factor = factor.sink { index, value in
-            latest.withLock {
-                switch index {
-                case $0.indices:
-                    $0[index].2 = value
-                default:
-                    assertionFailure("out of range")
-                }
-            }
-        }
-        return { moment, length, target, stride in
-            kernel(moment, length, target, stride)
-            withExtendedLifetime((cutoff, factor)) {
-                latest.withLock {
-                    for (offset, element) in $0.indices.enumerated().reversed() {
-                        state_variable_filter_static(target.advanced(by: offset * stride),
-                                                     target.advanced(by: offset * stride), stride * $0.count,
-                                                     $0[element].1, $0[element].2,
-                                                     &$0[element].0, length)
-                    }
-                }
-            }
-        }
-    }
-}
-extension Filter.SVF.Ar: Stream {
-    @usableFromInline
-    var count: Int {
-        broadcast(x: source.count, y: cutoff.count, z: factor.count) * 3
-    }
-    @usableFromInline
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let xk = try source(interval: interval, capacity: capacity, instance: &instance)
-        let yk = try cutoff(interval: interval, capacity: capacity, instance: &instance)
-        let zk = try factor(interval: interval, capacity: capacity, instance: &instance)
-        let xc = source.count
-        let yc = cutoff.count
-        let zc = factor.count
-        let T₀ = interval.seconds
-        switch broadcast(x: xc, y: yc, z: zc) {
-        case let wc:
-            let latest = Mutex<Array<SIMD2<Float64>>>(.init(repeating: .zero, count: wc))
-            return { moment, length, result, ws in
-                let l = result.advanced(by: 0 * ws * wc)
-                let b = result.advanced(by: 1 * ws * wc)
-                let h = result.advanced(by: 2 * ws * wc)
-                let ls = broadcast(x: wc, y: xc, z: ws)
-                let bs = broadcast(x: wc, y: yc, z: ws)
-                let hs = broadcast(x: wc, y: zc, z: ws)
-                xk(moment, length, l, ws)
-                yk(moment, length, b, ws)
-                zk(moment, length, h, ws)
-                for offset in 0..<yc {
-                    var ω₀ = UnsafeMutableBufferPointer(start: b.advanced(by: offset * ws), count: length)
-                    vDSP.multiply(T₀, ω₀, result: &ω₀)
-                }
-                latest.withLock {
-                    for (offset, element) in $0.indices.enumerated().reversed() {
-                        state_variable_filter_active(l.advanced(by: offset * ls),
-                                                     l.advanced(by: offset * ws), ws,
-                                                     b.advanced(by: offset * bs),
-                                                     h.advanced(by: offset * hs),
-                                                     &$0[element], length)
-                    }
-                }
-            }
-        }
-    }
 
+import Accelerate
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
+import Signal
+
+extension DSP.Filter {
+	public enum SVF {
+		public struct Kr<Source: DSP.Stream, Cutoff: Signal, Factor: Signal>: DSP.Stream, _GraphRewrite
+		where Cutoff.Element == (Int, any DSP.Frequency), Factor.Element == (Int, Float64) {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let cutoff: Cutoff
+			public let cutoffChannels: Int
+			public let factor: Factor
+			public let factorChannels: Int
+
+			public init(
+				source: Source,
+				cutoff: Cutoff,
+				cutoffChannels: Int? = nil,
+				factor: Factor,
+				factorChannels: Int? = nil
+			) {
+				self.source = source
+				self.cutoff = cutoff
+				self.cutoffChannels = cutoffChannels ?? source.count
+				self.factor = factor
+				self.factorChannels = factorChannels ?? source.count
+			}
+
+			@inlinable
+			public var count: Int {
+				fspPreviewBroadcast(fspPreviewBroadcast(source.count, cutoffChannels), factorChannels) * 3
+			}
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let xk = try source(sampleRate: sampleRate, capacity: capacity)
+				let xc = xk.count
+				let wc = try strictBroadcast(lhs: try strictBroadcast(lhs: xc, rhs: cutoffChannels), rhs: factorChannels)
+				let cc = cutoffChannels
+				let qc = factorChannels
+
+				let pqBox = TripleBufferMailbox<SIMD2<Float64>>(
+					count: wc,
+					repeating: SIMD2<Float64>(0.0, 0.5.squareRoot())
+				)
+				let bag = SubscriptionBag()
+				bag.insert(cutoff.subscribe { [pqBox] pair in
+					let (idx, freq) = pair
+					let inc = freq.increment(sampleRate: sampleRate)
+					pqBox.writeBatch { buf in
+						if cc == 1 {
+							for ch in 0..<wc { buf[ch].x = inc }
+						} else if idx >= 0 && idx < wc {
+							buf[idx].x = inc
+						}
+					}
+				})
+				bag.insert(factor.subscribe { [pqBox] pair in
+					let (idx, q) = pair
+					pqBox.writeBatch { buf in
+						if qc == 1 {
+							for ch in 0..<wc { buf[ch].y = q }
+						} else if idx >= 0 && idx < wc {
+							buf[idx].y = q
+						}
+					}
+				})
+
+				let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: wc)
+				let elemBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+				let f64Bytes = align64((xc + 3 * wc) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = elemBytes + f64Bytes
+
+				return DSP.Kernel(
+					count: 3 * wc,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + xk.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let stPtr = state.start.assumingMemoryBound(to: SIMD2<Float64>.self)
+					if ctx.flags.contains(.reset) {
+						for ch in 0..<wc { stPtr[ch] = .zero }
+					}
+					let pqPtr = withExtendedLifetime(bag) { pqBox.readPointer() }
+					let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+					xk.render(ctx.advancingWorkspace(by: totalScratch), xBuf)
+
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let yF64 = xF64.advanced(by: xc * n)
+					for ch in 0..<xc {
+						let s = xBuf.channelPointer(ch)
+						let d = xF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+
+					let xs = xc == 1 ? 0 : n
+					let ldy = wc * n
+					for ch in 0..<wc {
+						let pq = pqPtr[ch]
+						state_variable_filter_static(
+							xF64.advanced(by: ch * xs),
+							yF64.advanced(by: ch * n),
+							ldy,
+							pq.x,
+							pq.y,
+							stPtr.advanced(by: ch),
+							n
+						)
+					}
+					for ch in 0..<(3 * wc) {
+						let s = yF64.advanced(by: ch * n)
+						let d = out.channelPointer(ch)
+						for i in 0..<n { d[i] = Element(s[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(
+					source: _weakenStreamBackEdges(source, targeting: ids),
+					cutoff: cutoff,
+					cutoffChannels: cutoffChannels,
+					factor: factor,
+					factorChannels: factorChannels
+				)
+			}
+		}
+
+		public struct Ar<Source: DSP.Stream, Cutoff: DSP.Stream, Factor: DSP.Stream>: DSP.Stream, _GraphRewrite
+		where Source.Element == Cutoff.Element, Cutoff.Element == Factor.Element {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let cutoff: Cutoff
+			public let factor: Factor
+
+			public init(source: Source, cutoff: Cutoff, factor: Factor) {
+				self.source = source
+				self.cutoff = cutoff
+				self.factor = factor
+			}
+
+			@inlinable
+			public var count: Int {
+				fspPreviewBroadcast(fspPreviewBroadcast(source.count, cutoff.count), factor.count) * 3
+			}
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let xk = try source(sampleRate: sampleRate, capacity: capacity)
+				let yk = try cutoff(sampleRate: sampleRate, capacity: capacity)
+				let zk = try factor(sampleRate: sampleRate, capacity: capacity)
+				let xc = xk.count
+				let yc = yk.count
+				let zc = zk.count
+				let wc = try strictBroadcast(lhs: try strictBroadcast(lhs: xc, rhs: yc), rhs: zc)
+				let dt = 1.0 / sampleRate
+
+				let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: wc)
+				let elemBytes = align64((xc + yc + zc) * capacity * MemoryLayout<Element>.stride)
+				let f64Bytes = align64((xc + yc + zc + 3 * wc) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = elemBytes + f64Bytes
+				let childWS = max(xk.workspaceByteCount, max(yk.workspaceByteCount, zk.workspaceByteCount))
+
+				return DSP.Kernel(
+					count: 3 * wc,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + childWS
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let stPtr = state.start.assumingMemoryBound(to: SIMD2<Float64>.self)
+					if ctx.flags.contains(.reset) {
+						for ch in 0..<wc { stPtr[ch] = .zero }
+					}
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					let elemStride = capacity * MemoryLayout<Element>.stride
+					let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+					let yBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xc * elemStride, channelCount: yc, frameCount: n, stride: n)
+					let zBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: (xc + yc) * elemStride, channelCount: zc, frameCount: n, stride: n)
+					xk.render(subCtx, xBuf)
+					yk.render(subCtx, yBuf)
+					zk.render(subCtx, zBuf)
+
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let pF64 = xF64.advanced(by: xc * n)
+					let qF64 = pF64.advanced(by: yc * n)
+					let outF64 = qF64.advanced(by: zc * n)
+
+					for ch in 0..<xc {
+						let s = xBuf.channelPointer(ch)
+						let d = xF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+					for ch in 0..<yc {
+						let s = yBuf.channelPointer(ch)
+						let d = pF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value * dt }
+					}
+					for ch in 0..<zc {
+						let s = zBuf.channelPointer(ch)
+						let d = qF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+
+					let xs = xc == 1 ? 0 : n
+					let ps = yc == 1 ? 0 : n
+					let qs = zc == 1 ? 0 : n
+					let ldy = wc * n
+					for ch in 0..<wc {
+						state_variable_filter_active(
+							xF64.advanced(by: ch * xs),
+							outF64.advanced(by: ch * n),
+							ldy,
+							pF64.advanced(by: ch * ps),
+							qF64.advanced(by: ch * qs),
+							stPtr.advanced(by: ch),
+							n
+						)
+					}
+					for ch in 0..<(3 * wc) {
+						let s = outF64.advanced(by: ch * n)
+						let d = out.channelPointer(ch)
+						for i in 0..<n { d[i] = Element(s[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+				_collectStreamAnchors(cutoff, into: &anchors)
+				_collectStreamAnchors(factor, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(
+					source: _weakenStreamBackEdges(source, targeting: ids),
+					cutoff: _weakenStreamBackEdges(cutoff, targeting: ids),
+					factor: _weakenStreamBackEdges(factor, targeting: ids)
+				)
+			}
+		}
+	}
 }
-public func filter(_ source: Stream, svf: (ω₀: some Signal<(Int, Frequency)>, quality: some Signal<(Int, Float64)>)) -> some Stream {
-    Filter.SVF.Kr(source: source, cutoff: svf.ω₀, factor: svf.quality)
+
+public func filter<S: DSP.Stream, Freq: DSP.Frequency, CSig: Signal<(Int, Freq)>, QSig: Signal<(Int, Float64)>>(
+	_ source: S,
+	svf: (ω₀: CSig, quality: QSig)
+) -> DSP.Filter.SVF.Kr<S, MapSignal<CSig, (Int, any DSP.Frequency)>, QSig> {
+	DSP.Filter.SVF.Kr(
+		source: source,
+		cutoff: svf.ω₀.map { ($0.0, $0.1 as any DSP.Frequency) },
+		cutoffChannels: source.count,
+		factor: svf.quality,
+		factorChannels: source.count
+	)
 }
-public func filter(_ source: Stream, svf: (ω₀: some Signal<Frequency>, quality: some Signal<Float64>)) -> some Stream {
-    filter(source, svf: (svf.ω₀.repeat(count: source.count), svf.quality.repeat(count: source.count)))
+
+public func filter<S: DSP.Stream, Freq: DSP.Frequency, CSig: Signal<Freq>, QSig: Signal<Float64>>(
+	_ source: S,
+	svf: (ω₀: CSig, quality: QSig)
+) -> DSP.Filter.SVF.Kr<S, MapSignal<CSig, (Int, any DSP.Frequency)>, MapSignal<QSig, (Int, Float64)>> {
+	DSP.Filter.SVF.Kr(
+		source: source,
+		cutoff: svf.ω₀.map { (0, $0 as any DSP.Frequency) },
+		cutoffChannels: 1,
+		factor: svf.quality.map { (0, $0) },
+		factorChannels: 1
+	)
 }
-public func filter(_ source: Stream, svf: (ω₀: Frequency, quality: Float64)) -> some Stream {
-    filter(source, svf: (`repeat`(svf.ω₀, count: source.count), `repeat`(svf.quality, count: source.count)))
+
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(
+	_ source: S,
+	svf: (ω₀: Freq, quality: Float64)
+) -> DSP.Filter.SVF.Kr<S, JustSignal<(Int, any DSP.Frequency)>, JustSignal<(Int, Float64)>> {
+	DSP.Filter.SVF.Kr(
+		source: source,
+		cutoff: JustSignal((0, svf.ω₀ as any DSP.Frequency)),
+		cutoffChannels: 1,
+		factor: JustSignal((0, svf.quality)),
+		factorChannels: 1
+	)
 }
-public func filter(_ source: Stream, svf: (ω₀: Stream, quality: Stream)) -> some Stream {
-    Filter.SVF.Ar(source: source, cutoff: svf.ω₀, factor: svf.quality)
+
+public func filter<S: DSP.Stream, C: DSP.Stream, Q: DSP.Stream>(
+	_ source: S,
+	svf: (ω₀: C, quality: Q)
+) -> DSP.Filter.SVF.Ar<S, C, Q> where S.Element == C.Element, C.Element == Q.Element {
+	DSP.Filter.SVF.Ar(source: source, cutoff: svf.ω₀, factor: svf.quality)
 }

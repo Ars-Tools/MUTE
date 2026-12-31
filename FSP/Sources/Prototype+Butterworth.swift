@@ -60,106 +60,114 @@ func butterworth(apf n: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<
 	})
 }
 // LPF
-public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<(Int, Freq)>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
-}
-public func filter(_ source: Stream, lpf ω₀: some Sequence<Frequency>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<Freq>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: Frequency, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, lpf ω₀: Seq, butterworth order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
 	let (H₁, H₂) = butterworth(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: Stream, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq, butterworth order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = butterworth(lpf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, lpf ω₀: C, butterworth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = butterworth(lpf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HPF
-public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<(Int, Freq)>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
-}
-public func filter(_ source: Stream, hpf ω₀: some Sequence<Frequency>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<Freq>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: Frequency, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, hpf ω₀: Seq, butterworth order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
 	let (H₁, H₂) = butterworth(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: Stream, butterwoth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, hpf ω₀: C, butterworth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = butterworth(hpf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+@_disfavoredOverload
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, hpf ω₀: C, butterwoth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	filter(source, hpf: ω₀, butterworth: order)
 }
 // BPF
-public func filter(_ source: Stream, bpf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, bpf ω₀: some Signal<(Int, Freq)>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(bpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, bpf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(bpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
-}
-public func filter(_ source: Stream, bpf ω₀: some Sequence<Frequency>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, bpf ω₀: some Signal<Freq>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(bpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, bpf ω₀: Frequency, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, bpf ω₀: Seq, butterworth order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
 	let (H₁, H₂) = butterworth(bpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, bpf ω₀: Stream, butterwoth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(bpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, bpf ω₀: Freq, butterworth order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = butterworth(bpf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, bpf ω₀: C, butterworth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = butterworth(bpf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+@_disfavoredOverload
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, bpf ω₀: C, butterwoth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	filter(source, bpf: ω₀, butterworth: order)
 }
 // APF
-public func filter(_ source: Stream, apf ω₀: some Signal<(Int, Frequency)>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, apf ω₀: some Signal<(Int, Freq)>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(apf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, apf ω₀: some Signal<Frequency>, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(apf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
-}
-public func filter(_ source: Stream, apf ω₀: some Sequence<Frequency>, butterworth order: Int) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, apf ω₀: some Signal<Freq>, butterworth order: Int) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = butterworth(apf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, apf ω₀: Frequency, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(apf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, apf ω₀: Seq, butterworth order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let (H₁, H₂) = butterworth(apf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, apf ω₀: Stream, butterworth order: Int) -> some Stream {
-    let (H₁, H₂) = butterworth(apf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, apf ω₀: Freq, butterworth order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = butterworth(apf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+}
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, apf ω₀: C, butterworth order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = butterworth(apf: order)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }

@@ -1,165 +1,223 @@
 //
 //  Mix+Pair.swift
-//  MUTE
+//  MUTE.DSP — Crossfade Pair Mixer (`mix(a, b, ratio:mode:)`) (`Kr` & `Ar`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import typealias Synchronization.Mutex
-import func Layout.broadcast
-import typealias Accelerate.vDSP
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import func simd.simd_clamp
-import func simd.__sincospi_stret
+
+import Foundation
+import Signal
+import simd
+
 public enum Pair {
 	public enum Mode: Sendable {
 		case linear
-		case trigonometric
+		case power
 	}
-	@usableFromInline
-	struct Kr<Weight: Signal<(Int, Float64)>> {
-		@usableFromInline let x: Stream
-		@usableFromInline let y: Stream
-		@usableFromInline let z: Weight
-		@usableFromInline let w: Mode
-	}
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let x: Stream
-		@usableFromInline let y: Stream
-		@usableFromInline let z: Stream
-		@usableFromInline let w: Mode
-	}
-}
-extension Pair.Mode {
-	@inlinable @inline(__always)
-	func callAsFunction(a: some AccelerateBuffer<Float64>, b: some AccelerateBuffer<Float64>, c: Float64, d: inout some AccelerateMutableBuffer<Float64>) {
-		switch self {
-		case.linear:
-			vDSP.linearInterpolate(a, b, using: c, result: &d)
-		case.trigonometric:
-			let r = __sincospi_stret(simd_clamp(c, 0, 1) * 0.5)
-			vDSP.add(multiplication: (a, r.__cosval), multiplication: (b, r.__sinval), result: &d)
+
+	public struct Kr<A: Stream, B: Stream, WeightSig: Signal>: Stream, _GraphRewrite
+	where A.Element == B.Element {
+		public typealias Element = A.Element
+		public let a: A
+		public let b: B
+		public let ratio: WeightSig
+		public let ratioCount: Int
+		public let mode: Mode
+		public let extract: @Sendable (WeightSig.Element) -> (Int, Float64)
+
+		public init(
+			a: A, b: B,
+			ratio: WeightSig, ratioCount: Int,
+			mode: Mode = .linear,
+			extract: @escaping @Sendable (WeightSig.Element) -> (Int, Float64)
+		) {
+			self.a = a
+			self.b = b
+			self.ratio = ratio
+			self.ratioCount = ratioCount
+			self.mode = mode
+			self.extract = extract
 		}
-	}
-	@inlinable @inline(__always)
-	func callAsFunction(a: some AccelerateBuffer<Float64>, b: some AccelerateBuffer<Float64>, c: some AccelerateBuffer<Float64>, d: inout some AccelerateMutableBuffer<Float64>) {
-		switch self {
-		case.linear:
-			break
-		case.trigonometric:
-			break
-		}
-	}
-}
-extension Pair.Kr: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: x.count, y: y.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try x(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try y(interval: interval, capacity: capacity, instance: &instance)
-		let xc = x.count
-		let yc = y.count
-		switch broadcast(x: xc, y: yc) {
-		case xc:
-			let weight = Mutex<Array<Float64>>(.init(repeating: .zero, count: xc))
-			let cancel = z.sink { index, value in
-				weight.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(a.count, b.count, ratioCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let ak = try a(sampleRate: sampleRate, capacity: capacity)
+			let bk = try b(sampleRate: sampleRate, capacity: capacity)
+			let ac = ak.count
+			let bc = bk.count
+			let outCh = try strictBroadcast(ac, bc, ratioCount)
+
+			let binding = KrChannelBinding<Element>(signal: ratio, channelCount: ratioCount, initial: .zero) {
+				let (idx, raw) = extract($0)
+				return (idx, Element(raw))
 			}
-			return { moment, length, target, stride in
-				let weight = withExtendedLifetime(cancel) { weight.withLock(\.self) }
-				let ys = broadcast(target: xc, source: yc, stride: length)
-				xk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let source = $0.baseAddress else { return }
-					yk(moment, length, source, length)
-					for (offset, weight) in weight.enumerated() {
-						var result = UnsafeMutableBufferPointer(start: target.advanced(by: offset * stride), count: length)
-						w(a: result,
-						  b: UnsafeMutableBufferPointer(start: source.advanced(by: offset * ys), count: length),
-						  c: weight,
-						  d: &result)
-					}
-				}
-			}
-		case yc:
-			let weight = Mutex<Array<Float64>>(.init(repeating: .zero, count: yc))
-			let cancel = z.sink { index, value in
-				weight.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, target, stride in
-				let weight = withExtendedLifetime(cancel) { weight.withLock(\.self) }
-				let xs = broadcast(target: yc, source: xc, stride: length)
-				yk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let source = $0.baseAddress else { return }
-					xk(moment, length, source, length)
-					for (offset, weight) in weight.enumerated() {
-						var result = UnsafeMutableBufferPointer(start: target.advanced(by: offset * stride), count: length)
-						w(a: UnsafeMutableBufferPointer(start: source.advanced(by: offset * xs), count: length),
-						  b: result,
-						  c: weight,
-						  d: &result)
-					}
-				}
-			}
-		case let zc:
-			let weight = Mutex<Array<Float64>>(.init(repeating: .zero, count: zc))
-			let cancel = z.sink { index, value in
-				weight.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, target, stride in
-				let weight = withExtendedLifetime(cancel) { weight.withLock(\.self) }
-				let xs = broadcast(target: zc, source: xc, stride: length)
-				let ys = broadcast(target: zc, source: yc, stride: length)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: ( xc + yc ) * length) {
-					guard let source = $0.baseAddress else { return }
-					let x = source
-					let y = source.advanced(by: xc * length)
-					xk(moment, length, x, length)
-					yk(moment, length, y, length)
-					for (offset, weight) in weight.enumerated() {
-						var result = UnsafeMutableBufferPointer(start: target.advanced(by: offset * stride), count: length)
-						w(a: UnsafeMutableBufferPointer(start: source.advanced(by: offset * xs), count: length),
-						  b: UnsafeMutableBufferPointer(start: source.advanced(by: offset * ys), count: length),
-						  c: weight,
-						  d: &result)
+			let aBytes = align64(ac * capacity * MemoryLayout<Element>.stride)
+			let bBytes = align64(bc * capacity * MemoryLayout<Element>.stride)
+			let totalScratch = aBytes + bBytes
+			let childWS = max(ak.workspaceByteCount, bk.workspaceByteCount)
+			let m = mode
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let aBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: ac, frameCount: n, stride: n)
+				let bBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: aBytes, channelCount: bc, frameCount: n, stride: n)
+				ak.render(subCtx, aBuf)
+				bk.render(subCtx, bBuf)
+				binding.withValues { rv, rs in
+					for ch in 0..<outCh {
+						let t = min(1.0, max(0.0, rv[ch * rs].float64Value))
+						let wa: Element
+						let wb: Element
+						switch m {
+						case .linear:
+							wa = Element(1.0 - t)
+							wb = Element(t)
+						case .power:
+							let cs = __sincospi_stret(0.5 * t)
+							wa = Element(cs.__cosval)
+							wb = Element(cs.__sinval)
+						}
+						let ap = UnsafePointer(aBuf.channelPointer(ac == 1 ? 0 : ch))
+						let bp = UnsafePointer(bBuf.channelPointer(bc == 1 ? 0 : ch))
+						let dst = out.channelPointer(ch)
+						Element.vsMul(ap, wa, into: dst, count: n)
+						Element.vsma(bp, wb, UnsafePointer(dst), into: dst, count: n)
 					}
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(a, into: &anchors)
+			_collectStreamAnchors(b, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				a: _weakenStreamBackEdges(a, targeting: ids),
+				b: _weakenStreamBackEdges(b, targeting: ids),
+				ratio: ratio,
+				ratioCount: ratioCount,
+				mode: mode,
+				extract: extract
+			)
+		}
+	}
+
+	public struct Ar<A: Stream, B: Stream, R: Stream>: Stream, _GraphRewrite
+	where A.Element == B.Element, B.Element == R.Element {
+		public typealias Element = A.Element
+		public let a: A
+		public let b: B
+		public let ratio: R
+		public let mode: Mode
+
+		public init(a: A, b: B, ratio: R, mode: Mode = .linear) {
+			self.a = a
+			self.b = b
+			self.ratio = ratio
+			self.mode = mode
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(a.count, b.count, ratio.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let ak = try a(sampleRate: sampleRate, capacity: capacity)
+			let bk = try b(sampleRate: sampleRate, capacity: capacity)
+			let rk = try ratio(sampleRate: sampleRate, capacity: capacity)
+			let ac = ak.count
+			let bc = bk.count
+			let rc = rk.count
+			let outCh = try strictBroadcast(ac, bc, rc)
+
+			let aBytes = align64(ac * capacity * MemoryLayout<Element>.stride)
+			let bBytes = align64(bc * capacity * MemoryLayout<Element>.stride)
+			let rBytes = align64((rc + 2) * capacity * MemoryLayout<Element>.stride)
+			let totalScratch = aBytes + bBytes + rBytes
+			let childWS = max(ak.workspaceByteCount, max(bk.workspaceByteCount, rk.workspaceByteCount))
+			let m = mode
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let aBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: ac, frameCount: n, stride: n)
+				let bBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: aBytes, channelCount: bc, frameCount: n, stride: n)
+				let rBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: aBytes + bBytes, channelCount: rc + 2, frameCount: n, stride: n)
+				ak.render(subCtx, aBuf)
+				bk.render(subCtx, bBuf)
+				rk.render(subCtx, rBuf.sliceChannels(0..<rc))
+				let waTmp = rBuf.channelPointer(rc)
+				let wbTmp = rBuf.channelPointer(rc + 1)
+
+				for ch in 0..<outCh {
+					let rp = UnsafePointer(rBuf.channelPointer(rc == 1 ? 0 : ch))
+					Element.vsClip(rp, low: .zero, high: 1, into: wbTmp, count: n)
+					switch m {
+					case .linear:
+						Element.svSub(1, UnsafePointer(wbTmp), into: waTmp, count: n)
+					case .power:
+						Element.vsMul(UnsafePointer(wbTmp), Element(0.5), into: wbTmp, count: n)
+						Element.vvCosPi(UnsafePointer(wbTmp), into: waTmp, count: n)
+						Element.vvSinPi(UnsafePointer(wbTmp), into: wbTmp, count: n)
+					}
+					let ap = UnsafePointer(aBuf.channelPointer(ac == 1 ? 0 : ch))
+					let bp = UnsafePointer(bBuf.channelPointer(bc == 1 ? 0 : ch))
+					let dst = out.channelPointer(ch)
+					Element.vMul(ap, UnsafePointer(waTmp), into: dst, count: n)
+					Element.vma(bp, UnsafePointer(wbTmp), UnsafePointer(dst), into: dst, count: n)
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(a, into: &anchors)
+			_collectStreamAnchors(b, into: &anchors)
+			_collectStreamAnchors(ratio, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				a: _weakenStreamBackEdges(a, targeting: ids),
+				b: _weakenStreamBackEdges(b, targeting: ids),
+				ratio: _weakenStreamBackEdges(ratio, targeting: ids),
+				mode: mode
+			)
+		}
 	}
 }
-public func mix(_ a: Stream, _ b: Stream, ratio z: some Signal<(Int, Float64)>, mode: Pair.Mode = .linear) -> some Stream {
-	Pair.Kr(x: a, y: b, z: z, w: mode)
+
+public func mix<A: Stream, B: Stream, Sig: Signal>(_ a: A, _ b: B, ratio z: Sig, mode: Pair.Mode = .linear) -> Pair.Kr<A, B, Sig>
+where A.Element == B.Element, Sig.Element == (Int, Float64) {
+	Pair.Kr(a: a, b: b, ratio: z, ratioCount: previewBroadcastCount(a.count, b.count), mode: mode) { $0 }
 }
-public func mix(_ a: Stream, _ b: Stream, ratio z: some Signal<Float64>, mode: Pair.Mode = .linear) -> some Stream {
-	Pair.Kr(x: a, y: b, z: z.repeat(count: broadcast(x: a.count, y: b.count)), w: mode)
+
+public func mix<A: Stream, B: Stream, Sig: Signal>(_ a: A, _ b: B, ratio z: Sig, mode: Pair.Mode = .linear) -> Pair.Kr<A, B, Sig>
+where A.Element == B.Element, Sig.Element == Float64 {
+	Pair.Kr(a: a, b: b, ratio: z, ratioCount: 1, mode: mode) { (0, $0) }
 }
-public func mix(_ a: Stream, _ b: Stream, ratio z: Float64, mode: Pair.Mode = .linear) -> some Stream {
-	Pair.Kr(x: a, y: b, z: `repeat`(z, count: broadcast(x: a.count, y: b.count)), w: mode)
+
+public func mix<A: Stream, B: Stream>(_ a: A, _ b: B, ratio z: Float64, mode: Pair.Mode = .linear) -> Pair.Kr<A, B, JustSignal<Float64>>
+where A.Element == B.Element {
+	Pair.Kr(a: a, b: b, ratio: JustSignal(z), ratioCount: 1, mode: mode) { (0, $0) }
+}
+
+public func mix<A: Stream, B: Stream, R: Stream>(_ a: A, _ b: B, ratio z: R, mode: Pair.Mode = .linear) -> Pair.Ar<A, B, R>
+where A.Element == B.Element, B.Element == R.Element {
+	Pair.Ar(a: a, b: b, ratio: z, mode: mode)
 }

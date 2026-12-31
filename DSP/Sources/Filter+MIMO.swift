@@ -1,232 +1,325 @@
 //
 //  Filter+MIMO.swift
-//  MUTE
+//  MUTE.DSP — RT-Safe Partitioned MIMO Convolution `Stream` Nodes (Workspace Arena + RAII Signal Unsubscribe)
 //
-//  DSP.Stream Integration for RT-Safe Partitioned MIMO Convolution.
-//
-import func CoreMedia.CMTimeAdd
-import func CoreMedia.CMTimeMultiply
-import Darwin
+
+import Foundation
 import Signal
 
-@usableFromInline
-final class MIMOPlanarScratch: @unchecked Sendable {
-    @usableFromInline let pointer: UnsafeMutablePointer<Float64>
-    @usableFromInline let channelStride: Int
-
-    @usableFromInline
-    init?(channels: Int, capacity: Int) {
-        let stride = max(1, capacity)
-        let total = max(1, channels * stride)
-        let bytes = (total * MemoryLayout<Float64>.stride + 31) & ~31
-        var raw: UnsafeMutableRawPointer? = nil
-        guard Darwin.posix_memalign(&raw, 32, bytes) == 0, let valid = raw else {
-            return nil
-        }
-        Darwin.memset(valid, 0, bytes)
-        self.pointer = valid.assumingMemoryBound(to: Float64.self)
-        self.channelStride = stride
-    }
-
-    deinit {
-        Darwin.free(pointer)
-    }
-}
-
 extension Filter {
-    public enum MIMO {
-        @usableFromInline
-        struct SignalNode<Updates: SignalProtocol<([Float64], Int)>>: Stream {
-            @usableFromInline let source: Stream
-            @usableFromInline let updates: Updates
-            @usableFromInline let outputCount: Int
-            @usableFromInline let maxFIRLength: Int
-            @usableFromInline let crossfadeSamples: Int
+	public enum MIMO {
+		public struct SignalNode<Source: Stream, Updates: Signal>: Stream, _GraphRewrite
+		where Updates.Element == ([Float64], Int) {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let updates: Updates
+			public let outputCount: Int
+			public let maxFIRLength: Int
+			public let crossfadeSamples: Int
 
-            @inlinable
-            var count: Int { outputCount }
+			public init(
+				source: Source,
+				updates: Updates,
+				outputCount: Int,
+				maxFIRLength: Int,
+				crossfadeSamples: Int
+			) {
+				self.source = source
+				self.updates = updates
+				self.outputCount = outputCount
+				self.maxFIRLength = maxFIRLength
+				self.crossfadeSamples = crossfadeSamples
+			}
 
-            @usableFromInline
-            func callAsFunction(interval: CMTime,
-                                capacity: Int,
-                                instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-                let inCount = source.count
-                guard (1...MIMOConvolver.maxInputs).contains(inCount),
-                      (1...MIMOConvolver.maxOutputs).contains(outputCount) else {
-                    throw Error.invalidChannel
-                }
-                guard let convolver = MIMOConvolver(inputCount: inCount,
-                                                    outputCount: outputCount,
-                                                    maxFIRLength: maxFIRLength,
-                                                    crossfadeSamples: crossfadeSamples),
-                      let scratch = MIMOPlanarScratch(channels: inCount, capacity: capacity) else {
-                    throw Error.failedToAllocate(MIMOConvolver.self)
-                }
-                let upstream = try source(interval: interval, capacity: capacity, instance: &instance)
-                let cancel = updates.sink { [convolver] irs, firLen in
-                    _ = convolver.stage(irs: irs, firLength: firLen)
-                }
-                instance.store(cancel, interval: interval, capacity: capacity)
+			@inlinable
+			public var count: Int { outputCount }
 
-                let outCount = outputCount
-                return { [convolver, scratch] moment, length, memory, stride in
-                    guard length > 0, stride >= length else { return }
-                    let cap = scratch.channelStride
-                    var offset = 0
-                    while offset < length {
-                        let chunk = min(cap, length - offset)
-                        let subMoment = (offset == 0)
-                            ? moment
-                            : CMTimeAdd(moment, CMTimeMultiply(interval, multiplier: Int32(offset)))
-                        upstream(subMoment, chunk, scratch.pointer, cap)
-                        convolver.process(inputPlanar: scratch.pointer,
-                                          inputStride: cap,
-                                          outputPlanar: memory.advanced(by: offset),
-                                          outputChannels: outCount,
-                                          outputStride: stride,
-                                          frames: chunk,
-                                          accumulate: false)
-                        offset += chunk
-                    }
-                }
-            }
-        }
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let inCount = upstream.count
+				guard (1...MIMOConvolver.maxInputs).contains(inCount),
+					  (1...MIMOConvolver.maxOutputs).contains(outputCount) else {
+					throw DSPError.invalidChannelCount(outputCount)
+				}
+				guard let convolver = MIMOConvolver(
+					inputCount: inCount,
+					outputCount: outputCount,
+					maxFIRLength: maxFIRLength,
+					crossfadeSamples: crossfadeSamples
+				) else {
+					throw DSPError.allocationFailed("MIMOConvolver")
+				}
+				let bag = SubscriptionBag()
+				bag.insert(updates.subscribe { [convolver] irs, firLen in
+					_ = convolver.stage(irs: irs, firLength: firLen)
+				})
 
-        @usableFromInline
-        struct BoundSingleNode: Stream {
-            @usableFromInline let source: Stream
-            @usableFromInline let convolver: MIMOConvolver
+				let outCount = outputCount
+				let inElemBytes = align64(inCount * capacity * MemoryLayout<Element>.stride)
+				let f64ScratchBytes = align64((inCount + outCount) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = inElemBytes + f64ScratchBytes
 
-            @inlinable
-            var count: Int { convolver.outputCount }
+				return DSP.Kernel(
+					count: outCount,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) {
+						convolver.reset()
+					}
+					let n = ctx.frameCount
+					let inElemBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCount, frameCount: n, stride: n)
+					upstream.render(ctx.advancingWorkspace(by: totalScratch), inElemBuf)
 
-            @usableFromInline
-            func callAsFunction(interval: CMTime,
-                                capacity: Int,
-                                instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-                guard source.count == convolver.inputCount else {
-                    throw Error.unmatchChannel
-                }
-                guard let scratch = MIMOPlanarScratch(channels: convolver.inputCount, capacity: capacity) else {
-                    throw Error.failedToAllocate(MIMOPlanarScratch.self)
-                }
-                let upstream = try source(interval: interval, capacity: capacity, instance: &instance)
-                let outCount = convolver.outputCount
-                return { [convolver, scratch] moment, length, memory, stride in
-                    guard length > 0, stride >= length else { return }
-                    let cap = scratch.channelStride
-                    var offset = 0
-                    while offset < length {
-                        let chunk = min(cap, length - offset)
-                        let subMoment = (offset == 0)
-                            ? moment
-                            : CMTimeAdd(moment, CMTimeMultiply(interval, multiplier: Int32(offset)))
-                        upstream(subMoment, chunk, scratch.pointer, cap)
-                        convolver.process(inputPlanar: scratch.pointer,
-                                          inputStride: cap,
-                                          outputPlanar: memory.advanced(by: offset),
-                                          outputChannels: outCount,
-                                          outputStride: stride,
-                                          frames: chunk,
-                                          accumulate: false)
-                        offset += chunk
-                    }
-                }
-            }
-        }
+					let f64Base = ws.advanced(by: inElemBytes).assumingMemoryBound(to: Float64.self)
+					let inF64 = f64Base
+					let outF64 = f64Base.advanced(by: inCount * n)
+					for ch in 0..<inCount {
+						let src = inElemBuf.channelPointer(ch)
+						let dst = inF64.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = src[i].float64Value }
+					}
 
-        @usableFromInline
-        struct BoundDualNode: Stream {
-            @usableFromInline let source: Stream
-            @usableFromInline let convolver: DualPathMIMOConvolver
+					withExtendedLifetime(bag) {
+						convolver.process(
+							inputPlanar: UnsafePointer(inF64),
+							inputStride: n,
+							outputPlanar: outF64,
+							outputChannels: outCount,
+							outputStride: n,
+							frames: n,
+							accumulate: false
+						)
+					}
 
-            @inlinable
-            var count: Int { convolver.outputCount }
+					for ch in 0..<outCount {
+						let src = outF64.advanced(by: ch * n)
+						let dst = out.channelPointer(ch)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			}
 
-            @usableFromInline
-            func callAsFunction(interval: CMTime,
-                                capacity: Int,
-                                instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-                guard source.count == convolver.inputCount else {
-                    throw Error.unmatchChannel
-                }
-                guard let scratch = MIMOPlanarScratch(channels: convolver.inputCount, capacity: capacity) else {
-                    throw Error.failedToAllocate(MIMOPlanarScratch.self)
-                }
-                let upstream = try source(interval: interval, capacity: capacity, instance: &instance)
-                let outCount = convolver.outputCount
-                return { [convolver, scratch] moment, length, memory, stride in
-                    guard length > 0, stride >= length else { return }
-                    let cap = scratch.channelStride
-                    var offset = 0
-                    while offset < length {
-                        let chunk = min(cap, length - offset)
-                        let subMoment = (offset == 0)
-                            ? moment
-                            : CMTimeAdd(moment, CMTimeMultiply(interval, multiplier: Int32(offset)))
-                        upstream(subMoment, chunk, scratch.pointer, cap)
-                        convolver.process(inputPlanar: scratch.pointer,
-                                          inputStride: cap,
-                                          outputPlanar: memory.advanced(by: offset),
-                                          outputChannels: outCount,
-                                          outputStride: stride,
-                                          frames: chunk,
-                                          accumulate: false)
-                        offset += chunk
-                    }
-                }
-            }
-        }
-    }
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(
+					source: _weakenStreamBackEdges(source, targeting: ids),
+					updates: updates,
+					outputCount: outputCount,
+					maxFIRLength: maxFIRLength,
+					crossfadeSamples: crossfadeSamples
+				)
+			}
+		}
+
+		public struct BoundSingleNode<Source: Stream>: Stream, _GraphRewrite {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let convolver: MIMOConvolver
+
+			public init(source: Source, convolver: MIMOConvolver) {
+				self.source = source
+				self.convolver = convolver
+			}
+
+			@inlinable
+			public var count: Int { convolver.outputCount }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let inCount = convolver.inputCount
+				let outCount = convolver.outputCount
+				guard upstream.count == inCount || upstream.count == 1 else {
+					throw DSPError.incompatibleChannelBroadcast(lhs: upstream.count, rhs: inCount)
+				}
+				let upCh = upstream.count
+				let inElemBytes = align64(upCh * capacity * MemoryLayout<Element>.stride)
+				let f64ScratchBytes = align64((inCount + outCount) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = inElemBytes + f64ScratchBytes
+				let conv = convolver
+
+				return DSP.Kernel(
+					count: outCount,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { conv.reset() }
+					let n = ctx.frameCount
+					let inElemBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: upCh, frameCount: n, stride: n)
+					upstream.render(ctx.advancingWorkspace(by: totalScratch), inElemBuf)
+
+					let f64Base = ws.advanced(by: inElemBytes).assumingMemoryBound(to: Float64.self)
+					let inF64 = f64Base
+					let outF64 = f64Base.advanced(by: inCount * n)
+					for ch in 0..<inCount {
+						let src = inElemBuf.channelPointer(upCh == 1 ? 0 : ch)
+						let dst = inF64.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = src[i].float64Value }
+					}
+					conv.process(
+						inputPlanar: UnsafePointer(inF64),
+						inputStride: n,
+						outputPlanar: outF64,
+						outputChannels: outCount,
+						outputStride: n,
+						frames: n,
+						accumulate: false
+					)
+					for ch in 0..<outCount {
+						let src = outF64.advanced(by: ch * n)
+						let dst = out.channelPointer(ch)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(source: _weakenStreamBackEdges(source, targeting: ids), convolver: convolver)
+			}
+		}
+
+		public struct BoundDualNode<Source: Stream>: Stream, _GraphRewrite {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let convolver: DualPathMIMOConvolver
+
+			public init(source: Source, convolver: DualPathMIMOConvolver) {
+				self.source = source
+				self.convolver = convolver
+			}
+
+			@inlinable
+			public var count: Int { convolver.outputCount }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let inCount = convolver.inputCount
+				let outCount = convolver.outputCount
+				guard upstream.count == inCount || upstream.count == 1 else {
+					throw DSPError.incompatibleChannelBroadcast(lhs: upstream.count, rhs: inCount)
+				}
+				let upCh = upstream.count
+				let inElemBytes = align64(upCh * capacity * MemoryLayout<Element>.stride)
+				let f64ScratchBytes = align64((inCount + outCount) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = inElemBytes + f64ScratchBytes
+				let conv = convolver
+
+				return DSP.Kernel(
+					count: outCount,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { conv.reset() }
+					let n = ctx.frameCount
+					let inElemBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: upCh, frameCount: n, stride: n)
+					upstream.render(ctx.advancingWorkspace(by: totalScratch), inElemBuf)
+
+					let f64Base = ws.advanced(by: inElemBytes).assumingMemoryBound(to: Float64.self)
+					let inF64 = f64Base
+					let outF64 = f64Base.advanced(by: inCount * n)
+					for ch in 0..<inCount {
+						let src = inElemBuf.channelPointer(upCh == 1 ? 0 : ch)
+						let dst = inF64.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = src[i].float64Value }
+					}
+					conv.process(
+						inputPlanar: UnsafePointer(inF64),
+						inputStride: n,
+						outputPlanar: outF64,
+						outputChannels: outCount,
+						outputStride: n,
+						frames: n,
+						accumulate: false
+					)
+					for ch in 0..<outCount {
+						let src = outF64.advanced(by: ch * n)
+						let dst = out.channelPointer(ch)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(source: _weakenStreamBackEdges(source, targeting: ids), convolver: convolver)
+			}
+		}
+	}
 }
 
-/// Symbolic `DSP.Stream` MIMO partitioned convolution driven by lock-free `Signal<([Float64], Int)>` IR updates.
-public func mimoConvolve(_ source: Stream,
-                         outputCount: Int,
-                         irs: some Signal<([Float64], Int)>,
-                         maxFIRLength: Int,
-                         crossfadeSamples: Int = 256) -> some Stream {
-    Filter.MIMO.SignalNode(source: source,
-                           updates: irs,
-                           outputCount: outputCount,
-                           maxFIRLength: maxFIRLength,
-                           crossfadeSamples: crossfadeSamples)
+public func mimoConvolve<S: Stream, Updates: Signal>(
+	_ source: S,
+	outputCount: Int,
+	irs: Updates,
+	maxFIRLength: Int,
+	crossfadeSamples: Int = 256
+) -> Filter.MIMO.SignalNode<S, Updates> where Updates.Element == ([Float64], Int) {
+	Filter.MIMO.SignalNode(
+		source: source,
+		updates: irs,
+		outputCount: outputCount,
+		maxFIRLength: maxFIRLength,
+		crossfadeSamples: crossfadeSamples
+	)
 }
 
-/// Symbolic `DSP.Stream` MIMO partitioned convolution driven by lock-free `Signal<[Float64]>` IR updates of fixed `firLength`.
-public func mimoConvolve(_ source: Stream,
-                         outputCount: Int,
-                         irs: some Signal<[Float64]>,
-                         firLength: Int,
-                         maxFIRLength: Int? = nil,
-                         crossfadeSamples: Int = 256) -> some Stream {
-    Filter.MIMO.SignalNode(source: source,
-                           updates: irs.map { ($0, firLength) },
-                           outputCount: outputCount,
-                           maxFIRLength: maxFIRLength ?? firLength,
-                           crossfadeSamples: crossfadeSamples)
+public func mimoConvolve<S: Stream, Updates: Signal>(
+	_ source: S,
+	outputCount: Int,
+	irs: Updates,
+	firLength: Int,
+	maxFIRLength: Int? = nil,
+	crossfadeSamples: Int = 256
+) -> Filter.MIMO.SignalNode<S, MapSignal<Updates, ([Float64], Int)>> where Updates.Element == [Float64] {
+	Filter.MIMO.SignalNode(
+		source: source,
+		updates: irs.map { ($0, firLength) },
+		outputCount: outputCount,
+		maxFIRLength: maxFIRLength ?? firLength,
+		crossfadeSamples: crossfadeSamples
+	)
 }
 
-/// Symbolic `DSP.Stream` MIMO partitioned convolution with a static `[source.count * outputCount * firLength]` IR matrix.
-public func mimoConvolve(_ source: Stream,
-                         outputCount: Int,
-                         irs: [Float64],
-                         firLength: Int,
-                         maxFIRLength: Int? = nil,
-                         crossfadeSamples: Int = 256) -> some Stream {
-    Filter.MIMO.SignalNode(source: source,
-                           updates: JustSignal((irs, firLength)),
-                           outputCount: outputCount,
-                           maxFIRLength: maxFIRLength ?? firLength,
-                           crossfadeSamples: crossfadeSamples)
+public func mimoConvolve<S: Stream>(
+	_ source: S,
+	outputCount: Int,
+	irs: [Float64],
+	firLength: Int,
+	maxFIRLength: Int? = nil,
+	crossfadeSamples: Int = 256
+) -> Filter.MIMO.SignalNode<S, JustSignal<([Float64], Int)>> {
+	Filter.MIMO.SignalNode(
+		source: source,
+		updates: JustSignal((irs, firLength)),
+		outputCount: outputCount,
+		maxFIRLength: maxFIRLength ?? firLength,
+		crossfadeSamples: crossfadeSamples
+	)
 }
 
-/// Bind an existing RT-safe `MIMOConvolver` into a `DSP.Stream` graph.
-public func mimoConvolve(_ source: Stream, using convolver: MIMOConvolver) -> some Stream {
-    Filter.MIMO.BoundSingleNode(source: source, convolver: convolver)
+public func mimoConvolve<S: Stream>(_ source: S, using convolver: MIMOConvolver) -> Filter.MIMO.BoundSingleNode<S> {
+	Filter.MIMO.BoundSingleNode(source: source, convolver: convolver)
 }
 
-/// Bind an existing RT-safe `DualPathMIMOConvolver` into a `DSP.Stream` graph.
-public func mimoConvolve(_ source: Stream, using convolver: DualPathMIMOConvolver) -> some Stream {
-    Filter.MIMO.BoundDualNode(source: source, convolver: convolver)
+public func mimoConvolve<S: Stream>(_ source: S, using convolver: DualPathMIMOConvolver) -> Filter.MIMO.BoundDualNode<S> {
+	Filter.MIMO.BoundDualNode(source: source, convolver: convolver)
 }

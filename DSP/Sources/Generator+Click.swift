@@ -1,82 +1,106 @@
 //
 //  Generator+Click.swift
-//  MUTE
+//  MUTE.DSP — Event-Triggered Impulse Generator (`Click.Kr`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import typealias Synchronization.Mutex
-import typealias CoreMedia.CMTimeRange
-import func CoreMedia.CMTimeMultiply
-import func CoreMedia.CMTimeSubtract
-import typealias Accelerate.vDSP
-import CLK
-@usableFromInline
-enum Click {
+
+import CoreMedia
+import Foundation
+import Signal
+import Synchronization
+
+public enum Click {
 	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, CMTime)>> {
-		@usableFromInline let trigger: Signal
+	final class TriggerSlots: @unchecked Sendable {
 		@usableFromInline let count: Int
-	}
-}
-extension Click.Kr: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let latest = Mutex<Array<CMTime>>(.init(repeating: .invalid, count: count))
-		let cancel = trigger.sink { index, value in
-			latest.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = value
-				default:
-					assertionFailure("out of range")
-				}
+		@usableFromInline let targets: UnsafeMutablePointer<Atomic<Int64>>
+
+		@usableFromInline
+		init(count: Int) {
+			self.count = count
+			let ptr = UnsafeMutablePointer<Atomic<Int64>>.allocate(capacity: max(1, count))
+			for i in 0..<max(1, count) {
+				ptr.advanced(by: i).initialize(to: Atomic<Int64>(.min))
 			}
+			self.targets = ptr
 		}
-		return {
-			let period = CMTimeRange(start: $0, duration: CMTimeMultiply(interval, multiplier: .init($1)))
-			let target = fold(start: $2, count: $1, stream: count, period: $3)
-			withExtendedLifetime(cancel) {
-				latest.withLock {
-					for (offset, var target) in target.enumerated() {
-						vDSP.clear(&target)
-						let cursor = switch $0[offset] {
-						case.invalid,.indefinite,.negativeInfinity,.positiveInfinity:
-							.invalid
-						case.zero:
-							period.start
-						case let cursor where cursor == .zero:
-							period.start
-						case let cursor:
-							period.start.quantise(by: cursor, rounding: .roundTowardPositiveInfinity)
-						} as CMTime
-						switch cursor {
-						case period:
-							target[CMTimeSubtract(cursor, period.start).samples(for: interval)] = 1
-							$0[offset] = .invalid
-						default:
-							break
+
+		deinit {
+			targets.deinitialize(count: max(1, count))
+			targets.deallocate()
+		}
+	}
+
+	public struct Kr<Element: DSPScalar, Sig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let trigger: Sig
+		public let count: Int
+		public let extract: @Sendable (Sig.Element, Float64) -> (Int, Int64)
+
+		public init(
+			trigger: Sig,
+			count: Int,
+			extract: @escaping @Sendable (Sig.Element, Float64) -> (Int, Int64)
+		) {
+			self.trigger = trigger
+			self.count = count
+			self.extract = extract
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let chCount = count
+			let slots = TriggerSlots(count: chCount)
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(trigger.subscribe { [slots] raw in
+				let (idx, samplePos) = ext(raw, sampleRate)
+				guard idx >= 0 && idx < slots.count else { return }
+				slots.targets[idx].store(samplePos, ordering: .releasing)
+			})
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				out.clear(frames: n)
+				withExtendedLifetime(bag) {
+					for ch in 0..<chCount {
+						let pending = slots.targets[ch].load(ordering: .acquiring)
+						if pending == -1 {
+							// Immediate next-block trigger:
+							if slots.targets[ch].compareExchange(expected: -1, desired: .min, ordering: .acquiringAndReleasing).exchanged {
+								out.channelPointer(ch)[0] = 1
+							}
+						} else if pending >= ctx.sampleTime && pending < ctx.sampleTime + Int64(n) {
+							let idx = Int(pending - ctx.sampleTime)
+							out.channelPointer(ch)[idx] = 1
+							_ = slots.targets[ch].compareExchange(expected: pending, desired: .min, ordering: .acquiringAndReleasing)
 						}
 					}
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
 }
-public func click(trigger signal: some Signal<(Int, CMTime)>, count: Int) -> some Stream {
-	Click.Kr(trigger: signal, count: count)
+
+public func click<Sig: Signal>(trigger signal: Sig, count: Int) -> Click.Kr<Float64, Sig>
+where Sig.Element == (Int, CMTime) {
+	Click.Kr(trigger: signal, count: count) { raw, sr in
+		let sample = raw.1.isNumeric ? Int64((CMTimeGetSeconds(raw.1) * sr).rounded()) : -1
+		return (raw.0, sample)
+	}
 }
-public func click(trigger signal: some Signal<CMTime>) -> some Stream {
-	Click.Kr(trigger: signal.map{(0,$0)}, count: 1)
+
+public func click<Sig: Signal>(trigger signal: Sig) -> Click.Kr<Float64, Sig>
+where Sig.Element == CMTime {
+	Click.Kr(trigger: signal, count: 1) { raw, sr in
+		let sample = raw.isNumeric ? Int64((CMTimeGetSeconds(raw) * sr).rounded()) : -1
+		return (0, sample)
+	}
 }
-public func click(trigger signal: some Signal<()>) -> some Stream {
-	Click.Kr(trigger: signal.map{(0, 0)}, count: 1)
-}
-public func click(trigger signal: some AsyncSequence<(Int, CMTime), Never> & Sendable, count: Int) -> some Stream {
-	click(trigger: signal.signal, count: count)
-}
-public func click(trigger signal: some AsyncSequence<CMTime, Never> & Sendable) -> some Stream {
-	click(trigger: signal.signal)
-}
-public func click(trigger signal: some AsyncSequence<(), Never> & Sendable) -> some Stream {
-	click(trigger: signal.signal)
+
+public func click<Sig: Signal>(trigger signal: Sig) -> Click.Kr<Float64, Sig>
+where Sig.Element == Void {
+	Click.Kr(trigger: signal, count: 1) { _, _ in (0, -1) }
 }

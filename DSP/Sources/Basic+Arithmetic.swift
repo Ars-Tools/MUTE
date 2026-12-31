@@ -1,272 +1,247 @@
 //
 //  Basic+Arithmetic.swift
-//  MUTE
+//  MUTE.DSP — Generic Arithmetic Operators (`-`, `+`, `-`, `*`, `/`) Over `Float32` & `Float64`
 //
-//  Created by Kota on 7/11/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-// MARK: NEG
-@usableFromInline
-enum Neg {
-	@usableFromInline
-	struct He: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.negative(x, result: &y)
-		}
+
+import Foundation
+import Signal
+
+// MARK: - Kernel Operation Descriptors (`He` / `Ar` / `Kr`)
+
+public enum NegOp<Element: DSPScalar>: UnaryKernelOp {
+	@inlinable @inline(__always)
+	public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+		Element.vNeg(x, into: y, count: count)
 	}
 }
-public prefix func-(source: Stream) -> some Stream {
-	Neg.He(operand: source)
+
+public enum AddOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vAdd(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsAdd(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsAdd(rhs, lhs, into: out, count: count) }
 }
-// MARK: Add
-@usableFromInline
-enum Add {
-	@usableFromInline
-	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: RHS
-		@inlinable @inline(__always)
-		var initial: Float64 { 0 }
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.add(y, x, result: &z)
-		}
-	}
-	@usableFromInline
-	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
-		@usableFromInline let lhs: LHS
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		var initial: Float64 { 0 }
-		@inlinable @inline(__always)
-		func `operator`(x: Float64, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.add(x, y, result: &z)
-		}
-	}
-	@usableFromInline
-	struct DSP: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.add(x, y, result: &z)
-		}
-	}
+
+public enum SubOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vSub(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsSub(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.svSub(lhs, rhs, into: out, count: count) }
 }
-public func+(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	Add.LHS(lhs: lhs, rhs: rhs)
+
+public enum MulOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { 1 }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMul(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsMul(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsMul(rhs, lhs, into: out, count: count) }
 }
-public func+(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
-	Add.RHS(lhs: lhs, rhs: rhs)
+
+public enum DivOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { 1 }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vDiv(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsDiv(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.svDiv(lhs, rhs, into: out, count: count) }
 }
-public func+(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs + rhs.repeat(count: lhs.count)
+
+// MARK: - Prefix Negation (`He`)
+
+@inlinable
+public prefix func - <S: Stream>(source: S) -> UnaryOp.He<NegOp<S.Element>, S> {
+	UnaryOp.He(operand: source)
 }
-public func+(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
-	lhs.repeat(count: rhs.count) + rhs
+
+// MARK: - Addition (`+`)
+
+@inlinable
+public func + <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<AddOp<L.Element>, L, R> where L.Element == R.Element {
+	BinaryOp.Ar(lhs: lhs, rhs: rhs)
 }
-public func+(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs + rhs.prefix(count: lhs.count)
+
+@inlinable
+public func + <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<AddOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false)
 }
-public func+(lhs: some Sequence<Float64>, rhs: Stream) -> some Stream {
-	lhs.prefix(count: rhs.count) + rhs
+
+@inlinable
+public func + <S: Stream>(lhs: S.Element, rhs: S) -> BinaryOp.ScalarHe<AddOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: rhs, scalar: lhs, scalarIsLHS: true)
 }
-public func+(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs + `repeat`(rhs, count: lhs.count)
+
+@inlinable
+public func + <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<AddOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) }
 }
-public func+(lhs: Float64, rhs: Stream) -> some Stream {
-	`repeat`(lhs, count: rhs.count) + rhs
+
+@inlinable
+public func + <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<AddOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: 1, scalarIsLHS: true) { (0, $0) }
 }
-public func+(lhs: Stream, rhs: Stream) -> some Stream {
-	Add.DSP(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func + <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<AddOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 }
 }
-// MARK: Sub
-@usableFromInline
-enum Sub {
-	@usableFromInline
-	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: RHS
-		@inlinable @inline(__always)
-		var initial: Float64 { 0 }
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.add(-y, x, result: &z)
-		}
-	}
-	@usableFromInline
-	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
-		@usableFromInline let lhs: LHS
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		var initial: Float64 { 0 }
-		@inlinable @inline(__always)
-		func `operator`(x: Float64, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.add(multiplication: (y, -1), x, result: &z)
-		}
-	}
-	@usableFromInline
-	struct DSP: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.subtract(x, y, result: &z)
-		}
-	}
+
+@inlinable
+public func + <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<AddOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: rhs.count, scalarIsLHS: true) { $0 }
 }
-public func-(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	Sub.LHS(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func + <S: Stream, C: Collection>(lhs: S, rhs: C) -> BinaryOp.Kr<AddOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: lhs, control: rhs.indexedSignal(), controlCount: rhs.count, scalarIsLHS: false) { $0 }
 }
-public func-(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
-	Sub.RHS(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func + <S: Stream, C: Collection>(lhs: C, rhs: S) -> BinaryOp.Kr<AddOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: rhs, control: lhs.indexedSignal(), controlCount: lhs.count, scalarIsLHS: true) { $0 }
 }
-public func-(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs - rhs.repeat(count: lhs.count)
+
+// MARK: - Subtraction (`-`)
+
+@inlinable
+public func - <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<SubOp<L.Element>, L, R> where L.Element == R.Element {
+	BinaryOp.Ar(lhs: lhs, rhs: rhs)
 }
-public func-(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
-	lhs.repeat(count: rhs.count) - rhs
+
+@inlinable
+public func - <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<SubOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false)
 }
-public func-(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs - rhs.prefix(count: lhs.count)
+
+@inlinable
+public func - <S: Stream>(lhs: S.Element, rhs: S) -> BinaryOp.ScalarHe<SubOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: rhs, scalar: lhs, scalarIsLHS: true)
 }
-public func-(lhs: some Sequence<Float64>, rhs: Stream) -> some Stream {
-	lhs.prefix(count: rhs.count) - rhs
+
+@inlinable
+public func - <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<SubOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) }
 }
-public func-(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs - `repeat`(rhs, count: lhs.count)
+
+@inlinable
+public func - <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<SubOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: 1, scalarIsLHS: true) { (0, $0) }
 }
-public func-(lhs: Float64, rhs: Stream) -> some Stream {
-	`repeat`(lhs, count: rhs.count) - rhs
+
+@inlinable
+public func - <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<SubOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 }
 }
-public func-(lhs: Stream, rhs: Stream) -> some Stream {
-	Sub.DSP(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func - <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<SubOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: rhs.count, scalarIsLHS: true) { $0 }
 }
-// MARK: Mul
-@usableFromInline
-enum Mul {
-	@usableFromInline
-	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: RHS
-		@inlinable @inline(__always)
-		var initial: Float64 { 1 }
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.multiply(y, x, result: &z)
-		}
-	}
-	@usableFromInline
-	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
-		@usableFromInline let lhs: LHS
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		var initial: Float64 { 1 }
-		@inlinable @inline(__always)
-		func `operator`(x: Float64, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.multiply(x, y, result: &z)
-		}
-	}
-	@usableFromInline
-	struct DSP: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.multiply(x, y, result: &z)
-		}
-	}
+
+@inlinable
+public func - <S: Stream, C: Collection>(lhs: S, rhs: C) -> BinaryOp.Kr<SubOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: lhs, control: rhs.indexedSignal(), controlCount: rhs.count, scalarIsLHS: false) { $0 }
 }
-public func*(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	Mul.LHS(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func - <S: Stream, C: Collection>(lhs: C, rhs: S) -> BinaryOp.Kr<SubOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: rhs, control: lhs.indexedSignal(), controlCount: lhs.count, scalarIsLHS: true) { $0 }
 }
-public func*(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
-	Mul.RHS(lhs: lhs, rhs: rhs)
+
+// MARK: - Multiplication (`*`)
+
+@inlinable
+public func * <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<MulOp<L.Element>, L, R> where L.Element == R.Element {
+	BinaryOp.Ar(lhs: lhs, rhs: rhs)
 }
-public func*(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs * rhs.repeat(count: lhs.count)
+
+@inlinable
+public func * <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<MulOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false)
 }
-public func*(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
-	lhs.repeat(count: rhs.count) * rhs
+
+@inlinable
+public func * <S: Stream>(lhs: S.Element, rhs: S) -> BinaryOp.ScalarHe<MulOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: rhs, scalar: lhs, scalarIsLHS: true)
 }
-public func*(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs * rhs.prefix(count: lhs.count)
+
+@inlinable
+public func * <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<MulOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) }
 }
-public func*(lhs: some Sequence<Float64>, rhs: Stream) -> some Stream {
-	lhs.prefix(count: rhs.count) * rhs
+
+@inlinable
+public func * <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<MulOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: 1, scalarIsLHS: true) { (0, $0) }
 }
-public func*(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs * `repeat`(rhs, count: lhs.count)
+
+@inlinable
+public func * <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<MulOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 }
 }
-public func*(lhs: Float64, rhs: Stream) -> some Stream {
-	`repeat`(lhs, count: rhs.count) * rhs
+
+@inlinable
+public func * <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<MulOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: rhs.count, scalarIsLHS: true) { $0 }
 }
-public func*(lhs: Stream, rhs: Stream) -> some Stream {
-	Mul.DSP(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func * <S: Stream, C: Collection>(lhs: S, rhs: C) -> BinaryOp.Kr<MulOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: lhs, control: rhs.indexedSignal(), controlCount: rhs.count, scalarIsLHS: false) { $0 }
 }
-// MARK: Div
-@usableFromInline
-enum Div {
-	@usableFromInline
-	struct LHS<RHS: Signal<(Int, Float64)>>: OperatorBinary.LHSDSP, Sendable {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: RHS
-		@inlinable @inline(__always)
-		var initial: Float64 { 1 }
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.divide(x, y, result: &z)
-		}
-	}
-	@usableFromInline
-	struct RHS<LHS: Signal<(Int, Float64)>>: OperatorBinary.RHSDSP, Sendable {
-		@usableFromInline let lhs: LHS
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		var initial: Float64 { 1 }
-		@inlinable @inline(__always)
-		func `operator`(x: Float64, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.divide(x, y, result: &z)
-		}
-	}
-	@usableFromInline
-	struct DSP: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.divide(x, y, result: &z)
-		}
-	}
+
+@inlinable
+public func * <S: Stream, C: Collection>(lhs: C, rhs: S) -> BinaryOp.Kr<MulOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: rhs, control: lhs.indexedSignal(), controlCount: lhs.count, scalarIsLHS: true) { $0 }
 }
-public func/(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	Div.LHS(lhs: lhs, rhs: rhs)
+
+// MARK: - Division (`/`)
+
+@inlinable
+public func / <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<DivOp<L.Element>, L, R> where L.Element == R.Element {
+	BinaryOp.Ar(lhs: lhs, rhs: rhs)
 }
-public func/(lhs: some Signal<(Int, Float64)>, rhs: Stream) -> some Stream {
-	Div.RHS(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func / <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<DivOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false)
 }
-public func/(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs / rhs.repeat(count: lhs.count)
+
+@inlinable
+public func / <S: Stream>(lhs: S.Element, rhs: S) -> BinaryOp.ScalarHe<DivOp<S.Element>, S> {
+	BinaryOp.ScalarHe(stream: rhs, scalar: lhs, scalarIsLHS: true)
 }
-public func/(lhs: some Signal<Float64>, rhs: Stream) -> some Stream {
-	lhs.repeat(count: rhs.count) / rhs
+
+@inlinable
+public func / <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<DivOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) }
 }
-public func/(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs / rhs.prefix(count: lhs.count)
+
+@inlinable
+public func / <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<DivOp<S.Element>, S, Sig> where Sig.Element == S.Element {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: 1, scalarIsLHS: true) { (0, $0) }
 }
-public func/(lhs: some Sequence<Float64>, rhs: Stream) -> some Stream {
-	lhs.prefix(count: rhs.count) / rhs
+
+@inlinable
+public func / <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<DivOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 }
 }
-public func/(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs / `repeat`(rhs, count: lhs.count)
+
+@inlinable
+public func / <S: Stream, Sig: Signal>(lhs: Sig, rhs: S) -> BinaryOp.Kr<DivOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) {
+	BinaryOp.Kr(stream: rhs, control: lhs, controlCount: rhs.count, scalarIsLHS: true) { $0 }
 }
-public func/(lhs: Float64, rhs: Stream) -> some Stream {
-	`repeat`(lhs, count: rhs.count) / rhs
+
+@inlinable
+public func / <S: Stream, C: Collection>(lhs: S, rhs: C) -> BinaryOp.Kr<DivOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: lhs, control: rhs.indexedSignal(), controlCount: rhs.count, scalarIsLHS: false) { $0 }
 }
-public func/(lhs: Stream, rhs: Stream) -> some Stream {
-	Div.DSP(lhs: lhs, rhs: rhs)
+
+@inlinable
+public func / <S: Stream, C: Collection>(lhs: C, rhs: S) -> BinaryOp.Kr<DivOp<S.Element>, S, SequenceSignal<Array<(Int, S.Element)>>>
+where C.Element == S.Element, C: Sendable {
+	BinaryOp.Kr(stream: rhs, control: lhs.indexedSignal(), controlCount: lhs.count, scalarIsLHS: true) { $0 }
 }

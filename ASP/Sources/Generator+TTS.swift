@@ -1,154 +1,145 @@
 //
 //  Generator+TTS.swift
-//  MUTE
+//  MUTE.ASP — Speech Synthesis Stream (`TTS.Kr`)
 //
-//  Created by Kota on 10/2/26.
-//
-import typealias Synchronization.Mutex
-@preconcurrency import typealias AVFoundation.AVAudioConverter
-@preconcurrency import typealias AVFoundation.AVSpeechSynthesizer
-@preconcurrency import typealias AVFoundation.AVSpeechUtterance
-@preconcurrency import typealias AVFoundation.AVSpeechSynthesisVoice
-@preconcurrency import typealias AVFoundation.AVAudioBuffer
-@preconcurrency import typealias AVFoundation.AVAudioPCMBuffer
-@preconcurrency import typealias AVFoundation.AVAudioConverterOutputStatus
-@preconcurrency import typealias AVFoundation.AVSpeechSynthesisVoice
-@preconcurrency import typealias Foundation.NSError
+
+@preconcurrency import AVFoundation
+import CLK
+import DSP
+import Foundation
 import Signal
-import typealias CLK.CMTime
-import protocol DSP.Stream
-import typealias DSP.Instance
+import Synchronization
 import os.log
+
 extension AVSpeechUtterance: @retroactive @unchecked Sendable {}
-extension AVSpeechSynthesisVoice: @retroactive @unchecked Sendable {}
-@usableFromInline
-enum TTS {
-    @usableFromInline
-    struct Kr<Source: Signal<AVSpeechUtterance>> {
-        @usableFromInline
-        let signal: Source
-    }
+
+public enum TTS {
+	private final class SynthBox: @unchecked Sendable {
+		let synth = AVSpeechSynthesizer()
+	}
+	@usableFromInline
+	static let subsystem = OSLog(subsystem: String(describing: TTS.self), category: .pointsOfInterest)
+
+	@usableFromInline
+	final class Bridge: @unchecked Sendable {
+		@usableFromInline let converter: AVAudioConverter
+		@usableFromInline var queue: ArraySlice<AVAudioBuffer>
+
+		@inlinable
+		init(from: AVAudioFormat, to: AVAudioFormat) throws {
+			guard let conv = AVAudioConverter(from: from, to: to) else {
+				throw Error.converterNotAllocated
+			}
+			self.converter = conv
+			self.queue = ArraySlice()
+		}
+
+		@inlinable
+		func render(to buffer: AVAudioPCMBuffer) {
+			var err: NSError? = nil
+			let status = converter.convert(to: buffer, error: &err) { [unowned self] _, outStatus in
+				if queue.isEmpty {
+					outStatus.pointee = .noDataNow
+					return nil
+				} else {
+					outStatus.pointee = .haveData
+					return queue.popFirst()
+				}
+			}
+			let resolved: AVAudioConverterOutputStatus = (err != nil) ? .error : status
+			switch resolved {
+			case .haveData, .inputRanDry:
+				break
+			case .endOfStream:
+				os_log(.error, log: TTS.subsystem, "AVConverter Status: EOF")
+			case .error:
+				os_log(.error, log: TTS.subsystem, "AVConverter Status: ERR")
+			@unknown default:
+				break
+			}
+		}
+	}
+
+	public struct Kr<Source: Signal<AVSpeechUtterance>>: DSP.Stream, Sendable {
+		public typealias Element = Float64
+		public let signal: Source
+
+		public init(signal: Source) {
+			self.signal = signal
+		}
+
+		@inlinable
+		public var count: Int { 1 }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Float64> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard let format = AVAudioFormat(
+				commonFormat: .pcmFormatFloat64,
+				sampleRate: sampleRate,
+				discreteChannels: 1,
+				interleaved: false
+			) else {
+				throw Error.unsupportedFormat
+			}
+			let staging = Buffer(stream: 1, period: capacity)
+			guard let targetPCM = AVAudioPCMBuffer(
+				pcmFormat: format,
+				length: capacity,
+				target: staging.start,
+				stride: capacity
+			) else {
+				throw Error.pcmBufferNotAllocated
+			}
+
+			let handler = try Mutex<TTS.Bridge>(TTS.Bridge(from: format, to: format))
+			let synthBox = SynthBox()
+			let bag = SubscriptionBag()
+			bag.insert(signal.subscribe { [synthBox] utterance in
+				synthBox.synth.write(utterance) { packet in
+					handler.withLock { bridge in
+						if bridge.converter.inputFormat != packet.format {
+							if let next = try? TTS.Bridge(from: packet.format, to: format) {
+								bridge = next
+							} else {
+								os_log(.error, log: TTS.subsystem, "no converter allocated")
+								return
+							}
+						}
+						bridge.queue.append(packet)
+					}
+				}
+			})
+
+			return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				Float64.clear(staging.start, count: n)
+				targetPCM.frameLength = AVAudioFrameCount(n)
+				withExtendedLifetime((synthBox, bag)) {
+					handler.withLock { $0.render(to: targetPCM) }
+				}
+				Float64.copy(from: UnsafePointer(staging.start), to: out.channelPointer(0), count: n)
+			}
+		}
+	}
 }
-extension TTS {
-    @usableFromInline
-    static let subsystem = OSLog(subsystem: String(describing: TTS.self), category: .pointsOfInterest)
+
+public func tts<Sig: Signal<AVSpeechUtterance>>(text signal: Sig) -> TTS.Kr<Sig> {
+	TTS.Kr(signal: signal)
 }
-extension TTS {
-    @usableFromInline
-    final class Bridge {
-        @usableFromInline
-        let converter: AVAudioConverter
-        @usableFromInline
-        var queue: ArraySlice<AVAudioBuffer>
-        @inlinable
-        init(from: AVAudioFormat, to: AVAudioFormat) throws {
-            converter = switch AVAudioConverter(from: from, to: to) {
-            case.some(let x):
-                x
-            case.none:
-                throw Error.converterNotAllocated
-            }
-            queue = .init()
-        }
-    }
-}
-extension TTS.Bridge {
-    @inlinable
-    func render(to buffer: AVAudioPCMBuffer) {
-        var error: NSError?
-        let status = converter.convert(to: buffer, error: &error) { [unowned self] in
-            if queue.isEmpty {
-                $1.pointee = .noDataNow
-                return.none
-            } else {
-                $1.pointee = .haveData
-                return queue.popFirst()
-            }
-        }
-        let handle = if case.some = error {
-            .error
-        } else {
-            status
-        } as AVAudioConverterOutputStatus
-        switch handle {
-        case.haveData:
-//            os_log(.error, log: TTS.subsystem, "AVConverter Status: OK")
-            break
-        case.inputRanDry:
-//            os_log(.error, log: TTS.subsystem, "AVConverter Status: DRY")
-            break
-        case.endOfStream:
-            os_log(.error, log: TTS.subsystem, "AVConverter Status: EOF")
-        case.error:
-            os_log(.error, log: TTS.subsystem, "AVConverter Status: ERR, \(error)")
-        @unknown default:
-            assertionFailure("not implemented for \(String(reflecting: handle))")
-        }
-    }
-    @inlinable
-    var isEmpty: Bool {
-        queue.isEmpty
-    }
-    @inlinable
-    func append(_ buffer: AVAudioBuffer) {
-        queue.append(buffer)
-    }
-    @inlinable
-    func popFirst() -> Optional<AVAudioBuffer> {
-        queue.popFirst()
-    }
-}
-extension TTS.Kr: Stream {
-    @inlinable
-    var count: Int {
-        1
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        guard case.some(let format) = AVAudioFormat(commonFormat: .pcmFormatFloat64, sampleRate: .init(interval.timescale) / .init(interval.value), discreteChannels: count, interleaved: false) else {
-            throw Error.unsupportedFormat
-        }
-        let handler = try Mutex<TTS.Bridge>(.init(from: format, to: format))
-        let core = AVSpeechSynthesizer()
-        let sink = signal.sink { [core] in
-            core.write($0) { packet in
-                handler.withLock {
-                    if $0.converter.inputFormat != packet.format {
-                        do {
-                            $0 = try.init(from: packet.format, to: format)
-                        } catch {
-                            return os_log(.error, log: TTS.subsystem, "no converter allocated")
-                        }
-                    }
-                    $0.queue.append(packet)
-                }
-            }
-        }
-        instance.store(core, interval: interval, capacity: capacity)
-        instance.store(sink, interval: interval, capacity: capacity)
-        return {
-            guard case.some(let target) = AVAudioPCMBuffer(pcmFormat: format, length: $1, target: $2, stride: $3) else {
-                return os_log(.error, log: TTS.subsystem, "no buffer allocated")
-            }
-            target.frameLength = .init($1)
-            handler.withLock {
-                $0.render(to: target)
-            }
-        }
-    }
-}
-public func tts(text signal: some Signal<AVSpeechUtterance>) -> some Stream {
-    TTS.Kr(signal: signal)
-}
+
 @inlinable
-public func tts(text signal: some Signal<String>, voice: Optional<AVSpeechSynthesisVoice> = .none) -> some Stream {
-    tts(text: signal.map {
-        let utterance = AVSpeechUtterance(string: $0)
-        utterance.voice = voice
-        return utterance
-    })
+public func tts<Sig: Signal<String>>(
+	text signal: Sig,
+	voice: AVSpeechSynthesisVoice? = nil
+) -> TTS.Kr<MapSignal<Sig, AVSpeechUtterance>> {
+	tts(text: signal.map { str in
+		let utterance = AVSpeechUtterance(string: str)
+		utterance.voice = voice
+		return utterance
+	})
 }
+
 @inlinable
-public func tts(text string: String) -> some Stream {
-    tts(text: JustSignal(string))
+public func tts(text string: String) -> TTS.Kr<MapSignal<JustSignal<String>, AVSpeechUtterance>> {
+	tts(text: JustSignal(string))
 }

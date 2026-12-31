@@ -1,588 +1,304 @@
 //
 //  Operator+Ternary.swift
-//  MUTE
+//  MUTE.DSP — Immutable Generic Ternary Operators (`Ar` & `Kr`) with Workspace Arena Scratch
 //
-//  Created by Kota on 7/11/R7.
-//
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import protocol Synchronization.AtomicRepresentable
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import func Layout.broadcast
-import func Layout.zip
-@usableFromInline
-enum OperatorTernary {
-	@usableFromInline
-	enum ASS {
-		@usableFromInline
-		protocol Raw: Stream {
-			associatedtype Y: Sendable
-			associatedtype Z: Sendable
-			associatedtype YS: SignalProtocol<(Int, Y)>
-			associatedtype ZS: SignalProtocol<(Int, Z)>
-			@inlinable var x: Stream { get }
-			@inlinable var y: YS { get }
-			@inlinable var z: ZS { get }
-			@inlinable var initial: (Y, Z) { get }
-			@inlinable @inline(__always)
-			static func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-								  y: UnsafePointer<Y>, incy: Int,
-								  z: UnsafePointer<Z>, incz: Int,
-								  w: UnsafeMutablePointer<Float64>, ldw: Int,
-								  stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			static func`operator`(x: some AccelerateBuffer<Float64>,
-								  y: Y,
-								  z: Z,
-								  w: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
-	@usableFromInline
-	enum AAS {
-		@usableFromInline
-		protocol Raw: Stream {
-			associatedtype Parameter: Sendable
-			associatedtype Z: SignalProtocol<(Int, Parameter)>
-			@inlinable var x: Stream { get }
-			@inlinable var y: Stream { get }
-			@inlinable var z: Z { get }
-			@inlinable var initial: Parameter { get }
-			@inlinable @inline(__always)
-			static func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-								  y: UnsafePointer<Float64>, ldy: Int,
-								  z: UnsafePointer<Parameter>, incz: Int,
-								  w: UnsafeMutablePointer<Float64>, ldw: Int,
-								  stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			static func`operator`(x: some AccelerateBuffer<Float64>,
-								  y: some AccelerateBuffer<Float64>,
-								  z: Parameter,
-								  w: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
-	@usableFromInline
-	enum ASA {
-		@usableFromInline
-		protocol Raw: Stream {
-			associatedtype Parameter: Sendable
-			associatedtype Y: SignalProtocol<(Int, Parameter)>
-			@inlinable var x: Stream { get }
-			@inlinable var y: Y { get }
-			@inlinable var z: Stream { get }
-			@inlinable var initial: Parameter { get }
-			@inlinable @inline(__always)
-			static func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-								  y: UnsafePointer<Parameter>, incy: Int,
-								  z: UnsafePointer<Float64>, ldz: Int,
-								  w: UnsafeMutablePointer<Float64>, ldw: Int,
-								  stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			static func`operator`(x: some AccelerateBuffer<Float64>,
-								  y: Parameter,
-								  z: some AccelerateBuffer<Float64>,
-								  w: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
-	@usableFromInline
-	enum AAA {
-		@usableFromInline
-		protocol Raw: Stream {
-			@inlinable var x: Stream { get }
-			@inlinable var y: Stream { get }
-			@inlinable var z: Stream { get }
-			@inlinable @inline(__always)
-			static func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-								  y: UnsafePointer<Float64>, ldy: Int,
-								  z: UnsafePointer<Float64>, ldz: Int,
-								  w: UnsafeMutablePointer<Float64>, ldw: Int,
-								  stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			static func`operator`(x: some AccelerateBuffer<Float64>,
-								  y: some AccelerateBuffer<Float64>,
-								  z: some AccelerateBuffer<Float64>,
-								  w: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
+
+import Foundation
+import Signal
+
+public protocol TernaryKernelOp<Element>: Sendable {
+	associatedtype Element: DSPScalar
+	static var defaultY: Element { get }
+	static var defaultZ: Element { get }
+	static func applyVVV(x: UnsafePointer<Element>, y: UnsafePointer<Element>, z: UnsafePointer<Element>, into w: UnsafeMutablePointer<Element>, count: Int)
+	static func applyVVS(x: UnsafePointer<Element>, y: UnsafePointer<Element>, z: Element, into w: UnsafeMutablePointer<Element>, count: Int)
+	static func applyVSV(x: UnsafePointer<Element>, y: Element, z: UnsafePointer<Element>, into w: UnsafeMutablePointer<Element>, count: Int)
+	static func applyVSS(x: UnsafePointer<Element>, y: Element, z: Element, into w: UnsafeMutablePointer<Element>, count: Int)
 }
-extension OperatorTernary.ASS.Raw {
-	@inlinable
-	var count: Int { x.count }
-}
-extension OperatorTernary.ASS.Raw where Y == Float64, Z == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try x(interval: interval, capacity: capacity, instance: &instance)
-		switch x.count {
-		case ..<1:
-			throw Error.invalidChannel
-		case 1:
-			let yb = Atomic(initial.0)
-			let zb = Atomic(initial.1)
-			let ys = y.sink {
-				switch $0 {
-				case 0:
-					yb.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+public enum TernaryOp {
+	/// Audio-rate `(Stream, Stream, Stream)` ternary operator (`Ar`), enforcing strict `1/N` broadcasting
+	/// and carving all temporary buffers out of `RenderContext.workspace`.
+	public struct Ar<Op: TernaryKernelOp, X: Stream, Y: Stream, Z: Stream>: Stream, _GraphRewrite
+	where Op.Element == X.Element, X.Element == Y.Element, Y.Element == Z.Element {
+		public typealias Element = X.Element
+		public let x: X
+		public let y: Y
+		public let z: Z
+
+		@inlinable
+		public init(x: X, y: Y, z: Z) {
+			self.x = x
+			self.y = y
+			self.z = z
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(x.count, y.count, z.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try x(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y(sampleRate: sampleRate, capacity: capacity)
+			let zk = try z(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let yc = yk.count
+			let zc = zk.count
+			let outCh = try strictBroadcast(xc, yc, zc)
+
+			let xBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+			let yBytes = align64(yc * capacity * MemoryLayout<Element>.stride)
+			let zBytes = align64(zc * capacity * MemoryLayout<Element>.stride)
+			let totalScratch = xBytes + yBytes + zBytes
+			let childWS = max(xk.workspaceByteCount, max(yk.workspaceByteCount, zk.workspaceByteCount))
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+				let yBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: yc, frameCount: n, stride: n)
+				let zBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes + yBytes, channelCount: zc, frameCount: n, stride: n)
+				xk.render(subCtx, xBuf)
+				yk.render(subCtx, yBuf)
+				zk.render(subCtx, zBuf)
+				for ch in 0..<outCh {
+					let xp = UnsafePointer(xBuf.channelPointer(xc == 1 ? 0 : ch))
+					let yp = UnsafePointer(yBuf.channelPointer(yc == 1 ? 0 : ch))
+					let zp = UnsafePointer(zBuf.channelPointer(zc == 1 ? 0 : ch))
+					Op.applyVVV(x: xp, y: yp, z: zp, into: out.channelPointer(ch), count: n)
 				}
 			}
-			let zs = z.sink {
-				switch $0 {
-				case 0:
-					zb.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
-				}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(x, into: &anchors)
+			_collectStreamAnchors(y, into: &anchors)
+			_collectStreamAnchors(z, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				x: _weakenStreamBackEdges(x, targeting: ids),
+				y: _weakenStreamBackEdges(y, targeting: ids),
+				z: _weakenStreamBackEdges(z, targeting: ids)
+			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(x, targeting: ids)
+				|| _streamContainsDirectClassAnchor(y, targeting: ids)
+				|| _streamContainsDirectClassAnchor(z, targeting: ids) {
+				return Ar<Op, AnyStream<Element>, AnyStream<Element>, AnyStream<Element>>(
+					x: _weakenChildErased(x, targeting: ids),
+					y: _weakenChildErased(y, targeting: ids),
+					z: _weakenChildErased(z, targeting: ids)
+				)
 			}
-			return {
-				xk($0, $1, $2, $3)
-				var y = withExtendedLifetime(ys) { yb.load(ordering: .acquiring) }
-				var z = withExtendedLifetime(zs) { zb.load(ordering: .acquiring) }
-				Self.operator(x: $2, ldx: $3,
-							  y: &y, incy: 0,
-							  z: &z, incz: 0,
-							  w: $2, ldw: $3,
-							  stream: 1, length: $1)
-			}
-		case let stream: assert(2<=stream)
-			let (yi, zi) = initial
-			let yv = Mutex<Array<Float64>>(.init(repeating: yi, count: stream))
-			let zv = Mutex<Array<Float64>>(.init(repeating: zi, count: stream))
-			let ys = y.sink { index, value in
-				yv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
+			return _weakeningBackEdges(targeting: ids)
+		}
+	}
+
+	/// `(Stream, Signal, Signal)` control-rate ternary operator (`Kr`).
+	public struct KrSS<Op: TernaryKernelOp, X: Stream, YSig: Signal, ZSig: Signal>: Stream, _GraphRewrite
+	where Op.Element == X.Element {
+		public typealias Element = X.Element
+		public let x: X
+		public let y: YSig
+		public let yCount: Int
+		public let extractY: @Sendable (YSig.Element) -> (Int, Element)
+		public let z: ZSig
+		public let zCount: Int
+		public let extractZ: @Sendable (ZSig.Element) -> (Int, Element)
+
+		public init(
+			x: X,
+			y: YSig, yCount: Int, extractY: @escaping @Sendable (YSig.Element) -> (Int, Element),
+			z: ZSig, zCount: Int, extractZ: @escaping @Sendable (ZSig.Element) -> (Int, Element)
+		) {
+			self.x = x
+			self.y = y
+			self.yCount = yCount
+			self.extractY = extractY
+			self.z = z
+			self.zCount = zCount
+			self.extractZ = extractZ
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(x.count, yCount, zCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try x(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let outCh = try strictBroadcast(xc, yCount, zCount)
+			let yBind = KrChannelBinding<Element>(signal: y, channelCount: yCount, initial: Op.defaultY, transform: extractY)
+			let zBind = KrChannelBinding<Element>(signal: z, channelCount: zCount, initial: Op.defaultZ, transform: extractZ)
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: xk.workspaceByteCount
+			) { ctx, out in
+				let n = ctx.frameCount
+				if xc == outCh {
+					xk.render(ctx, out)
+					yBind.withValues { yv, ys in
+						zBind.withValues { zv, zs in
+							for ch in 0..<outCh {
+								let p = out.channelPointer(ch)
+								Op.applyVSS(x: UnsafePointer(p), y: yv[ch * ys], z: zv[ch * zs], into: p, count: n)
+							}
+						}
+					}
+				} else {
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					yBind.withValues { yv, ys in
+						zBind.withValues { zv, zs in
+							for ch in (0..<outCh).reversed() {
+								Op.applyVSS(x: ch0, y: yv[ch * ys], z: zv[ch * zs], into: out.channelPointer(ch), count: n)
+							}
+						}
 					}
 				}
 			}
-			let zs = z.sink { index, value in
-				zv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(x, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				x: _weakenStreamBackEdges(x, targeting: ids),
+				y: y, yCount: yCount, extractY: extractY,
+				z: z, zCount: zCount, extractZ: extractZ
+			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(x, targeting: ids) {
+				return KrSS<Op, AnyStream<Element>, YSig, ZSig>(
+					x: _weakenChildErased(x, targeting: ids),
+					y: y, yCount: yCount, extractY: extractY,
+					z: z, zCount: zCount, extractZ: extractZ
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
+	}
+
+	/// `(Stream, Signal, Stream)` (`yIsSignal == true`) or `(Stream, Stream, Signal)` (`yIsSignal == false`) ternary operator (`Kr`).
+	public struct KrAS<Op: TernaryKernelOp, X: Stream, Other: Stream, Sig: Signal>: Stream, _GraphRewrite
+	where Op.Element == X.Element, X.Element == Other.Element {
+		public typealias Element = X.Element
+		public let x: X
+		public let other: Other
+		public let signal: Sig
+		public let signalCount: Int
+		public let yIsSignal: Bool
+		public let extract: @Sendable (Sig.Element) -> (Int, Element)
+
+		public init(
+			x: X,
+			other: Other,
+			signal: Sig,
+			signalCount: Int,
+			yIsSignal: Bool,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, Element)
+		) {
+			self.x = x
+			self.other = other
+			self.signal = signal
+			self.signalCount = signalCount
+			self.yIsSignal = yIsSignal
+			self.extract = extract
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(x.count, other.count, signalCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try x(sampleRate: sampleRate, capacity: capacity)
+			let ok = try other(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let oc = ok.count
+			let outCh = try strictBroadcast(xc, oc, signalCount)
+			let initial = yIsSignal ? Op.defaultY : Op.defaultZ
+			let bind = KrChannelBinding<Element>(signal: signal, channelCount: signalCount, initial: initial, transform: extract)
+
+			let xBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+			let oBytes = align64(oc * capacity * MemoryLayout<Element>.stride)
+			let totalScratch = xBytes + oBytes
+			let childWS = max(xk.workspaceByteCount, ok.workspaceByteCount)
+			let isY = yIsSignal
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+				let oBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: oc, frameCount: n, stride: n)
+				xk.render(subCtx, xBuf)
+				ok.render(subCtx, oBuf)
+				bind.withValues { sv, ss in
+					for ch in 0..<outCh {
+						let xp = UnsafePointer(xBuf.channelPointer(xc == 1 ? 0 : ch))
+						let op = UnsafePointer(oBuf.channelPointer(oc == 1 ? 0 : ch))
+						let sc = sv[ch * ss]
+						let dst = out.channelPointer(ch)
+						if isY {
+							Op.applyVSV(x: xp, y: sc, z: op, into: dst, count: n)
+						} else {
+							Op.applyVVS(x: xp, y: op, z: sc, into: dst, count: n)
+						}
 					}
 				}
 			}
-			return {
-				xk($0, $1, $2, $3)
-				let y = withExtendedLifetime(ys) { yv.withLock(\.self) }
-				let z = withExtendedLifetime(zs) { zv.withLock(\.self) }
-				Self.operator(x: $2, ldx: $3,
-							  y: y, incy: 1,
-							  z: z, incz: 1,
-							  w: $2, ldw: $3,
-							  stream: stream, length: $1)
-			}
 		}
-	}
-}
-extension OperatorTernary.ASS.DSP {
-	@inlinable @inline(__always)
-	static func `operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafePointer<Y>, incy: Int,
-						   z: UnsafePointer<Z>, incz: Int,
-						   w: UnsafeMutablePointer<Float64>, ldw: Int,
-						   stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			var w = UnsafeMutableBufferPointer(start: w.advanced(by: offset * ldw), count: length)
-			`operator`(x: x, y: y.advanced(by: offset * incy).pointee, z: z.advanced(by: offset * incz).pointee, w: &w)
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(x, into: &anchors)
+			_collectStreamAnchors(other, into: &anchors)
 		}
-	}
-}
-extension OperatorTernary.AAS.Raw {
-	@inlinable
-	var count: Int {
-		broadcast(x: x.count, y: y.count)
-	}
-}
-extension OperatorTernary.AAS.Raw where Parameter == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try x(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try y(interval: interval, capacity: capacity, instance: &instance)
-		let xc = x.count
-		let yc = y.count
-		switch broadcast(x: xc, y: yc) {
-		case 1:
-			let zb = Atomic<Parameter>(initial)
-			let zs = z.sink {
-				switch $0 {
-				case 0:
-					zb.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { moment, length, result, stride in
-				xk(moment, length, result, stride)
-				var z = withExtendedLifetime(zs) { zb.load(ordering: .acquiring) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-					guard let source = $0.baseAddress else { return }
-					yk(moment, length, source, length)
-					Self.operator(x: result, ldx: stride,
-								  y: source, ldy: length,
-								  z: &z, incz: 0,
-								  w: result, ldw: stride,
-								  stream: 1, length: length)
-				}
-			}
-		case xc:
-			let zv = Mutex<Array<Parameter>>(.init(repeating: initial, count: xc))
-			let ys = broadcast(target: xc, source: yc, stride: capacity)
-			let zs = z.sink { index, value in
-				zv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				xk(moment, length, result, stride)
-				let z = withExtendedLifetime(zs) { zv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * capacity) {
-					guard let source = $0.baseAddress else { return }
-					yk(moment, length, source, capacity)
-					Self.operator(x: result, ldx: stride,
-								  y: source, ldy: ys,
-								  z: z, incz: 1,
-								  w: result, ldw: stride,
-								  stream: xc, length: length)
-				}
-			}
-		case yc:
-			let zv = Mutex<Array<Parameter>>(.init(repeating: initial, count: yc))
-			let xs = broadcast(target: yc, source: xc, stride: capacity)
-			let zs = z.sink { index, value in
-				zv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				yk(moment, length, result, stride)
-				let z = withExtendedLifetime(zs) { zv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * capacity) {
-					guard let source = $0.baseAddress else { return }
-					xk(moment, length, source, capacity)
-					Self.operator(x: result, ldx: xs,
-								  y: source, ldy: stride,
-								  z: z, incz: 1,
-								  w: result, ldw: stride,
-								  stream: xc, length: length)
-				}
-			}
-		case let wc:
-			let zv = Mutex<Array<Float64>>(.init(repeating: initial, count: wc))
-			let xs = broadcast(target: wc, source: xc, stride: capacity)
-			let ys = broadcast(target: wc, source: yc, stride: capacity)
-			let zs = z.sink { index, value in
-				zv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				let z = withExtendedLifetime(zs) { zv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (xc + yc) * capacity) {
-					let x = $0.baseAddress.unsafelyUnwrapped
-					let y = x.advanced(by: xc * capacity)
-					xk(moment, length, x, capacity)
-					yk(moment, length, y, capacity)
-					Self.operator(x: x, ldx: xs,
-								  y: y, ldy: ys,
-								  z: z, incz: 1,
-								  w: result, ldw: stride,
-								  stream: wc, length: length)
-				}
-			}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				x: _weakenStreamBackEdges(x, targeting: ids),
+				other: _weakenStreamBackEdges(other, targeting: ids),
+				signal: signal,
+				signalCount: signalCount,
+				yIsSignal: yIsSignal,
+				extract: extract
+			)
 		}
-	}
-}
-extension OperatorTernary.AAS.DSP {
-	@inlinable @inline(__always)
-	static func `operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafePointer<Float64>, ldy: Int,
-						   z: UnsafePointer<Parameter>, incz: Int,
-						   w: UnsafeMutablePointer<Float64>, ldw: Int,
-						   stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			let y = UnsafeBufferPointer(start: y.advanced(by: offset * ldy), count: length)
-			var w = UnsafeMutableBufferPointer(start: w.advanced(by: offset * ldw), count: length)
-			`operator`(x: x, y: y, z: z.advanced(by: offset * incz).pointee, w: &w)
-		}
-	}
-}
-extension OperatorTernary.ASA.Raw {
-	@inlinable
-	var count: Int {
-		broadcast(x: x.count, y: z.count)
-	}
-}
-extension OperatorTernary.ASA.Raw where Parameter == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try x(interval: interval, capacity: capacity, instance: &instance)
-		let zk = try z(interval: interval, capacity: capacity, instance: &instance)
-		let xc = x.count
-		let zc = z.count
-		switch broadcast(x: xc, y: zc) {
-		case 1:
-			let yb = Atomic<Parameter>(initial)
-			let ys = y.sink {
-				switch $0 {
-				case 0:
-					yb.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
-				}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(x, targeting: ids) || _streamContainsDirectClassAnchor(other, targeting: ids) {
+				return KrAS<Op, AnyStream<Element>, AnyStream<Element>, Sig>(
+					x: _weakenChildErased(x, targeting: ids),
+					other: _weakenChildErased(other, targeting: ids),
+					signal: signal,
+					signalCount: signalCount,
+					yIsSignal: yIsSignal,
+					extract: extract
+				)
 			}
-			return { moment, length, result, stride in
-				xk(moment, length, result, stride)
-				var y = withExtendedLifetime(ys) { yb.load(ordering: .acquiring) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-					guard let source = $0.baseAddress else { return }
-					zk(moment, length, source, length)
-					Self.operator(x: result, ldx: stride,
-								  y: &y, incy: 0,
-								  z: source, ldz: length,
-								  w: result, ldw: stride,
-								  stream: 1, length: length)
-				}
-			}
-		case xc:
-			let yv = Mutex<Array<Parameter>>(.init(repeating: initial, count: xc))
-			let zs = broadcast(target: xc, source: zc, stride: capacity)
-			let ys = y.sink { index, value in
-				yv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				xk(moment, length, result, stride)
-				let y = withExtendedLifetime(ys) { yv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: zc * capacity) {
-					guard let source = $0.baseAddress else { return }
-					zk(moment, length, source, capacity)
-					Self.operator(x: result, ldx: stride,
-								  y: y, incy: 1,
-								  z: source, ldz: zs,
-								  w: result, ldw: stride,
-								  stream: xc, length: length)
-				}
-			}
-		case zc:
-			let xs = broadcast(target: zc, source: xc, stride: capacity)
-			let yv = Mutex<Array<Parameter>>(.init(repeating: initial, count: zc))
-			let ys = y.sink { index, value in
-				yv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				zk(moment, length, result, stride)
-				let y = withExtendedLifetime(ys) { yv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * capacity) {
-					guard let source = $0.baseAddress else { return }
-					xk(moment, length, source, capacity)
-					Self.operator(x: source, ldx: xs,
-								  y: y, incy: 1,
-								  z: result, ldz: stride,
-								  w: result, ldw: stride,
-								  stream: zc, length: length)
-				}
-			}
-		case let wc:
-			let xs = broadcast(target: wc, source: xc, stride: capacity)
-			let yv = Mutex<Array<Parameter>>(.init(repeating: initial, count: wc))
-			let zs = broadcast(target: wc, source: zc, stride: capacity)
-			let ys = y.sink { index, value in
-				yv.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return { moment, length, result, stride in
-				let y = withExtendedLifetime(ys) { yv.withLock(\.self) }
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (xc + zc) * capacity) {
-					guard let x = $0.baseAddress else { return }
-					let z = x.advanced(by: xc * capacity)
-					xk(moment, length, x, capacity)
-					zk(moment, length, z, capacity)
-					Self.operator(x: x, ldx: xs,
-								  y: y, incy: 1,
-								  z: z, ldz: zs,
-								  w: result, ldw: stride,
-								  stream: wc, length: length)
-				}
-			}
-		}
-	}
-}
-extension OperatorTernary.ASA.DSP {
-	@inlinable @inline(__always)
-	static func `operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafePointer<Parameter>, incy: Int,
-						   z: UnsafePointer<Float64>, ldz: Int,
-						   w: UnsafeMutablePointer<Float64>, ldw: Int,
-						   stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			let z = UnsafeBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-			var w = UnsafeMutableBufferPointer(start: w.advanced(by: offset * ldw), count: length)
-			`operator`(x: x, y: y.advanced(by: offset * incy).pointee, z: z, w: &w)
-		}
-	}
-}
-extension OperatorTernary.AAA.Raw {
-	@inlinable
-	var count: Int {
-		broadcast(x: x.count, y: y.count, z: z.count)
-	}
-	@inlinable
-	var dependencies: Array<Stream> {
-		.init(arrayLiteral: x, y, z)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xc = x.count
-		let yc = y.count
-		let zc = z.count
-		let xk = try x(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try y(interval: interval, capacity: capacity, instance: &instance)
-		let zk = try z(interval: interval, capacity: capacity, instance: &instance)
-		switch broadcast(x: xc, y: yc, z: zc) {
-		case xc:
-			let ys = broadcast(target: xc, source: yc, stride: capacity)
-			let zs = broadcast(target: xc, source: zc, stride: capacity)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (yc + zc) * capacity) {
-					guard let y = $0.baseAddress else { return }
-					let z = y.advanced(by: yc * capacity)
-					xk(moment, length, result, stride)
-					yk(moment, length, y, capacity)
-					zk(moment, length, z, capacity)
-					Self.operator(x: result, ldx: stride,
-								  y: y, ldy: ys,
-								  z: z, ldz: zs,
-								  w: result, ldw: stride,
-								  stream: xc, length: length)
-				}
-			}
-		case yc:
-			let zs = broadcast(target: yc, source: zc, stride: capacity)
-			let xs = broadcast(target: yc, source: xc, stride: capacity)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (zc + xc) * capacity) {
-					guard let z = $0.baseAddress else { return }
-					let x = z.advanced(by: zc * capacity)
-					xk(moment, length, x, capacity)
-					yk(moment, length, result, stride)
-					zk(moment, length, z, capacity)
-					Self.operator(x: x, ldx: xs,
-								  y: result, ldy: stride,
-								  z: z, ldz: zs,
-								  w: result, ldw: stride,
-								  stream: yc, length: length)
-				}
-			}
-		case zc:
-			let xs = broadcast(target: zc, source: xc, stride: capacity)
-			let ys = broadcast(target: zc, source: yc, stride: capacity)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (xc + yc) * capacity) {
-					guard let x = $0.baseAddress else { return }
-					let y = x.advanced(by: xc * capacity)
-					xk(moment, length, x, capacity)
-					yk(moment, length, y, capacity)
-					zk(moment, length, result, stride)
-					Self.operator(x: x, ldx: xs,
-								  y: y, ldy: ys,
-								  z: result, ldz: stride,
-								  w: result, ldw: stride,
-								  stream: zc, length: length)
-				}
-			}
-		case let wc:
-			assertionFailure("supposed not to be reached")
-			let xs = broadcast(target: wc, source: xc, stride: capacity)
-			let ys = broadcast(target: wc, source: yc, stride: capacity)
-			let zs = broadcast(target: wc, source: zc, stride: capacity)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: (xc + yc + zc) * capacity) {
-					guard let x = $0.baseAddress else { return }
-					let y = x.advanced(by: xc * capacity)
-					let z = y.advanced(by: yc * capacity)
-					xk(moment, length, x, length)
-					yk(moment, length, y, length)
-					zk(moment, length, z, length)
-					Self.operator(x: x, ldx: xs,
-								  y: y, ldy: ys,
-								  z: z, ldz: zs,
-								  w: result, ldw: stride,
-								  stream: wc, length: length)
-				}
-			}
-		}
-	}
-}
-extension OperatorTernary.AAA.DSP {
-	@inlinable @inline(__always)
-	static func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-						  y: UnsafePointer<Float64>, ldy: Int,
-						  z: UnsafePointer<Float64>, ldz: Int,
-						  w: UnsafeMutablePointer<Float64>, ldw: Int,
-						  stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			let y = UnsafeBufferPointer(start: y.advanced(by: offset * ldy), count: length)
-			let z = UnsafeBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-			var w = UnsafeMutableBufferPointer(start: w.advanced(by: offset * ldw), count: length)
-			`operator`(x: x, y: y, z: z, w: &w)
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

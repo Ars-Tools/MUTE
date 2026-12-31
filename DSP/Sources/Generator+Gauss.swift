@@ -1,82 +1,99 @@
 //
 //  Generator+Gauss.swift
-//  MUTE
+//  MUTE.DSP — Lock-Free Gaussian White Noise Generator (`Gauss.Kr`)
 //
-//  Created by Kota on 8/18/R7.
-//
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import func KSP.gauss_rng
-@usableFromInline
-enum Gauss {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, SIMD2<Float64>)>> {
-		@usableFromInline let param: Signal
-		@usableFromInline let count: Int
-	}
-}
-extension Gauss.Kr: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		switch count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let μ = Atomic<Float64>(0)
-			let σ = Atomic<Float64>(0)
-			let cancel = param.sink {
-				switch $0 {
-				case 0:
-					μ.store($1.x, ordering: .releasing)
-					σ.store($1.y, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+import Darwin
+import Foundation
+import Signal
+import simd
+
+public enum Gauss {
+	public struct Kr<Element: DSPScalar, Sig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let distribution: Sig
+		public let count: Int
+		public let seed: UInt64
+		public let extract: @Sendable (Sig.Element) -> (Int, SIMD2<Float64>) // (mean, stdDev)
+
+		public init(
+			distribution: Sig,
+			count: Int,
+			seed: UInt64 = 0xD1B5_4A32_D192_ED03,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, SIMD2<Float64>)
+		) {
+			self.distribution = distribution
+			self.count = count
+			self.seed = seed
+			self.extract = extract
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let chCount = count
+			let box = TripleBufferMailbox<SIMD2<Float64>>(count: chCount, repeating: SIMD2<Float64>(0.0, 1.0))
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(distribution.subscribe { [box] raw in
+				let (idx, ms) = ext(raw)
+				box.writeElement(at: idx, value: ms)
+			})
+			let rng = Uniform.PRNGState(count: chCount, baseSeed: seed)
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					rng.reset()
 				}
-			}
-			return {
-				var (μ, σ) = withExtendedLifetime(cancel) { (μ.load(ordering: .acquiring), σ.load(ordering: .acquiring)) }
-				gauss_rng($2, $3,
-						  &μ, 0, &σ, 0,
-						  1, $1)
-			}
-		default:
-			let adjust = Mutex<(μ: Array<Float64>, σ: Array<Float64>)>((.init(repeating: 0, count: count), .init(repeating: 0, count: count)))
-			let cancel = param.sink { index, value in
-				adjust.withLock {
-					switch (index, index) {
-					case ($0.μ.indices, $0.σ.indices):
-						$0.0[index] = value.x
-						$0.1[index] = value.y
-					default:
-						assertionFailure("out of range")
+				let n = ctx.frameCount
+				withExtendedLifetime(bag) {
+					let distPtr = box.readPointer()
+					for ch in 0..<chCount {
+						let ms = distPtr[ch]
+						let mean = ms.x
+						let sigma = ms.y
+						var st = rng.states[ch]
+						let dst = out.channelPointer(ch)
+						var i = 0
+						while i + 1 < n {
+							let u1 = max(1e-15, Uniform.PRNGState.nextUnit01(&st))
+							let u2 = Uniform.PRNGState.nextUnit01(&st)
+							let r = Darwin.sqrt(-2.0 * Darwin.log(u1)) * sigma
+							let cs = __sincospi_stret(2.0 * u2)
+							dst[i]     = Element(fma(r, cs.__cosval, mean))
+							dst[i + 1] = Element(fma(r, cs.__sinval, mean))
+							i += 2
+						}
+						if i < n {
+							let u1 = max(1e-15, Uniform.PRNGState.nextUnit01(&st))
+							let u2 = Uniform.PRNGState.nextUnit01(&st)
+							let r = Darwin.sqrt(-2.0 * Darwin.log(u1)) * sigma
+							let cs = __sincospi_stret(2.0 * u2)
+							dst[i] = Element(fma(r, cs.__cosval, mean))
+						}
+						rng.states[ch] = st
 					}
 				}
 			}
-			return {
-				let (μ, σ) = withExtendedLifetime(cancel) { adjust.withLock(\.self) }
-				gauss_rng($2, $3,
-						  μ, 1, σ, 1,
-						  count, $1)
-			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
 }
-//public func uniform(in range: some Signal<(Int, ClosedRange<Float64>)>, count: Int) -> some Stream {
-//	Uniform.Kr(range: range, count: count)
-//}
-//public func uniform(in range: some Signal<ClosedRange<Float64>>) -> some Stream {
-//	uniform(in: range.map{(0, $0)}, count: 1)
-//}
-//public func uniform(in range: some AsyncSequence<(Int, ClosedRange<Float64>), Never> & Sendable, count: Int) -> some Stream {
-//	uniform(in: range.signal, count: count)
-//}
-//public func uniform(in range: some AsyncSequence<ClosedRange<Float64>, Never> & Sendable) -> some Stream {
-//	uniform(in: range.signal)
-//}
-//public func uniform(in range: some Collection<ClosedRange<Float64>>) -> some Stream {
-//	uniform(in: range.map{(0, $0)}.signal, count: 1)
-//}
-//@_disfavoredOverload
-//public func uniform(in range: ClosedRange<Float64>...) -> some Stream {
-//	uniform(in: range)
-//}
+
+public func gauss<Element: DSPScalar, Sig: Signal>(
+	_ type: Element.Type = Float64.self,
+	distribution: Sig,
+	count: Int
+) -> Gauss.Kr<Element, Sig> where Sig.Element == (Int, SIMD2<Float64>) {
+	Gauss.Kr(distribution: distribution, count: count) { $0 }
+}
+
+public func gauss<Element: DSPScalar>(
+	_ type: Element.Type = Float64.self,
+	μ: Float64 = 0.0,
+	σ: Float64 = 1.0,
+	count: Int = 1
+) -> Gauss.Kr<Element, SequenceSignal<IndexedRepeatSequence<SIMD2<Float64>>>> {
+	Gauss.Kr(distribution: IndexedRepeatSequence(element: SIMD2<Float64>(μ, σ), count: count).signal, count: count) { $0 }
+}

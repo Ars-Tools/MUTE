@@ -1,224 +1,233 @@
 //
 //  Framewise+MPS.swift
-//  MUTE
+//  MUTE.DSP — MetalPerformanceShaders / MPSGraph Windowed Overlap-Add Frame Processor (`Framewise.MPS.Ne`)
 //
-//  Created by Kota on 7/11/R7.
-//
-@preconcurrency import typealias Foundation.NSNumber
-@preconcurrency import protocol Metal.MTLDevice
-@preconcurrency import protocol Metal.MTLHeap
-@preconcurrency import protocol Metal.MTLCommandQueue
-@preconcurrency import typealias Metal.MTLHeapDescriptor
-@preconcurrency import typealias MetalPerformanceShaders.MPSCommandBuffer
-@preconcurrency import typealias MetalPerformanceShaders.MPSTemporaryNDArray
-@preconcurrency import typealias MetalPerformanceShadersGraph.MPSGraph
-@preconcurrency import typealias MetalPerformanceShadersGraph.MPSGraphExecutableExecutionDescriptor
-@preconcurrency import typealias MetalPerformanceShadersGraph.MPSGraphTensor
-@preconcurrency import typealias MetalPerformanceShadersGraph.MPSGraphTensorData
-@preconcurrency import typealias MetalPerformanceShaders.MPSMatrix
-@preconcurrency import typealias MetalPerformanceShaders.MPSMatrixCopy
-@preconcurrency import typealias MetalPerformanceShaders.MPSMatrixDescriptor
-@preconcurrency import typealias Dispatch.DispatchQueue
-import typealias Accelerate.vDSP
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import func CoreMedia.CMTimeMultiply
-import typealias Numerics.Rational64
-import os.log
-extension MTLDevice {
-	@inlinable @inline(__always)
-	func makeHeap(size: Int) throws -> MTLHeap {
-		let descriptor = MTLHeapDescriptor()
-		descriptor.storageMode = .shared
-		descriptor.size = size
-		return switch makeHeap(descriptor: descriptor) {
-		case.some(let object):
-			object
-		case.none:
-			throw Error.failedToAllocate(MTLHeap.self)
-		}
-	}
-}
+
+@preconcurrency import Dispatch
+@preconcurrency import Foundation
+@preconcurrency import Metal
+@preconcurrency import MetalPerformanceShaders
+@preconcurrency import MetalPerformanceShadersGraph
+import Accelerate
+import CoreMedia
+import Numerics
+import Synchronization
+
 extension MPSGraphExecutableExecutionDescriptor {
-	@inlinable @inline(__always)
-	convenience init(complete task: @escaping(Optional<Swift.Error>) -> Void) {
+	@inlinable
+	@inline(__always)
+	convenience init(complete task: @escaping (Optional<Swift.Error>) -> Void) {
 		self.init()
-		completionHandler = {task($1)}
+		completionHandler = { task($1) }
 	}
 }
+
 extension Framewise {
-	@usableFromInline
-	enum MPS {
-		@usableFromInline
-		struct Ne: Sendable {
-			@usableFromInline let source: Stream
-			@usableFromInline let window: Window
-			@usableFromInline let stride: Stride
-			@usableFromInline let output: Int
-			@usableFromInline let device: MTLDevice
-			@usableFromInline let ioproc: @Sendable (CMTime, MPSMatrixDescriptor, MPSMatrixDescriptor) throws -> @Sendable (CMTime, MPSMatrix, MPSMatrix, @escaping(Optional<Swift.Error>) -> Void) -> Void
-		}
-	}
-}
-extension Framewise.MPS.Ne {
-	@usableFromInline
-	static let subsystem = OSLog(subsystem: #file, category: .pointsOfInterest)
-}
-extension Framewise.MPS.Ne: Stream {
-	@inlinable
-	var count: Int {
-		output
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let window = window.coefficients(for: interval)
-		let stride = switch stride {
-		case.absolute(let duration):
-			duration.samples(for: interval)
-		case.relative(let duration):
-			(window.count * Int(duration.numerator) - 1) / Int(duration.denominator) + 1
-		}
-		let matrix = switch MPSMatrixDescriptor.rowBytes(forColumns: window.count, dataType: .float32) {
-		case let rowBytes: (
-			i: MPSMatrixDescriptor(rows: source.count, columns: window.count, rowBytes: rowBytes, dataType: .float32),
-			o: MPSMatrixDescriptor(rows: output      , columns: window.count, rowBytes: rowBytes, dataType: .float32)
-		)}
-		let period = capacity * 2 + window.count
-		let legacy = try device.makeHeap(size: (matrix.i.matrixBytes + matrix.o.matrixBytes) * ((period - 1) / stride + 2))
-		let ioproc = try ioproc(interval, matrix.i, matrix.o)
-		let buffer = Mutex<Array<Float64>>(.init(repeating: .zero, count: (matrix.i.rows + matrix.o.rows) * period))
-		let throttle = DispatchSemaphore(value: 1)
-		return { moment, length, target, bounds in
-			let cursor = moment.samples(for: interval)
-			let source = withUnsafeTemporaryAllocation(of: Float64.self, capacity: matrix.i.rows * length) {
-				guard let source = $0.baseAddress else { fatalError() }
-				kernel(moment, length, source, length)
-				return buffer.withLock {
-					$0.withUnsafeMutablePointer {
-						let ib = $0
-						let ob = $0.advanced(by: matrix.i.rows * period)
-						let ic = switch ( cursor + window.count + capacity ) % period {
-						case let index: (
-							head: index..<min(index + length, period),
-							tail: 0..<max(0, index + length - period)
-						)}
-						let oc = switch ( cursor                           ) % period {
-						case let index: (
-							head: index..<min(index + length, period),
-							tail: 0..<max(0, index + length - period)
-						)}
-						copy(x: source, ldx: length,
-							 y: ib.advanced(by: ic.head.lowerBound), ldy: period,
-							 rows: matrix.i.rows, cols: ic.head.count)
-						copy(x: source.advanced(by: ic.head.count), ldx: length,
-							 y: ib, ldy: period,
-							 rows: matrix.i.rows, cols: ic.tail.count)
-						copy(x: ob.advanced(by: oc.head.lowerBound), ldx: period,
-							 y: target, ldy: bounds,
-							 rows: matrix.o.rows, cols: oc.head.count)
-						copy(x: ob, ldx: period,
-							 y: target.advanced(by: oc.head.count), ldy: bounds,
-							 rows: matrix.o.rows, cols: oc.tail.count)
-						for target in fold(start: ob, count: period, stream: matrix.o.rows, period: period) {
-							vDSP.clear(&target[oc.head])
-							vDSP.clear(&target[oc.tail])
+	public enum MPS {
+		public struct Ne<Source: Stream>: Stream, _GraphRewrite, @unchecked Sendable {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let window: Window
+			public let stride: Stride
+			public let output: Int
+			public let device: MTLDevice
+			public let ioproc: @Sendable (CMTime, MPSMatrixDescriptor, MPSMatrixDescriptor) throws -> @Sendable (CMTime, MPSMatrix, MPSMatrix, @escaping (Optional<Swift.Error>) -> Void) -> Void
+
+			public init(
+				source: Source,
+				window: Window,
+				stride: Stride,
+				output: Int,
+				device: MTLDevice,
+				ioproc: @escaping @Sendable (CMTime, MPSMatrixDescriptor, MPSMatrixDescriptor) throws -> @Sendable (CMTime, MPSMatrix, MPSMatrix, @escaping (Optional<Swift.Error>) -> Void) -> Void
+			) {
+				self.source = source
+				self.window = window
+				self.stride = stride
+				self.output = output
+				self.device = device
+				self.ioproc = ioproc
+			}
+
+			@inlinable
+			public var count: Int { output }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				guard output > 0 else { throw DSPError.invalidChannelCount(output) }
+				let interval = sampleIntervalCMTime(sampleRate: sampleRate)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let inCh = upstream.count
+				let outCh = output
+				let win = window.coefficients(sampleRate: sampleRate)
+				let winLen = max(1, win.count)
+				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
+
+				let rowBytes = MPSMatrixDescriptor.rowBytes(forColumns: winLen, dataType: .float32)
+				let descI = MPSMatrixDescriptor(rows: inCh, columns: winLen, rowBytes: rowBytes, dataType: .float32)
+				let descO = MPSMatrixDescriptor(rows: outCh, columns: winLen, rowBytes: rowBytes, dataType: .float32)
+				let period = capacity * 2 + winLen * 2
+				let heapDesc = MTLHeapDescriptor()
+				heapDesc.storageMode = .shared
+				heapDesc.size = max(4096, (descI.matrixBytes + descO.matrixBytes) * ((period - 1) / hop + 4))
+				guard let mtlHeap = device.makeHeap(descriptor: heapDesc) else {
+					throw DSPError.allocationFailed("MTLDevice.makeHeap")
+				}
+				let worker = try ioproc(interval, descI, descO)
+				let ring = Mutex(Buffer(stream: inCh + outCh, period: period))
+				let throttle = DispatchSemaphore(value: 1)
+				let inElemBytes = align64(inCh * capacity * MemoryLayout<Element>.stride)
+
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: inElemBytes + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
+					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
+					let cursor = max(0, Int(ctx.sampleTime))
+
+					ring.withLock { buf in
+						if ctx.flags.contains(.reset) {
+							Float64.clear(buf.start, count: buf.stream * buf.period)
+						}
+						let ib = buf.start
+						let ob = ib.advanced(by: inCh * period)
+						for ch in 0..<inCh {
+							let src = inBuf.channelPointer(ch)
+							let wStart = (cursor + winLen + capacity) % period
+							for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64Value }
+						}
+						for ch in 0..<outCh {
+							let dst = out.channelPointer(ch)
+							for i in 0..<n {
+								let idx = (cursor + i) % period
+								dst[i] = Element(ob[ch * period + idx])
+								ob[ch * period + idx] = 0.0
+							}
 						}
 					}
-					return $0
+
+					let lower = ((cursor - 1) / hop + 1) * hop
+					let upper = ((cursor + n - 1) / hop + 1) * hop
+					for off in Swift.stride(from: lower, to: upper, by: hop) {
+						guard let bufI = mtlHeap.makeBuffer(length: descI.matrixBytes),
+							  let bufO = mtlHeap.makeBuffer(length: descO.matrixBytes) else { continue }
+						ring.withLock { buf in
+							let ib = buf.start
+							for ch in 0..<inCh {
+								let dst = bufI.contents().advanced(by: ch * descI.rowBytes).assumingMemoryBound(to: Float32.self)
+								for k in 0..<winLen {
+									dst[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k])
+								}
+							}
+						}
+						throttle.wait()
+						worker(
+							CMTimeMultiply(interval, multiplier: Int32(clamping: off)),
+							MPSMatrix(buffer: bufI, descriptor: descI),
+							MPSMatrix(buffer: bufO, descriptor: descO)
+						) { err in
+							defer { throttle.signal() }
+							guard err == nil else { return }
+							let wIdx = (off + capacity) % period
+							ring.withLock { buf in
+								let ob = buf.start.advanced(by: inCh * period)
+								for ch in 0..<outCh {
+									let src = bufO.contents().advanced(by: ch * descO.rowBytes).assumingMemoryBound(to: Float32.self)
+									for k in 0..<winLen {
+										ob[ch * period + ((wIdx + k) % period)] += Float64(src[k]) * win[k]
+									}
+								}
+							}
+						}
+					}
 				}
 			}
-			let lower = ((cursor          - 1) / stride + 1) * stride
-			let upper = ((cursor + length - 1) / stride + 1) * stride
-			for offset in Swift.stride(from: lower, to: upper, by: stride) {
-				guard
-					let i = legacy.makeBuffer(length: matrix.i.matrixBytes),
-					let o = legacy.makeBuffer(length: matrix.o.matrixBytes) else {
-					os_log(.error, log: type(of: self).subsystem, "allocation failed for mpsmatrix")
-					assertionFailure()
-					continue
-				}
-				var memory = Array<Float64>(repeating: .zero, count: window.count)
-				let value = CMTimeMultiply(interval, multiplier: .init(offset))
-				let index = offset % period
-				let head = index..<min(index + window.count, period)
-				let tail = 0..<max(0, index + window.count - period)
-				source.withUnsafePointer {
-					for (cursor, target) in zip(
-						Swift.stride(from: 0, to: matrix.i.rows * period, by: period).lazy.map($0.advanced(by:)),
-						Swift.stride(from: 0, to: matrix.i.rows * matrix.i.rowBytes, by: matrix.i.rowBytes).lazy.map(i.contents().advanced(by:))) {
-						let source = UnsafeBufferPointer(start: cursor, count: period)
-						var target = UnsafeMutableBufferPointer(start: target.assumingMemoryBound(to: Float32.self), count: window.count)
-						vDSP.multiply(window[..<head.count], source[head], result: &memory[..<head.count])
-						vDSP.multiply(window[head.count...], source[tail], result: &memory[head.count...])
-						vDSP.convertElements(of: memory, to: &target)
-					}
-				}
-				throttle.wait()
-				ioproc(value, .init(buffer: i, descriptor: matrix.i), .init(buffer: o, descriptor: matrix.o)) {
-					defer {
-						throttle.signal()
-					}
-					switch $0 {
-					case.none:
-						let index = ( offset + capacity ) % period
-						let head = index..<min(index + window.count, period)
-						let tail = 0..<max(0, index + window.count - period)
-						buffer.withLock { $0.withUnsafeMutablePointer {
-							for (source, target) in zip(Swift.stride(from: 0, to: matrix.o.rows * matrix.o.rowBytes, by: matrix.o.rowBytes).lazy.map(o.contents().advanced(by:)),
-														Swift.stride(from: 0, to: matrix.o.rows * period, by: period).lazy.map($0.advanced(by: matrix.i.rows * period).advanced(by:))) {
-								let source = UnsafeBufferPointer(start: source.assumingMemoryBound(to: Float32.self), count: window.count)
-								let target = UnsafeMutableBufferPointer(start: target, count: period)
-								vDSP.convertElements(of: source, to: &memory)
-								vDSP.add(multiplication: (window[..<head.count], memory[..<head.count]), target[head], result: &target[head])
-								vDSP.add(multiplication: (window[head.count...], memory[head.count...]), target[tail], result: &target[tail])
-							}
-						}}
-					case.some(let error):
-						os_log(.error, log: type(of: self).subsystem, "%{public}@", String(describing: $0))
-						assertionFailure(error.localizedDescription)
-					}
-				}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(source: _weakenStreamBackEdges(source, targeting: ids), window: window, stride: stride, output: output, device: device, ioproc: ioproc)
 			}
 		}
 	}
 }
-public func framewise(_ source: Stream, window: Framewise.Window, stride: Framewise.Stride, output: Int, device: MTLDevice, ioproc: @escaping@Sendable(CMTime, MPSMatrixDescriptor, MPSMatrixDescriptor) throws -> @Sendable (CMTime, MPSMatrix, MPSMatrix, @escaping(Optional<Swift.Error>) -> Void) -> Void) -> some Stream{
+
+public func framewise<S: Stream>(
+	_ source: S,
+	window: Framewise.Window,
+	stride: Framewise.Stride,
+	output: Int,
+	device: MTLDevice,
+	ioproc: @escaping @Sendable (CMTime, MPSMatrixDescriptor, MPSMatrixDescriptor) throws -> @Sendable (CMTime, MPSMatrix, MPSMatrix, @escaping (Optional<Swift.Error>) -> Void) -> Void
+) -> Framewise.MPS.Ne<S> {
 	Framewise.MPS.Ne(source: source, window: window, stride: stride, output: output, device: device, ioproc: ioproc)
 }
-public func framewise(_ source: Stream, window: Framewise.Window, stride: Framewise.Stride, output: Int, device: MTLDevice, ioproc: @escaping@Sendable(CMTime, MPSMatrix, MPSMatrix, (Optional<Swift.Error>) -> Void) -> Void) -> some Stream {
-	Framewise.MPS.Ne(source: source, window: window, stride: stride, output: output, device: device) { _, _, _  in
-		ioproc
-	}
+
+public func framewise<S: Stream>(
+	_ source: S,
+	window: Framewise.Window,
+	stride: Framewise.Stride,
+	output: Int,
+	device: MTLDevice,
+	ioproc: @escaping @Sendable (CMTime, MPSMatrix, MPSMatrix, (Optional<Swift.Error>) -> Void) -> Void
+) -> Framewise.MPS.Ne<S> {
+	Framewise.MPS.Ne(source: source, window: window, stride: stride, output: output, device: device) { _, _, _ in ioproc }
 }
-public func framewise(_ source: Stream, window: Framewise.Window, stride: Framewise.Stride, output: Int, thread: MTLCommandQueue, tensor: @escaping@Sendable(CMTime, MPSGraph, MPSGraphTensor, MPSGraphTensor) -> MPSGraphTensor) -> some Stream {
-	Framewise.MPS.Ne(source: source, window: window, stride: stride, output: output, device: thread.device) {
+
+private struct CompiledMPSHandles: @unchecked Sendable {
+	let graph: MPSGraph
+	let t: MPSGraphTensor
+	let x: MPSGraphTensor
+	let exec: MPSGraphExecutable
+}
+
+public func framewise<S: Stream>(
+	_ source: S,
+	window: Framewise.Window,
+	stride: Framewise.Stride,
+	output: Int,
+	thread: MTLCommandQueue,
+	tensor: @escaping @Sendable (CMTime, MPSGraph, MPSGraphTensor, MPSGraphTensor) -> MPSGraphTensor
+) -> Framewise.MPS.Ne<S> {
+	Framewise.MPS.Ne(source: source, window: window, stride: stride, output: output, device: thread.device) { t0, dIn, dOut in
 		let g = MPSGraph()
-		let t = g.placeholder(shape: .none, dataType: .float32, name: .none)
-		let x = g.placeholder(shape: [$1.rows, $1.columns].map(NSNumber.init(integerLiteral:)), dataType: $1.dataType, name: .none)
-		let y = tensor($0, g, t, x)
-		guard case.some([$2.rows, $2.columns].map(NSNumber.init)) = y.shape else { throw Error.unmatchChannel }
-		let z = g.compile(with: .init(mtlDevice: thread.device),
-						  feeds: [
-							t: .init(shape: t.shape, dataType: t.dataType),
-							x: .init(shape: x.shape, dataType: x.dataType)
-						  ],
-						  targetTensors: [y],
-						  targetOperations: .none,
-						  compilationDescriptor: .none)
-		return {
+		let t = g.placeholder(shape: nil, dataType: .float32, name: nil)
+		let x = g.placeholder(shape: [NSNumber(value: dIn.rows), NSNumber(value: dIn.columns)], dataType: dIn.dataType, name: nil)
+		let y = tensor(t0, g, t, x)
+		guard y.shape == [NSNumber(value: dOut.rows), NSNumber(value: dOut.columns)] else {
+			throw DSPError.incompatibleChannelBroadcast(lhs: dIn.rows, rhs: dOut.rows)
+		}
+		let exec = g.compile(
+			with: .init(mtlDevice: thread.device),
+			feeds: [
+				t: .init(shape: t.shape, dataType: t.dataType),
+				x: .init(shape: x.shape, dataType: x.dataType)
+			],
+			targetTensors: [y],
+			targetOperations: nil,
+			compilationDescriptor: nil
+		)
+		let handles = CompiledMPSHandles(graph: g, t: t, x: x, exec: exec)
+		return { moment, mIn, mOut, done in
 			let q = MPSCommandBuffer(from: thread)
-			defer {
-				q.commit()
-			}
-			let w = [
-				t: MPSGraphTensorData(MPSTemporaryNDArray(device: q.device, scalar: $0.seconds)),
-				x: MPSGraphTensorData($1 as MPSMatrix)
+			defer { q.commit() }
+			let feeds = [
+				handles.t: MPSGraphTensorData(MPSTemporaryNDArray(device: q.device, scalar: moment.seconds)),
+				handles.x: MPSGraphTensorData(mIn)
 			]
-			z.encode(to: q,
-					 inputs: g.placeholderTensors.compactMap { w[$0] },
-					 results: .some([MPSGraphTensorData($2 as MPSMatrix)]),
-					 executionDescriptor: .some(.init(complete: $3)))
+			handles.exec.encode(
+				to: q,
+				inputs: handles.graph.placeholderTensors.compactMap { feeds[$0] },
+				results: [MPSGraphTensorData(mOut)],
+				executionDescriptor: .init(complete: done)
+			)
 		}
 	}
 }

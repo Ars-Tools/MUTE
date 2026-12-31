@@ -1,81 +1,113 @@
 //
 //  Generator+Const.swift
-//  MUTE
+//  MUTE.DSP — Static (`Const.He`) & Control-Rate (`Const.Kr`) Constant Generators
 //
-//  Created by Kota on 7/10/R7.
-//
-import typealias Accelerate.vDSP
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-@usableFromInline
-enum Const {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
-		@usableFromInline let signal: Signal
-		@usableFromInline let count: Int
-	}
-}
-extension Const.Kr: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		switch count {
-		case ..<1:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Float64>(0)
-			let cancel = signal.sink {
-				switch $0 {
-				case 0:
-					factor.store($1, ordering: .releasing)
-				default:
-					assertionFailure()
-				}
-			}
-			return { moment, length, result, ignore in
-				let source = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				var result = UnsafeMutableBufferPointer(start: result, count: length)
-				vDSP.fill(&result, with: source)
-			}
-		default:
-			let factor = Mutex<Array<Float64>>(.init(repeating: 0, count: count))
-			let cancel = signal.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return {
-				let source = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				for (factor, var target) in zip(source, fold(start: $2, count: $1, stream: count, period: $3)) {
-					vDSP.fill(&target, with: factor)
+
+import Foundation
+import Signal
+
+public enum Const {
+	public struct He<Element: DSPScalar>: Stream, _GraphRewrite, Sendable {
+		public let values: [Element]
+
+		@inlinable
+		public init(_ values: [Element]) {
+			self.values = values
+		}
+
+		@inlinable
+		public var count: Int { values.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let chCount = values.count
+			guard chCount > 0 else { throw DSPError.invalidChannelCount(chCount) }
+			let vals = values
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					Element.fill(vals[ch], into: out.channelPointer(ch), count: n)
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
+	}
+
+	public struct Kr<Element: DSPScalar, Sig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let signal: Sig
+		public let count: Int
+		public let extract: @Sendable (Sig.Element) -> (Int, Element)
+
+		@inlinable
+		public init(
+			signal: Sig,
+			count: Int,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, Element)
+		) {
+			self.signal = signal
+			self.count = count
+			self.extract = extract
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let chCount = count
+			let binding = KrChannelBinding<Element>(signal: signal, channelCount: chCount, initial: .zero, transform: extract)
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				binding.withValues { vals, stride in
+					for ch in 0..<chCount {
+						Element.fill(vals[ch * stride], into: out.channelPointer(ch), count: n)
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
 }
-public func const(_ signal: some Signal<(Int, Float64)>, count: Int) -> some Stream {
-	Const.Kr(signal: signal, count: count)
+
+@inlinable
+public func const<Element: DSPScalar, Sig: Signal>(_ signal: Sig, count: Int) -> Const.Kr<Element, Sig>
+where Sig.Element == (Int, Element) {
+	Const.Kr(signal: signal, count: count) { $0 }
 }
-public func const(_ signal: some Signal<Float64>) -> some Stream {
-	const(signal.map{(0, $0)}, count: 1)
+
+@inlinable
+public func const<Element: DSPScalar, Sig: Signal>(_ signal: Sig, count: Int = 1) -> Const.Kr<Element, Sig>
+where Sig.Element == Element {
+	if count == 1 {
+		return Const.Kr(signal: signal, count: 1) { (0, $0) }
+	}
+	return Const.Kr(signal: signal, count: count) { (0, $0) }
 }
-//public func const(_ stream: some AsyncSequence<(Int, Float64), Never> & Sendable, count: Int) -> some Stream {
-//	const(stream.signal, count: count)
-//}
-//public func const(_ stream: some AsyncSequence<Float64, Never> & Sendable) -> some Stream {
-//	const(stream.signal)
-//}
-public func const(_ array: some Sequence<Float64>, count: Int) -> some Stream {
-	const(array.prefix(count: count), count: count)
+
+@inlinable
+public func const<Element: DSPScalar>(_ values: [Element]) -> Const.He<Element> {
+	Const.He(values)
 }
-public func const(_ array: some Collection<Float64>) -> some Stream {
-	const(array, count: array.count)
+
+@inlinable
+public func const<C: Collection>(_ values: C) -> Const.He<C.Element> where C.Element: DSPScalar {
+	Const.He(Array(values))
 }
+
+@inlinable
+public func const<S: Sequence>(_ values: S, count: Int) -> Const.He<S.Element> where S.Element: DSPScalar {
+	Const.He(Array(values.prefix(count)))
+}
+
 @_disfavoredOverload
-public func const(_ array: Float64...) -> some Stream {
-	const(array)
+@inlinable
+public func const<Element: DSPScalar>(_ values: Element...) -> Const.He<Element> {
+	Const.He(values)
+}
+
+@inlinable
+public func const(_ values: Float64...) -> Const.He<Float64> {
+	Const.He(values)
 }

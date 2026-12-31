@@ -4,8 +4,7 @@
 //
 //  Created by Kota on 8/14/R7.
 //
-import protocol DSP.Stream
-import protocol DSP.Frequency
+import DSP
 import Numerics
 import Integrate
 import Signal
@@ -196,53 +195,43 @@ func papoulis(hpf order: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array
         }
     return (H1, H2)
 }
-public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<(Int, Freq)>, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(lpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<Freq>, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(lpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Sequence<Frequency>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, lpf ω₀: Seq, papoulis order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let (H₁, H₂) = papoulis(lpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: Frequency, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(lpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: Stream, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(lpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, lpf ω₀: C, papoulis order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = papoulis(lpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<(Int, Freq)>, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(hpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<Freq>, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(hpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Sequence<Frequency>, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, hpf ω₀: Seq, papoulis order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let (H₁, H₂) = papoulis(hpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: Frequency, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq, papoulis order: Int) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = papoulis(hpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: Stream, papoulis order: Int) -> some Stream {
-    let (H₁, H₂) = papoulis(hpf: order)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, hpf ω₀: C, papoulis order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let (H₁, H₂) = papoulis(hpf: order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }

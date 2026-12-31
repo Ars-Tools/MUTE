@@ -1,314 +1,108 @@
 //
 //  Waveshape+Special.swift
-//  MUTE
+//  MUTE.DSP — Bessel, Error & Gamma Special-Function Waveshapers (`He` & `Kr`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import func KSP.vvj0
-import func KSP.vvj1
-import func KSP.vvjn
-import func KSP.vvy0
-import func KSP.vvy1
-import func KSP.vvyn
-import func KSP.vverf
-import func KSP.vverfc
-import func KSP.vvtgamma
-import func KSP.vvlgamma
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-// MARK: J₀
-@usableFromInline
-enum J₀ {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvj0(y.advanced(by: offset * ldy),
-					 x.advanced(by: offset * ldx),
-					 length)
-			}
+
+import Darwin
+import Foundation
+import Signal
+
+public enum SpecialWaveshapers {
+	public enum J0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j0(x[i].float64Value)) } } }
+	public enum J1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j1(x[i].float64Value)) } } }
+	public enum Y0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y0(x[i].float64Value)) } } }
+	public enum Y1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y1(x[i].float64Value)) } } }
+	public enum ErfOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erf(x[i].float64Value)) } } }
+	public enum ErfcOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erfc(x[i].float64Value)) } } }
+	public enum GammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.tgamma(x[i].float64Value)) } } }
+	public enum LGammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.lgamma(x[i].float64Value)) } } }
+
+	public struct BesselOrderKr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let order: Sig
+		public let orderCount: Int
+		public let secondKind: Bool
+		public let extract: @Sendable (Sig.Element) -> (Int, Int32)
+
+		public init(
+			source: Source,
+			order: Sig,
+			orderCount: Int,
+			secondKind: Bool,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, Int32)
+		) {
+			self.source = source
+			self.order = order
+			self.orderCount = orderCount
+			self.secondKind = secondKind
+			self.extract = extract
 		}
-	}
-}
-public func j₀(_ stream: Stream) -> some Stream {
-	J₀.He(operand: stream)
-}
-// MARK: J₁
-@usableFromInline
-enum J₁ {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvj1(y.advanced(by: offset * ldy),
-					 x.advanced(by: offset * ldx),
-					 length)
-			}
-		}
-	}
-}
-public func j₁(_ stream: Stream) -> some Stream {
-	J₁.He(operand: stream)
-}
-// MARK: Jₙ
-@usableFromInline
-enum Jₙ {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Order)>, Order: BinaryInteger & Sendable> {
-		@usableFromInline let operand: Stream
-		@usableFromInline let order: Signal
-	}
-}
-extension Jₙ.Kr: Stream {
-	@inlinable
-	var count: Int {
-		operand.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try operand(interval: interval, capacity: capacity, instance: &instance)
-		switch operand.count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Int>(.zero)
-			let cancel = order.sink {
-				switch $0 {
-				case 0:
-					factor.store(.init($1), ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.count, orderCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let oc = orderCount
+			let outCh = try strictBroadcast(lhs: xc, rhs: oc)
+			let box = TripleBufferMailbox<Int32>(count: oc, repeating: 0)
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(order.subscribe { [box] raw in
+				let (idx, n) = ext(raw)
+				box.writeElement(at: idx, value: n)
+			})
+			let isY = secondKind
+
+			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				let n = ctx.frameCount
+				if xc == outCh {
+					xk.render(ctx, out)
+				} else {
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
 				}
-			}
-			return {
-				var factor = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				kernel($0, $1, $2, $3)
-				vvjn($2, $2, &factor, $1)
-			}
-		case let n:assert(2<=n)
-			let factor = Mutex<Array<Int>>(.init(repeating: .zero, count: n))
-			let cancel = order.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = .init(value)
-					default:
-						assertionFailure("out of range")
+				withExtendedLifetime(bag) {
+					let ordPtr = box.readPointer()
+					for ch in 0..<outCh {
+						let ord = ordPtr[oc == 1 ? 0 : ch]
+						let p = out.channelPointer(ch)
+						for i in 0..<n {
+							let x = p[i].float64Value
+							p[i] = Element(isY ? Darwin.yn(ord, x) : Darwin.jn(ord, x))
+						}
 					}
 				}
 			}
-			return {
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				kernel($0, $1, $2, $3)
-				for (offset, var element) in factor.enumerated() {
-					vvjn($2.advanced(by: offset * $3),
-						 $2.advanced(by: offset * $3),
-						 &element,
-						 $1)
-				}
-			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), order: order, orderCount: orderCount, secondKind: secondKind, extract: extract)
 		}
 	}
 }
-public func jₙ(_ stream: Stream, order: some Signal<(Int, some BinaryInteger & Sendable)>) -> some Stream {
-	Jₙ.Kr(operand: stream, order: order)
+
+@inlinable public func j₀<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.J0Op<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func j₁<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.J1Op<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func y₀<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.Y0Op<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func y₁<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.Y1Op<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func erf<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.ErfOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func erfc<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.ErfcOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func Γ<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.GammaOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func lnΓ<S: Stream>(_ stream: S) -> UnaryOp.He<SpecialWaveshapers.LGammaOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+
+public func jₙ<S: Stream, B: BinaryInteger & Sendable>(_ stream: S, order: B) -> SpecialWaveshapers.BesselOrderKr<S, JustSignal<Int32>> {
+	SpecialWaveshapers.BesselOrderKr(source: stream, order: JustSignal(Int32(order)), orderCount: 1, secondKind: false) { (0, $0) }
 }
-public func jₙ(_ stream: Stream, order: some Signal<some BinaryInteger & Sendable>) -> some Stream {
-	jₙ(stream, order: order.repeat(count: stream.count))
-}
-public func jₙ(_ stream: Stream, order: some Sequence<some BinaryInteger>) -> some Stream {
-	jₙ(stream, order: order.map(Int.init).prefix(count: stream.count))
-}
-public func jₙ(_ stream: Stream, order: some BinaryInteger) -> some Stream {
-	jₙ(stream, order: `repeat`(Int(order), count: stream.count))
-}
-// MARK Y₀
-@usableFromInline
-enum Y₀ {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvy0(y.advanced(by: offset * ldy),
-					 x.advanced(by: offset * ldx),
-					 length)
-			}
-		}
-	}
-}
-public func y₀(_ stream: Stream) -> some Stream {
-	Y₀.He(operand: stream)
-}
-// MARK: Y₁
-@usableFromInline
-enum Y₁ {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvy1(y.advanced(by: offset * ldy),
-					 x.advanced(by: offset * ldx),
-					 length)
-			}
-		}
-	}
-}
-public func y₁(_ stream: Stream) -> some Stream {
-	Y₁.He(operand: stream)
-}
-// MARK: Yn
-@usableFromInline
-enum Yₙ {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Order)>, Order: BinaryInteger & Sendable> {
-		@usableFromInline let operand: Stream
-		@usableFromInline let order: Signal
-	}
-}
-extension Yₙ.Kr: Stream {
-	@inlinable
-	var count: Int {
-		operand.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try operand(interval: interval, capacity: capacity, instance: &instance)
-		switch operand.count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Int>(.zero)
-			let cancel = order.sink {
-				switch $0 {
-				case 0:
-					factor.store(.init($1), ordering: .releasing)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return {
-				var factor = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				kernel($0, $1, $2, $3)
-				vvyn($2, $2, &factor, $1)
-			}
-		case let n:assert(2<=n)
-			let factor = Mutex<Array<Int>>(.init(repeating: .zero, count: n))
-			let cancel = order.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = .init(value)
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return {
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				kernel($0, $1, $2, $3)
-				for (offset, var element) in factor.enumerated() {
-					vvyn($2.advanced(by: offset * $3),
-						 $2.advanced(by: offset * $3),
-						 &element,
-						 $1)
-				}
-			}
-		}
-	}
-}
-public func yₙ(_ stream: Stream, order: some Signal<(Int, some BinaryInteger & Sendable)>) -> some Stream {
-	Yₙ.Kr(operand: stream, order: order)
-}
-public func yₙ(_ stream: Stream, order: some Signal<some BinaryInteger & Sendable>) -> some Stream {
-	yₙ(stream, order: order.repeat(count: stream.count))
-}
-public func yₙ(_ stream: Stream, order: some Sequence<some BinaryInteger>) -> some Stream {
-	yₙ(stream, order: order.map(Int.init).prefix(count: stream.count))
-}
-public func yₙ(_ stream: Stream, order: some BinaryInteger) -> some Stream {
-	yₙ(stream, order: `repeat`(Int(order), count: stream.count))
-}
-// MARK: ERF
-@usableFromInline
-enum ERF {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vverf(y.advanced(by: offset * ldy),
-					  x.advanced(by: offset * ldx),
-					  length)
-			}
-		}
-	}
-}
-public func erf(_ stream: Stream) -> some Stream {
-	ERF.He(operand: stream)
-}
-// MARK: ERFC
-@usableFromInline
-enum ERFC {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vverfc(y.advanced(by: offset * ldy),
-					   x.advanced(by: offset * ldx),
-					   length)
-			}
-		}
-	}
-}
-public func erfc(_ stream: Stream) -> some Stream {
-	ERFC.He(operand: stream)
-}
-// MARK: Gamma
-@usableFromInline
-enum Gamma {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvtgamma(y.advanced(by: offset * ldy),
-						 x.advanced(by: offset * ldx),
-						 length)
-			}
-		}
-	}
-}
-public func Γ(_ stream: Stream) -> some Stream {
-	Gamma.He(operand: stream)
-}
-// MARK: ln Gamma
-@usableFromInline
-enum lnGamma {
-	@usableFromInline
-	struct He: OperatorUnary.Static.Raw {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-			for offset in (0..<stream).reversed() {
-				vvlgamma(y.advanced(by: offset * ldy),
-						 x.advanced(by: offset * ldx),
-						 length)
-			}
-		}
-	}
-}
-public func lnΓ(_ stream: Stream) -> some Stream {
-	lnGamma.He(operand: stream)
+
+public func yₙ<S: Stream, B: BinaryInteger & Sendable>(_ stream: S, order: B) -> SpecialWaveshapers.BesselOrderKr<S, JustSignal<Int32>> {
+	SpecialWaveshapers.BesselOrderKr(source: stream, order: JustSignal(Int32(order)), orderCount: 1, secondKind: true) { (0, $0) }
 }

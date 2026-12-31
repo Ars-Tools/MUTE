@@ -1,200 +1,327 @@
 //
 //  Adaptive+GAL.swift
-//  MUTE
+//  MUTE.FSP — Gradient Adaptive Lattice (`GAL.PARCOR`, `GAL.Residual`, `GAL.Error`)
 //
-//  Created by Kota on 8/15/R7.
-//
-import func DSP.`repeat`
-import typealias CoreMedia.CMTime
-import protocol DSP.Stream
-import typealias DSP.Instance
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Auxiliary.Autorelease
-import func KSP.gal_create
-import func KSP.gal_destroy
-import func KSP.gal_mu
-import func KSP.gal_p
-import func KSP.gal_r
-import func KSP.gal_e
-import func Layout.broadcast
+
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
 import Signal
-@usableFromInline
-enum GAL {
-	@usableFromInline
-	struct PARCOR<Signal: SignalProtocol<Float64>> {
-		@usableFromInline let y₀: Stream
-		@usableFromInline let μ: Signal
-		@usableFromInline let count: Int
+
+public enum GAL {
+	public struct PARCOR<Source: DSP.Stream, Sig: Signal<Float64>>: DSP.Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let y₀: Source
+		public let μ: Sig
+		public let count: Int
+
+		public init(y₀: Source, μ: Sig, count: Int) {
+			self.y₀ = y₀
+			self.μ = μ
+			self.count = count
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard y₀.count == 1 else { throw DSPError.invalidChannelCount(y₀.count) }
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let yk = try y₀(sampleRate: sampleRate, capacity: capacity)
+			let obj = Autorelease.Object(object: gal_create(count)) { gal_destroy($0) }
+
+			let muBox = ScalarMailbox<Float64>(initial: 0.0)
+			let bag = SubscriptionBag()
+			bag.insert(μ.subscribe { [muBox] val in muBox.write(val) })
+			gal_mu(obj.reference, muBox.read())
+
+			let order = count
+			let elemInBytes = align64(capacity * MemoryLayout<Element>.stride)
+			let f64Bytes = align64((1 + order) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemInBytes + f64Bytes
+
+			return DSP.Kernel(
+				count: order,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + yk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let muVal = withExtendedLifetime(bag) { muBox.read() }
+				gal_mu(obj.reference, muVal)
+
+				let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
+				yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+
+				let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+				let f64Out = f64In.advanced(by: n)
+				let s = inBuf.channelPointer(0)
+				for i in 0..<n { f64In[i] = s[i].float64Value }
+
+				gal_p(obj.reference, f64In, f64Out, n, n)
+				for ch in 0..<order {
+					let dst = out.channelPointer(ch)
+					let src = f64Out.advanced(by: ch * n)
+					for i in 0..<n { dst[i] = Element(src[i]) }
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(y₀, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(y₀: _weakenStreamBackEdges(y₀, targeting: ids), μ: μ, count: count)
+		}
 	}
-	@usableFromInline
-	struct Residual<Signal: SignalProtocol<(Int, Float64)>> {
-		@usableFromInline let y₀: Stream
-		@usableFromInline let μ: Signal
-		@usableFromInline let order: Int
+
+	public struct Residual<Source: DSP.Stream, Sig: Signal<(Int, Float64)>>: DSP.Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let y₀: Source
+		public let μ: Sig
+		public let order: Int
+
+		public init(y₀: Source, μ: Sig, order: Int) {
+			self.y₀ = y₀
+			self.μ = μ
+			self.order = order
+		}
+
+		@inlinable
+		public var count: Int { y₀.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y₀(sampleRate: sampleRate, capacity: capacity)
+			let chCount = yk.count
+			let objs = (0..<chCount).map { _ in
+				Autorelease.Object(object: gal_create(order)) { gal_destroy($0) }
+			}
+			let mailbox = TripleBufferMailbox<Float64>(count: chCount, repeating: 0.0)
+			let bag = SubscriptionBag()
+			bag.insert(μ.subscribe { [mailbox] pair in mailbox.writeElement(at: pair.0, value: pair.1) })
+			let initPtr = mailbox.readPointer()
+			for ch in 0..<chCount { gal_mu(objs[ch].reference, initPtr[ch]) }
+
+			let f64Bytes = align64(capacity * MemoryLayout<Float64>.stride)
+			return DSP.Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: f64Bytes + yk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let (muPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
+				if updated {
+					for ch in 0..<chCount { gal_mu(objs[ch].reference, muPtr[ch]) }
+				}
+				yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+				let tmp = ws.assumingMemoryBound(to: Float64.self)
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					for i in 0..<n { tmp[i] = p[i].float64Value }
+					gal_r(objs[ch].reference, tmp, tmp, n)
+					for i in 0..<n { p[i] = Element(tmp[i]) }
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(y₀, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(y₀: _weakenStreamBackEdges(y₀, targeting: ids), μ: μ, order: order)
+		}
 	}
-	@usableFromInline
-	struct Error<Signal: SignalProtocol<(Int, Float64)>> {
-		@usableFromInline let d₀: Stream
-		@usableFromInline let y₀: Stream
-		@usableFromInline let μ: Signal
-		@usableFromInline let order: Int
+
+	public struct Error<Target: DSP.Stream, Source: DSP.Stream, Sig: Signal<(Int, Float64)>>: DSP.Stream, _GraphRewrite
+	where Target.Element == Source.Element {
+		public typealias Element = Source.Element
+		public let d₀: Target
+		public let y₀: Source
+		public let μ: Sig
+		public let order: Int
+
+		public init(d₀: Target, y₀: Source, μ: Sig, order: Int) {
+			self.d₀ = d₀
+			self.y₀ = y₀
+			self.μ = μ
+			self.order = order
+		}
+
+		@inlinable
+		public var count: Int { fspPreviewBroadcast(d₀.count, y₀.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let dk = try d₀(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y₀(sampleRate: sampleRate, capacity: capacity)
+			let dc = dk.count
+			let yc = yk.count
+			let outCh = try strictBroadcast(lhs: dc, rhs: yc)
+
+			let objs = (0..<outCh).map { _ in
+				Autorelease.Object(object: gal_create(order)) { gal_destroy($0) }
+			}
+			let mailbox = TripleBufferMailbox<Float64>(count: outCh, repeating: 0.0)
+			let bag = SubscriptionBag()
+			bag.insert(μ.subscribe { [mailbox] pair in mailbox.writeElement(at: pair.0, value: pair.1) })
+			let initPtr = mailbox.readPointer()
+			for ch in 0..<outCh { gal_mu(objs[ch].reference, initPtr[ch]) }
+
+			let elemBytes = align64((dc + yc) * capacity * MemoryLayout<Element>.stride)
+			let f64Bytes = align64((dc + yc + outCh) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemBytes + f64Bytes
+			let childWS = max(dk.workspaceByteCount, yk.workspaceByteCount)
+
+			return DSP.Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				let (muPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
+				if updated {
+					for ch in 0..<outCh { gal_mu(objs[ch].reference, muPtr[ch]) }
+				}
+
+				let dBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: dc, frameCount: n, stride: n)
+				let yBuf = PlanarMutableBuffer<Element>.fromWorkspace(
+					ws,
+					byteOffset: dc * capacity * MemoryLayout<Element>.stride,
+					channelCount: yc,
+					frameCount: n,
+					stride: n
+				)
+				dk.render(subCtx, dBuf)
+				yk.render(subCtx, yBuf)
+
+				let f64Base = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+				let dF64 = f64Base
+				let yF64 = f64Base.advanced(by: dc * n)
+				let eF64 = f64Base.advanced(by: (dc + yc) * n)
+
+				for ch in 0..<dc {
+					let s = dBuf.channelPointer(ch)
+					let d = dF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
+				}
+				for ch in 0..<yc {
+					let s = yBuf.channelPointer(ch)
+					let d = yF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
+				}
+
+				let ds = dc == 1 ? 0 : n
+				let ys = yc == 1 ? 0 : n
+				for ch in 0..<outCh {
+					gal_e(
+						objs[ch].reference,
+						yF64.advanced(by: ch * ys),
+						dF64.advanced(by: ch * ds),
+						eF64.advanced(by: ch * n),
+						n
+					)
+					let dst = out.channelPointer(ch)
+					let src = eF64.advanced(by: ch * n)
+					for i in 0..<n { dst[i] = Element(src[i]) }
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(d₀, into: &anchors)
+			_collectStreamAnchors(y₀, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				d₀: _weakenStreamBackEdges(d₀, targeting: ids),
+				y₀: _weakenStreamBackEdges(y₀, targeting: ids),
+				μ: μ,
+				order: order
+			)
+		}
 	}
 }
-extension GAL.PARCOR: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		guard y₀.count == 1 else { throw Error.invalidChannel }
-		let yₖ = try y₀(interval: interval, capacity: capacity, instance: &instance)
-		let object = Autorelease.Object(object: gal_create(count)) {
-			gal_destroy($0)
-		}
-		let cancel = μ.sink {
-			gal_mu(object.reference, $0)
-		}
-		return { [cancel] in
-			yₖ($0, $1, $2, $3)
-			gal_p(object.reference,
-				  $2,
-				  $2, $3,
-				  $1)
-		}
-	}
-}
-extension GAL.Residual: Stream {
-	@inlinable
-	var count: Int {
-		y₀.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let object = repeatElement(order, count: y₀.count).map {
-			Autorelease.Object(object: gal_create($0)) {
-				gal_destroy($0)
-			}
-		}
-		let yₖ = try y₀(interval: interval, capacity: capacity, instance: &instance)
-		let cancel = μ.sink {
-			switch $0 {
-			case object.indices:
-				gal_mu(object[$0].reference, $1)
-			default:
-				assertionFailure("out of range")
-			}
-		}
-		return { [cancel] in
-			yₖ($0, $1, $2, $3)
-			for (offset, object) in object.enumerated() {
-				gal_r(object.reference,
-					  $2.advanced(by: offset * $3),
-					  $2.advanced(by: offset * $3),
-					  $1)
-			}
-		}
-	}
-}
-extension GAL.Error: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: d₀.count, y: y₀.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let dk = try d₀(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try y₀(interval: interval, capacity: capacity, instance: &instance)
-		let dc = d₀.count
-		let yc = y₀.count
-		switch broadcast(x: dc, y: yc) {
-		case dc:
-			let object = repeatElement(order, count: dc).map {
-				Autorelease.Object(object: gal_create($0)) {
-					gal_destroy($0)
-				}
-			}
-			let cancel = μ.sink {
-				switch $0 {
-				case object.indices:
-					gal_mu(object[$0].reference, $1)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { [cancel] moment, length, target, stride in
-				dk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let memory = $0.baseAddress else { return }
-					let ys = broadcast(target: dc, source: yc, stride: length)
-					yk(moment, length, memory, ys)
-					for (offset, object) in object.enumerated().reversed() {
-						gal_e(object.reference,
-							  memory.advanced(by: offset * ys),
-							  target.advanced(by: offset * stride),
-							  target.advanced(by: offset * stride),
-							  length)
-					}
-				}
-			}
-		case yc:
-			let object = repeatElement(order, count: yc).map {
-				Autorelease.Object(object: gal_create($0)) {
-					gal_destroy($0)
-				}
-			}
-			let cancel = μ.sink {
-				switch $0 {
-				case object.indices:
-					gal_mu(object[$0].reference, $1)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { [cancel] moment, length, target, stride in
-				yk(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: dc * length) {
-					guard let memory = $0.baseAddress else { return }
-					let ds = broadcast(target: yc, source: dc, stride: length)
-					dk(moment, length, memory, ds)
-					for (offset, object) in object.enumerated().reversed() {
-						gal_e(object.reference,
-							  target.advanced(by: offset * stride),
-							  memory.advanced(by: offset * ds),
-							  target.advanced(by: offset * stride),
-							  length)
-					}
-				}
-			}
-		default:
-			throw Error.invalidChannel
-		}
-	}
-}
-public func parcor(target: Stream, sgd order: Int, μ: some Signal<Float64>) -> some Stream {
+
+public func parcor<S: DSP.Stream, Sig: Signal<Float64>>(target: S, sgd order: Int, μ: Sig) -> GAL.PARCOR<S, Sig> {
 	GAL.PARCOR(y₀: target, μ: μ, count: order)
 }
-public func parcor(target: Stream, sgd order: Int, μ: Float64) -> some Stream {
+
+public func parcor<S: DSP.Stream>(target: S, sgd order: Int, μ: Float64) -> GAL.PARCOR<S, JustSignal<Float64>> {
 	GAL.PARCOR(y₀: target, μ: JustSignal(μ), count: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: some Signal<(Int, Float64)>) -> some Stream {
+
+public func residual<S: DSP.Stream, Sig: Signal<(Int, Float64)>>(target: S, sgd order: Int, μ: Sig) -> GAL.Residual<S, Sig> {
 	GAL.Residual(y₀: target, μ: μ, order: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: some Signal<Float64>) -> some Stream {
+
+public func residual<S: DSP.Stream, Sig: Signal<Float64>>(
+	target: S,
+	sgd order: Int,
+	μ: Sig
+) -> GAL.Residual<S, FlatMapSequenceSignal<Sig, IndexedRepeatSequence<Float64>>> {
 	GAL.Residual(y₀: target, μ: μ.repeat(count: target.count), order: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: some Sequence<Float64>) -> some Stream {
-	GAL.Residual(y₀: target, μ: μ.prefix(count: target.count), order: order)
+
+public func residual<S: DSP.Stream, Seq: Sequence<Float64>>(
+	target: S,
+	sgd order: Int,
+	μ: Seq
+) -> GAL.Residual<S, SequenceSignal<Array<(Int, Float64)>>> {
+	GAL.Residual(y₀: target, μ: μ.fspPrefixSignal(count: target.count), order: order)
 }
-public func residual(target: Stream, sgd order: Int, μ: Float64) -> some Stream {
-	GAL.Residual(y₀: target, μ: `repeat`(μ, count: target.count), order: order)
+
+public func residual<S: DSP.Stream>(
+	target: S,
+	sgd order: Int,
+	μ: Float64
+) -> GAL.Residual<S, SequenceSignal<IndexedRepeatSequence<Float64>>> {
+	GAL.Residual(y₀: target, μ: IndexedRepeatSequence(element: μ, count: target.count).signal, order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: some Signal<(Int, Float64)>) -> some Stream {
+
+public func residual<T: DSP.Stream, S: DSP.Stream, Sig: Signal<(Int, Float64)>>(
+	target: T,
+	source: S,
+	gal order: Int,
+	μ: Sig
+) -> GAL.Error<T, S, Sig> where T.Element == S.Element {
 	GAL.Error(d₀: target, y₀: source, μ: μ, order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: some Signal<Float64>) -> some Stream {
-	GAL.Error(d₀: target, y₀: source, μ: μ.repeat(count: target.count), order: order)
+
+public func residual<T: DSP.Stream, S: DSP.Stream, Sig: Signal<Float64>>(
+	target: T,
+	source: S,
+	gal order: Int,
+	μ: Sig
+) -> GAL.Error<T, S, FlatMapSequenceSignal<Sig, IndexedRepeatSequence<Float64>>> where T.Element == S.Element {
+	let c = fspPreviewBroadcast(target.count, source.count)
+	return GAL.Error(d₀: target, y₀: source, μ: μ.repeat(count: c), order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: some Sequence<Float64>) -> some Stream {
-	GAL.Error(d₀: target, y₀: source, μ: μ.prefix(count: target.count), order: order)
+
+public func residual<T: DSP.Stream, S: DSP.Stream, Seq: Sequence<Float64>>(
+	target: T,
+	source: S,
+	gal order: Int,
+	μ: Seq
+) -> GAL.Error<T, S, SequenceSignal<Array<(Int, Float64)>>> where T.Element == S.Element {
+	let c = fspPreviewBroadcast(target.count, source.count)
+	return GAL.Error(d₀: target, y₀: source, μ: μ.fspPrefixSignal(count: c), order: order)
 }
-public func residual(target: Stream, source: Stream, gal order: Int, μ: Float64) -> some Stream {
-	GAL.Error(d₀: target, y₀: source, μ: `repeat`(μ, count: target.count), order: order)
+
+public func residual<T: DSP.Stream, S: DSP.Stream>(
+	target: T,
+	source: S,
+	gal order: Int,
+	μ: Float64
+) -> GAL.Error<T, S, SequenceSignal<IndexedRepeatSequence<Float64>>> where T.Element == S.Element {
+	let c = fspPreviewBroadcast(target.count, source.count)
+	return GAL.Error(d₀: target, y₀: source, μ: IndexedRepeatSequence(element: μ, count: c).signal, order: order)
 }

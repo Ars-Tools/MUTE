@@ -1,225 +1,72 @@
 //
 //  Basic+Logical.swift
-//  MUTE
+//  MUTE.DSP — Sample-by-Sample Logical Operators (`!`, `||`, `&&`, `^`) (`> 0` truthiness)
 //
-//  Created by Kota on 7/11/R7.
-//
-import func KSP.logical_not
-import func KSP.logical_or
-import func KSP.logical_and
-import func KSP.logical_nor
-import func KSP.logical_nand
-import func KSP.logical_xor
-import func KSP.logical_xnor
-@usableFromInline
-enum Logical {}
-// MARK: NOT
-extension Logical {
-	@usableFromInline
-	enum Not {
-		@usableFromInline
-		struct He: OperatorUnary.Static.Raw {
-			@usableFromInline let operand: Stream
-			@usableFromInline
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_not(x.advanced(by: offset * ldx), 1,
-								y.advanced(by: offset * ldy), 1,
-								length)
-				}
-			}
-		}
+
+import Foundation
+import Signal
+
+public enum NotOp<Element: DSPScalar>: UnaryKernelOp {
+	@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { y[i] = (x[i] > .zero) ? .zero : 1 }
 	}
 }
-prefix func!(_ source: Stream) -> some Stream {
-	Logical.Not.He(operand: source)
-}
-// MARK: OR
-extension Logical {
-	@usableFromInline
-	enum Or {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Signal
-			@inlinable
-			var initial: Float64 { 0 }
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_or(x.advanced(by: offset * ldx), 1,
-							   y, incy,
-							   z.advanced(by: offset * ldz), 1,
-							   length)
-				}
-			}
-		}
-		@usableFromInline
-		struct Ar: OperatorBinary.Raw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Stream
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_or(x.advanced(by: offset * ldx), 1,
-							   y.advanced(by: offset * ldy), 1,
-							   z.advanced(by: offset * ldz), 1,
-							   length)
-				}
-			}
-		}
+
+public enum OrOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = (lhs[i] > .zero || rhs[i] > .zero) ? 1 : .zero }
+	}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let r = rhs > .zero
+		for i in 0..<count { out[i] = (r || lhs[i] > .zero) ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
 	}
 }
-public func||(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
-	Logical.Or.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
-}
-public func||(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
-	Logical.Or.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
-}
-public func||(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
-	Logical.Or.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
-}
-public func||(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
-	Logical.Or.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
-}
-public func||(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.Or.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func||(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.Or.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func||(lhs: Stream, rhs: Bool) -> some Stream {
-	Logical.Or.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))
-}
-public func||(lhs: Bool, rhs: Stream) -> some Stream {
-	Logical.Or.Kr(lhs: rhs, rhs: `repeat`(lhs ? 1 : 0, count: rhs.count))
-}
-public func||(lhs: Stream, rhs: Stream) -> some Stream {
-	Logical.Or.Ar(lhs: lhs, rhs: rhs)
-}
-// MARK: AND
-extension Logical {
-	@usableFromInline
-	enum And {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Signal
-			@inlinable
-			var initial: Float64 { 1 }
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_and(x.advanced(by: offset * ldx), 1,
-								y, incy,
-								z.advanced(by: offset * ldz), 1,
-								length)
-				}
-			}
-		}
-		@usableFromInline
-		struct Ar: OperatorBinary.Raw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Stream
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_and(x.advanced(by: offset * ldx), 1,
-								y.advanced(by: offset * ldy), 1,
-								z.advanced(by: offset * ldz), 1,
-								length)
-				}
-			}
-		}
+
+public enum AndOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { 1 }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = (lhs[i] > .zero && rhs[i] > .zero) ? 1 : .zero }
+	}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let r = rhs > .zero
+		for i in 0..<count { out[i] = (r && lhs[i] > .zero) ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
 	}
 }
-public func&&(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
-	Logical.And.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
-}
-public func&&(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
-	Logical.And.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
-}
-public func&&(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
-	Logical.And.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
-}
-public func&&(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
-	Logical.And.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
-}
-public func&&(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.And.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func&&(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.And.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func&&(lhs: Stream, rhs: Bool) -> some Stream {
-	Logical.And.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))
-}
-public func&&(lhs: Bool, rhs: Stream) -> some Stream {
-	Logical.And.Kr(lhs: rhs, rhs: `repeat`(lhs ? 1 : 0, count: rhs.count))
-}
-public func&&(lhs: Stream, rhs: Stream) -> some Stream {
-	Logical.And.Ar(lhs: lhs, rhs: rhs)
-}
-// MARK: XOR
-extension Logical {
-	@usableFromInline
-	enum Xor {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Signal
-			@inlinable
-			var initial: Float64 { 0 }
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_and(x.advanced(by: offset * ldx), 1,
-								y, incy,
-								z.advanced(by: offset * ldz), 1,
-								length)
-				}
-			}
-		}
-		@usableFromInline
-		struct Ar: OperatorBinary.Raw {
-			@usableFromInline let lhs: Stream
-			@usableFromInline let rhs: Stream
-			@inlinable
-			func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-				for offset in 0..<stream {
-					logical_and(x.advanced(by: offset * ldx), 1,
-								y.advanced(by: offset * ldy), 1,
-								z.advanced(by: offset * ldz), 1,
-								length)
-				}
-			}
-		}
+
+public enum XorOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = ((lhs[i] > .zero) != (rhs[i] > .zero)) ? 1 : .zero }
+	}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let r = rhs > .zero
+		for i in 0..<count { out[i] = ((lhs[i] > .zero) != r) ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
 	}
 }
-public func^(lhs: Stream, rhs: some Signal<(Int, Bool)>) -> some Stream {
-	Logical.Xor.Kr(lhs: lhs, rhs: rhs.map { ($0, $1 ? 1 : 0) })
-}
-public func^(lhs: some Signal<(Int, Bool)>, rhs: Stream) -> some Stream {
-	Logical.Xor.Kr(lhs: rhs, rhs: lhs.map { ($0, $1 ? 1 : 0) })
-}
-public func^(lhs: Stream, rhs: some Signal<Bool>) -> some Stream {
-	Logical.Xor.Kr(lhs: lhs, rhs: rhs.map { $0 ? 1 : 0 }.repeat(count: lhs.count))
-}
-public func^(lhs: some Signal<Bool>, rhs: Stream) -> some Stream {
-	Logical.Xor.Kr(lhs: rhs, rhs: lhs.map { $0 ? 1 : 0 }.repeat(count: rhs.count))
-}
-public func^(lhs: Stream, rhs: some Sequence<Bool>) -> some Stream {
-	Logical.Xor.Kr(lhs: lhs, rhs: Array(rhs.prefix(lhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func^(lhs: some Sequence<Bool>, rhs: Stream) -> some Stream {
-	Logical.Xor.Kr(lhs: rhs, rhs: Array(lhs.prefix(rhs.count).enumerated().map { ($0.offset, $0.element ? 1.0 : 0.0) }).signal)
-}
-public func^(lhs: Stream, rhs: Bool) -> some Stream {
-	Logical.Xor.Kr(lhs: lhs, rhs: `repeat`(rhs ? 1 : 0, count: lhs.count))
-}
-public func^(lhs: Bool, rhs: Stream) -> some Stream {
-	Logical.Xor.Kr(lhs: rhs, rhs: `repeat`(lhs ? 1 : 0, count: rhs.count))
-}
-public func^(lhs: Stream, rhs: Stream) -> some Stream {
-	Logical.Xor.Ar(lhs: lhs, rhs: rhs)
-}
+
+@inlinable public prefix func ! <S: Stream>(x: S) -> UnaryOp.He<NotOp<S.Element>, S> { UnaryOp.He(operand: x) }
+
+@inlinable public func || <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<OrOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func || <S: Stream>(lhs: S, rhs: Bool) -> BinaryOp.ScalarHe<OrOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs ? 1 : .zero, scalarIsLHS: false) }
+@inlinable public func || <S: Stream>(lhs: Bool, rhs: S) -> BinaryOp.ScalarHe<OrOp<S.Element>, S> { BinaryOp.ScalarHe(stream: rhs, scalar: lhs ? 1 : .zero, scalarIsLHS: true) }
+@inlinable public func || <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<OrOp<S.Element>, S, Sig> where Sig.Element == Bool { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0 ? 1 : .zero) } }
+
+@inlinable public func && <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<AndOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func && <S: Stream>(lhs: S, rhs: Bool) -> BinaryOp.ScalarHe<AndOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs ? 1 : .zero, scalarIsLHS: false) }
+@inlinable public func && <S: Stream>(lhs: Bool, rhs: S) -> BinaryOp.ScalarHe<AndOp<S.Element>, S> { BinaryOp.ScalarHe(stream: rhs, scalar: lhs ? 1 : .zero, scalarIsLHS: true) }
+@inlinable public func && <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<AndOp<S.Element>, S, Sig> where Sig.Element == Bool { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0 ? 1 : .zero) } }
+
+@inlinable public func ^ <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<XorOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func ^ <S: Stream>(lhs: S, rhs: Bool) -> BinaryOp.ScalarHe<XorOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs ? 1 : .zero, scalarIsLHS: false) }
+@inlinable public func ^ <S: Stream>(lhs: Bool, rhs: S) -> BinaryOp.ScalarHe<XorOp<S.Element>, S> { BinaryOp.ScalarHe(stream: rhs, scalar: lhs ? 1 : .zero, scalarIsLHS: true) }
+@inlinable public func ^ <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<XorOp<S.Element>, S, Sig> where Sig.Element == Bool { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0 ? 1 : .zero) } }

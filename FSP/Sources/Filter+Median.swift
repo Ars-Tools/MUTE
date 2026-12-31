@@ -1,45 +1,72 @@
 //
 //  Filter+Median.swift
-//  MUTE
+//  MUTE.FSP — Sliding-Window Median Filter (`Filter.Median.He`)
 //
-//  Created by Kota on 10/7/26.
-//
-import typealias CoreMedia.CMTime
-import func KSP.median_filter_create
-import func KSP.median_filter_destroy
-import func KSP.median_filter
-import protocol DSP.Stream
-import typealias DSP.Filter
-import typealias DSP.Instance
-import typealias Auxiliary.Autorelease
-import Signal
-extension Filter {
-    @usableFromInline
-    enum Median {
-        @usableFromInline
-        struct He {
-            @usableFromInline let source: Stream
-            @usableFromInline let length: Int
-        }
-    }
+
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
+
+extension DSP.Filter {
+	public enum Median {
+		public struct He<Source: DSP.Stream>: DSP.Stream, _GraphRewrite {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let length: Int
+
+			public init(source: Source, length: Int) {
+				self.source = source
+				self.length = length
+			}
+
+			@inlinable
+			public var count: Int { source.count }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let chCount = upstream.count
+				let obj = Autorelease.Object(object: median_filter_create(chCount, max(1, length))) {
+					median_filter_destroy($0)
+				}
+				let f64Bytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+
+				return DSP.Kernel(
+					count: chCount,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: f64Bytes + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					upstream.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let f64Mem = ws.assumingMemoryBound(to: Float64.self)
+					for ch in 0..<chCount {
+						let s = out.channelPointer(ch)
+						let d = f64Mem.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+					median_filter(obj.reference, f64Mem, n, f64Mem, n, n)
+					for ch in 0..<chCount {
+						let s = f64Mem.advanced(by: ch * n)
+						let d = out.channelPointer(ch)
+						for i in 0..<n { d[i] = Element(s[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(source: _weakenStreamBackEdges(source, targeting: ids), length: length)
+			}
+		}
+	}
 }
-extension Filter.Median.He: Stream {
-    @inlinable
-    var count: Int {
-        source.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-        let object = Autorelease.Object(object: median_filter_create(source.count, length)) {
-            median_filter_destroy($0)
-        }
-        return {
-            kernel($0, $1, $2, $3)
-            median_filter(object.reference, $2, $3, $2, $3, $1)
-        }
-    }
-}
-public func filter(_ source: Stream, median length: Int) -> some Stream {
-    Filter.Median.He(source: source, length: length)
+
+public func filter<S: DSP.Stream>(_ source: S, median length: Int) -> DSP.Filter.Median.He<S> {
+	DSP.Filter.Median.He(source: source, length: length)
 }

@@ -32,26 +32,39 @@ import os.log
 //
 @dynamicMemberLookup
 open class Universal: AUAudioUnit {
-	var bus: (i: Array<Input.`Protocol`>, o: Array<Output.`Protocol`>) = (.init(), .init())
+	var bus: (i: Array<Input.`Protocol`>, o: Array<Output.`Protocol`>) = (.init(), .init()) {
+		didSet {
+			_inputBusArray = .init(audioUnit: self, busType: .input, busses: bus.i)
+			_outputBusArray = .init(audioUnit: self, busType: .output, busses: bus.o)
+		}
+	}
+	private var _inputBusArray: AUAudioUnitBusArray?
+	private var _outputBusArray: AUAudioUnitBusArray?
 	var midi: Array<(i: WSP.Proxy, o: WSP.Proxy)> = .init()
-	let timeSignaturePublisher: Relay<SIMD2<Float64>> = .init()
-	let beatPublisher: Relay<SIMD2<Float64>> = .init()
+	let timeSignatureRelay: Relay<SIMD2<Float64>> = .init()
+	let beatRelay: Relay<SIMD2<Float64>> = .init()
 	private(set) var cancellables: SubscriptionBag = .init()
 }
 extension Universal {
 	public var timeSignature: some Signal<(Float64, Float64)> {
-		timeSignaturePublisher.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
+		timeSignatureRelay.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
 	}
 	public var beat: some Signal<(Float64, Float64)> {
-		beatPublisher.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
+		beatRelay.removeDuplicates().map { unsafeBitCast($0, to: (Float64, Float64).self) }
 	}
 }
 extension Universal {
 	public override var inputBusses: AUAudioUnitBusArray {
-		.init(audioUnit: self, busType: .input, busses: bus.i)
+		if let existing = _inputBusArray { return existing }
+		let created = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: bus.i)
+		_inputBusArray = created
+		return created
 	}
 	public override var outputBusses: AUAudioUnitBusArray {
-		.init(audioUnit: self, busType: .output, busses: bus.o)
+		if let existing = _outputBusArray { return existing }
+		let created = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: bus.o)
+		_outputBusArray = created
+		return created
 	}
 }
 extension Universal {
@@ -148,15 +161,19 @@ extension Universal {
 }
 extension Universal {
 	public func append(_ newElement: Input.Direct) {
+		newElement.isEnabled = true
 		bus.i.append(newElement)
 	}
 	public func append(_ newElement: Input.WithConverter) {
+		newElement.isEnabled = true
 		bus.i.append(newElement)
 	}
 	public func append(_ newElement: Output.Direct) {
+		newElement.isEnabled = true
 		bus.o.append(newElement)
 	}
 	public func append(_ newElement: Output.WithConverter) {
+		newElement.isEnabled = true
 		bus.o.append(newElement)
 	}
 }
@@ -168,7 +185,8 @@ extension Universal {
 	public override var internalRenderBlock: AUInternalRenderBlock {
         let ts = Atomic<UInt64>(.min)
 		return { [unowned self] in
-			if $0.pointee.isEmpty {
+			switch $0.pointee {
+			case let flags where flags.isEmpty:
                 if case(true, .init($1.pointee.mSampleTime)) = ts.compareExchange(expected: .init($1.pointee.mSampleTime),
                                                                                   desired: .init($1.pointee.mSampleTime) + .init($2),
                                                                                   ordering: .acquiringAndReleasing) {
@@ -177,8 +195,8 @@ extension Universal {
 						var beat = (0.0, 0.0)
 						switch musicalContextBlock(&beat.0, &timeSignature.0, &timeSignature.1, &beat.1, nil, nil) {
 						case true:
-							timeSignaturePublisher.send(.init(timeSignature.0, .init(timeSignature.1)))
-							beatPublisher.send(unsafeBitCast(beat, to: SIMD2<Float64>.self))
+							timeSignatureRelay.send(.init(timeSignature.0, .init(timeSignature.1)))
+							beatRelay.send(unsafeBitCast(beat, to: SIMD2<Float64>.self))
 						case false:
 							break
 						}
@@ -231,23 +249,17 @@ extension Universal {
 				} else {
 					kAudioUnitErr_NoConnection
 				}
-			} else if $0.pointee ~= .offlineUnitRenderAction_Preflight {
+			case let flags where !flags.intersection([
+				.offlineUnitRenderAction_Preflight,
+				.offlineUnitRenderAction_Render,
+				.offlineUnitRenderAction_Complete,
+				.unitRenderAction_OutputIsSilence,
+				.unitRenderAction_PreRender,
+				.unitRenderAction_PostRenderError,
+				.unitRenderAction_DoNotCheckRenderArgs
+			]).isEmpty:
 				return kAudio_NoError
-			} else if $0.pointee ~= .offlineUnitRenderAction_Render {
-				return kAudio_NoError
-			} else if $0.pointee ~= .offlineUnitRenderAction_Complete {
-				return kAudio_NoError
-			} else if $0.pointee ~= .unitRenderAction_OutputIsSilence {
-				return kAudio_NoError
-			} else if $0.pointee ~= .unitRenderAction_PreRender {
-				return kAudio_NoError
-			} else if $0.pointee ~= .unitRenderAction_PostRenderError {
-				return kAudio_NoError
-			} else if $0.pointee ~= .unitRenderAction_DoNotCheckRenderArgs {
-				return kAudio_NoError
-			} else if $0.pointee ~= .unitRenderAction_OutputIsSilence {
-				return kAudio_NoError
-			} else {
+			default:
 				return kAudioUnitErr_CannotDoInCurrentContext
 			}
 		}

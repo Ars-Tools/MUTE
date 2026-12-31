@@ -1,145 +1,199 @@
 //
 //  Filter+Spectral.swift
-//  MUTE
+//  MUTE.DSP — Overlap-Save Frequency-Domain Complex Transfer Filter (`SpectralFilter.Kr`)
 //
-//  Created by CodingAssistant on 5/21/26.
-//
-import protocol Accelerate.AccelerateBuffer
-import struct Synchronization.Mutex
-import func Layout.broadcast
-import Accelerate.vecLib
-import typealias Auxiliary.Autorelease
-import typealias Numerics.Complex128
+
+import Accelerate
+import Darwin
+import Foundation
+import Numerics
+import Signal
 
 public enum SpectralFilter {
-    @usableFromInline
-    struct Kr<Spectrum: AccelerateBuffer & Collection & Sendable, Updates: Signal<(Int, Spectrum)>> where Spectrum.Element == Complex128 {
-        @usableFromInline let stream: Stream
-        @usableFromInline let spectrum: Updates
-        @usableFromInline let extent: SIMD2<Int>
-    }
+	@usableFromInline
+	final class FFTSetupBox: @unchecked Sendable {
+		@usableFromInline let setup: FFTSetupD
+		@usableFromInline let log2n: vDSP_Length
+		@usableFromInline let frame: Int
+
+		@usableFromInline
+		init?(log2n: Int) {
+			guard let s = vDSP_create_fftsetupD(vDSP_Length(log2n), FFTRadix(kFFTRadix2)) else { return nil }
+			self.setup = s
+			self.log2n = vDSP_Length(log2n)
+			self.frame = 1 << log2n
+		}
+
+		deinit {
+			vDSP_destroy_fftsetupD(setup)
+		}
+	}
+
+	public struct Kr<Source: Stream, Spectrum: AccelerateBuffer & Collection & Sendable, Updates: Signal>: Stream, _GraphRewrite
+	where Spectrum.Element == Complex128, Updates.Element == (Int, Spectrum) {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let spectrum: Updates
+		public let extent: SIMD2<Int>
+
+		public init(source: Source, spectrum: Updates, extent: SIMD2<Int>) {
+			self.source = source
+			self.spectrum = spectrum
+			self.extent = extent
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.count, extent.x) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let fr = extent.x
+			let fc = max(1, extent.y)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let sr = xk.count
+			let rr = try strictBroadcast(lhs: sr, rhs: fr)
+
+			let overlap = max(0, fc - 1)
+			let minLen = max(4, capacity + overlap)
+			let log2n = Int.bitWidth - (minLen - 1).leadingZeroBitCount
+			let frame = 1 << log2n
+			guard let fftBox = FFTSetupBox(log2n: log2n) else {
+				throw DSPError.allocationFailed("vDSP_create_fftsetupD(\(log2n))")
+			}
+
+			let nyquist = frame / 2
+			let scale = 1.0 / Float64(frame)
+			// Packed real/imag per filter channel (`fr * 2 * frame`):
+			let mailbox = TripleBufferMailbox<Float64>(count: fr * 2 * frame, repeating: 0.0)
+			let bag = SubscriptionBag()
+			bag.insert(spectrum.subscribe { [mailbox] chIdx, spec in
+				guard chIdx >= 0 && chIdx < fr else { return }
+				mailbox.writeBatch { staging in
+					let rBase = chIdx * 2 * frame
+					let iBase = rBase + frame
+					for k in 0..<(2 * frame) { staging[rBase + k] = 0.0 }
+					let posCount = min(spec.count, nyquist + 1)
+					spec.withUnsafeBufferPointer { buf in
+						for k in 0..<posCount {
+							staging[rBase + k] = buf[k].real * scale
+							staging[iBase + k] = buf[k].imag * scale
+						}
+					}
+					staging[iBase] = 0.0
+					staging[iBase + nyquist] = 0.0
+					for k in 1..<nyquist {
+						staging[rBase + frame - k] = staging[rBase + k]
+						staging[iBase + frame - k] = -staging[iBase + k]
+					}
+				}
+			})
+
+			let history = Oversample.OverlapHistory<Float64>(channels: sr, overlap: overlap)
+			// Workspace: `[srcBuf(sr * capacity Element)] + [splitComplex scratch (6 * frame Float64)]`:
+			let srcBytes = align64(sr * capacity * MemoryLayout<Element>.stride)
+			let fftScratchBytes = align64(6 * frame * MemoryLayout<Float64>.stride)
+			let totalScratch = srcBytes + fftScratchBytes
+
+			return Kernel(
+				count: rr,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + xk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) {
+					history.reset()
+				}
+				let n = ctx.frameCount
+				let srcBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: sr, frameCount: n, stride: n)
+				xk.render(ctx.advancingWorkspace(by: totalScratch), srcBuf)
+
+				let dWork = ws.advanced(by: srcBytes).assumingMemoryBound(to: Float64.self)
+				let tr = dWork.advanced(by: 0 * frame)
+				let ti = dWork.advanced(by: 1 * frame)
+				let frp = dWork.advanced(by: 2 * frame)
+				let fip = dWork.advanced(by: 3 * frame)
+				let wr = dWork.advanced(by: 4 * frame)
+				let wi = dWork.advanced(by: 5 * frame)
+
+				withExtendedLifetime(bag) {
+					let hSpecBase = mailbox.readPointer()
+					for ch in 0..<rr {
+						let inCh = (sr == 1) ? 0 : ch
+						let fltCh = (fr == 1) ? 0 : ch
+						Float64.clear(tr, count: frame)
+						Float64.clear(ti, count: frame)
+						if overlap > 0 {
+							Float64.copy(from: UnsafePointer(history.history.advanced(by: inCh * overlap)), to: tr, count: overlap)
+						}
+						let inPtr = srcBuf.channelPointer(inCh)
+						for i in 0..<n { tr[overlap + i] = inPtr[i].float64Value }
+
+						var timeSplit = DSPDoubleSplitComplex(realp: tr, imagp: ti)
+						var freqSplit = DSPDoubleSplitComplex(realp: frp, imagp: fip)
+						var workSplit = DSPDoubleSplitComplex(realp: wr, imagp: wi)
+						vDSP_fft_zoptD(fftBox.setup, &timeSplit, 1, &freqSplit, 1, &workSplit, fftBox.log2n, FFTDirection(kFFTDirection_Forward))
+
+						let hr = UnsafeMutablePointer(mutating: hSpecBase.advanced(by: fltCh * 2 * frame))
+						let hi = UnsafeMutablePointer(mutating: hr.advanced(by: frame))
+						var hSplit = DSPDoubleSplitComplex(realp: hr, imagp: hi)
+						vDSP_zvmulD(&freqSplit, 1, &hSplit, 1, &freqSplit, 1, vDSP_Length(frame), 1)
+						vDSP_fft_ziptD(fftBox.setup, &freqSplit, 1, &workSplit, fftBox.log2n, FFTDirection(kFFTDirection_Inverse))
+
+						let dst = out.channelPointer(ch)
+						for i in 0..<n { dst[i] = Element(frp[overlap + i]) }
+					}
+				}
+
+				if overlap > 0 {
+					for inCh in 0..<sr {
+						let histPtr = history.history.advanced(by: inCh * overlap)
+						let srcPtr = srcBuf.channelPointer(inCh)
+						if n >= overlap {
+							for k in 0..<overlap { histPtr[k] = srcPtr[n - overlap + k].float64Value }
+						} else {
+							let keep = overlap - n
+							Darwin.memmove(histPtr, histPtr.advanced(by: n), keep * MemoryLayout<Float64>.stride)
+							for k in 0..<n { histPtr[keep + k] = srcPtr[k].float64Value }
+						}
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), spectrum: spectrum, extent: extent)
+		}
+	}
 }
 
-extension SpectralFilter.Kr: Stream {
-    @inlinable
-    var count: Int {
-        broadcast(x: stream.count, y: extent.x)
-    }
-
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let source = try stream(interval: interval, capacity: capacity, instance: &instance)
-        let fr = extent.x
-        let fc = extent.y
-        let sr = stream.count
-        let log2n = MemoryLayout<Int>.size * 8 - (capacity + fc - 2).leadingZeroBitCount
-        let frame = 1 << log2n
-        let setup = Autorelease.Opaque(pointer: vDSP_create_fftsetupD(.init(log2n), .init(kFFTRadix2)).unsafelyUnwrapped) { vDSP_destroy_fftsetupD($0) }
-        let rr = broadcast(x: sr, y: fr)
-        let fs = broadcast(x: rr, y: fr, z: frame)
-        let ss = broadcast(x: rr, y: sr, z: frame)
-        let rs = frame
-        let nyquist = frame / 2
-        let scale = 1 / Float64(frame)
-        // [Work Real]
-        // [Work Imag]
-        // [Time Real] [0 ch] [1 ch] [2 ch] ...
-        // [Time Imag] [0 ch] [1 ch] [2 ch] ...
-        // [Task Real] [0] [1] ...
-        // [Task Imag] [0] [1] ...
-        // [Freq Real] [0 ch] [1 ch] [2 ch] ... [broadcast(S, F)]
-        // [Freq Imag] [0 ch] [1 ch] [2 ch] ... [broadcast(S, F)]
-        let buffer = Mutex<Array<Float64>>(.init(repeating: .zero, count: (1 + sr + fr + rr) * 2 * frame))
-        let cancel = spectrum.sink { index, value in
-            switch index {
-            case 0..<fr:
-                buffer.withLock {
-                    $0.withUnsafeMutablePointer {
-                        var work = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (0)),
-                                                         imagp: $0.advanced(by: frame * (1)))
-                        var task = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (2 + 2 * sr + index)),
-                                                         imagp: $0.advanced(by: frame * (2 + 2 * sr + fr + index)))
-                        vDSP_vclrD(task.realp, 1, .init(frame))
-                        vDSP_vclrD(task.imagp, 1, .init(frame))
-                        let positive = nyquist + 1
-                        let negative = Swift.max(0, nyquist - 1)
-                        let length = Swift.min(value.count, positive)
-                        value.withUnsafeBufferPointer {
-                            guard let source = $0.baseAddress else { return }
-                            source.withMemoryRebound(to: DSPDoubleComplex.self, capacity: $0.count) {
-                                vDSP_ctozD($0, 1, &task, 1, .init(length))
-                            }
-                        }
-                        work.realp.pointee = scale
-                        work.imagp.pointee = .zero
-                        vDSP_zvzsmlD(&task, 1, &work, &task, 1, .init(length))
-                        task.imagp.pointee = .zero
-                        task.imagp.advanced(by: nyquist).pointee = .zero
-                        let mirror = Swift.max(0, nyquist - 1)
-                        var source = DSPDoubleSplitComplex(realp: task.realp.advanced(by: mirror),
-                                                           imagp: task.imagp.advanced(by: mirror))
-                        var target = DSPDoubleSplitComplex(realp: task.realp.advanced(by: positive),
-                                                           imagp: task.imagp.advanced(by: positive))
-                        vDSP_zvconjD(&source, -1, &target, 1, .init(negative))
-                    }
-                }
-            default:
-                assertionFailure("out of range")
-            }
-        }
-        return { moment, length, memory, stride in
-            withExtendedLifetime(cancel) {
-                buffer.withLock {
-                    $0.withUnsafeMutablePointer {
-                        var work = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (0)),
-                                                         imagp: $0.advanced(by: frame * (1)))
-                        var time = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (2 + 0 * sr)),
-                                                         imagp: $0.advanced(by: frame * (2 + 1 * sr)))
-                        let task = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (2 + 2 * sr + 0 * fr)),
-                                                         imagp: $0.advanced(by: frame * (2 + 2 * sr + 1 * fr)))
-                        var freq = DSPDoubleSplitComplex(realp: $0.advanced(by: frame * (2 + 2 * sr + 2 * fr + 0 * rr)),
-                                                         imagp: $0.advanced(by: frame * (2 + 2 * sr + 2 * fr + 1 * rr)))
-                        source(moment, length, time.realp.advanced(by: fc - 1), stride)
-                        assert(vDSP.sumOfMagnitudes(UnsafeBufferPointer(start: time.imagp, count: frame * sr)) == 0)
-                        vDSP_fftm_zoptD(setup.pointer,
-                                        &time, 1, frame,
-                                        &freq, 1, frame,
-                                        &work,
-                                        .init(log2n), .init(sr), .init(kFFTDirection_Forward))
-                        copy(x: time.realp, ldx: frame,
-                             y: time.realp.advanced(by: length), ldy: frame,
-                             rows: sr, cols: fc - 1)
-                        for offset in (0..<rr).reversed() {
-                            var x = DSPDoubleSplitComplex(realp: freq.realp.advanced(by: offset * ss),
-                                                          imagp: freq.imagp.advanced(by: offset * ss))
-                            var f = DSPDoubleSplitComplex(realp: task.realp.advanced(by: offset * fs),
-                                                          imagp: task.imagp.advanced(by: offset * fs))
-                            var y = DSPDoubleSplitComplex(realp: freq.realp.advanced(by: offset * rs),
-                                                          imagp: freq.imagp.advanced(by: offset * rs))
-                            vDSP_zvmulD(&x, 1, &f, 1, &y, 1, .init(frame), 0)
-                        }
-                        vDSP_fftm_ziptD(setup.pointer,
-                                        &freq, 1, frame,
-                                        &work,
-                                        .init(log2n), .init(rr), .init(kFFTDirection_Inverse))
-                        copy(x: freq.realp.advanced(by: fc - 1), ldx: frame,
-                             y: memory, ldy: stride,
-                             rows: rr, cols: length)
-                    }
-                }
-            }
-        }
-    }
+public func filter<S: Stream, Spectrum, Updates>(
+	_ source: S,
+	spectrum: Updates,
+	extent: SIMD2<Int>
+) -> SpectralFilter.Kr<S, Spectrum, Updates>
+where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128, Updates: Signal<(Int, Spectrum)> {
+	SpectralFilter.Kr(source: source, spectrum: spectrum, extent: extent)
 }
 
-public func filter<Spectrum, Updates>(_ source: Stream, spectrum: Updates, extent: SIMD2<Int>) -> some Stream where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128, Updates: Signal<(Int, Spectrum)> {
-    SpectralFilter.Kr(stream: source, spectrum: spectrum, extent: extent)
+public func filter<S: Stream, Spectra, Spectrum>(
+	_ source: S,
+	spectrum: Spectra,
+	length: Int
+) -> SpectralFilter.Kr<S, Spectrum, SequenceSignal<Array<(Int, Spectrum)>>>
+where Spectra: Collection & Sendable, Spectra.Element == Spectrum, Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {
+	SpectralFilter.Kr(source: source, spectrum: spectrum.indexedSignal(), extent: SIMD2<Int>(spectrum.count, length))
 }
 
-public func filter<Spectra, Spectrum>(_ source: Stream, spectrum: Spectra, length: Int) -> some Stream where Spectra: Collection & Sendable, Spectra.Element == Spectrum, Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {
-    filter(source, spectrum: spectrum.prefix(count: spectrum.count), extent: .init(spectrum.count, length))
-}
-
-public func filter<Spectrum>(_ source: Stream, spectrum: Spectrum, length: Int) -> some Stream where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {
-    filter(source, spectrum: CollectionOfOne(spectrum), length: length)
+public func filter<S: Stream, Spectrum>(
+	_ source: S,
+	spectrum: Spectrum,
+	length: Int
+) -> SpectralFilter.Kr<S, Spectrum, SequenceSignal<Array<(Int, Spectrum)>>>
+where Spectrum: AccelerateBuffer & Collection & Sendable, Spectrum.Element == Complex128 {
+	filter(source, spectrum: CollectionOfOne(spectrum), length: length)
 }

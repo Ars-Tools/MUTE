@@ -1,341 +1,487 @@
 //
 //  Adaptive+VAR.swift
-//  MUTE
+//  MUTE.FSP — Vector Autoregressive Lattice (`VAR.Residual`, `VAR.Kernel`, `VAR.Filter`)
 //
-//  Created by Kota on 11/14/25.
-//
-import typealias CoreMedia.CMTime
-import typealias Auxiliary.Autorelease
-import protocol DSP.Stream
-import typealias DSP.Instance
-import Signal
+
+import Auxiliary
+import CoreMedia
+import DSP
 import KSP
-@usableFromInline
-enum VAR {
-    @usableFromInline
-    struct Residual<Signal: SignalProtocol<Float64>> {
-        @usableFromInline let y: Stream
-        @usableFromInline let λ: Signal
-        @usableFromInline let stage: Int
-    }
-    @usableFromInline
-    struct Kernel<Signal: SignalProtocol<Float64>> {
-        @usableFromInline let y: Stream
-        @usableFromInline let λ: Signal
-        @usableFromInline let stage: Int
-    }
-    @usableFromInline
-    struct Filter {
-        @usableFromInline let x: Stream
-        @usableFromInline let y: Stream
-    }
+import Signal
+
+public enum VAR {
+	public struct Residual<Source: DSP.Stream, Sig: Signal<Float64>>: DSP.Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let y: Source
+		public let λ: Sig
+		public let stage: Int
+
+		public init(y: Source, λ: Sig, stage: Int) {
+			self.y = y
+			self.λ = λ
+			self.stage = stage
+		}
+
+		@inlinable
+		public var count: Int { y.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y(sampleRate: sampleRate, capacity: capacity)
+			let chCount = yk.count
+			guard chCount > 0 else { throw DSPError.invalidChannelCount(chCount) }
+
+			let lamBox = ScalarMailbox<Float64>(initial: 0.99)
+			let bag = SubscriptionBag()
+			bag.insert(λ.subscribe { [lamBox] val in lamBox.write(val) })
+			let f64Bytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+			let stg = stage
+
+			switch chCount {
+			case 1:
+				let flt = Autorelease.Object(object: var1_create(stg)) { var1_destroy($0) }
+				var1_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var1_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let buf = ws.assumingMemoryBound(to: Float64.self)
+					let p = out.channelPointer(0)
+					for i in 0..<n { buf[i] = p[i].float64Value }
+					var1_r(flt.reference, buf, n, buf, n, n)
+					for i in 0..<n { p[i] = Element(buf[i]) }
+				}
+			case 2:
+				let flt = Autorelease.Object(object: var2_create(stg)) { var2_destroy($0) }
+				var2_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: 2, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var2_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let buf = ws.assumingMemoryBound(to: Float64.self)
+					for ch in 0..<2 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+					}
+					var2_r(flt.reference, buf, n, buf, n, n)
+					for ch in 0..<2 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+					}
+				}
+			case 3:
+				let flt = Autorelease.Object(object: var3_create(stg)) { var3_destroy($0) }
+				var3_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: 3, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var3_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let buf = ws.assumingMemoryBound(to: Float64.self)
+					for ch in 0..<3 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+					}
+					var3_r(flt.reference, buf, n, buf, n, n)
+					for ch in 0..<3 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+					}
+				}
+			case 4:
+				let flt = Autorelease.Object(object: var4_create(stg)) { var4_destroy($0) }
+				var4_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: 4, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var4_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let buf = ws.assumingMemoryBound(to: Float64.self)
+					for ch in 0..<4 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+					}
+					var4_r(flt.reference, buf, n, buf, n, n)
+					for ch in 0..<4 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+					}
+				}
+			default:
+				let flt = Autorelease.Object(object: var_create(chCount, stg)) { var_destroy($0) }
+				var_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
+					let buf = ws.assumingMemoryBound(to: Float64.self)
+					for ch in 0..<chCount {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+					}
+					var_r(flt.reference, buf, n, buf, n, n)
+					for ch in 0..<chCount {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(y, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(y: _weakenStreamBackEdges(y, targeting: ids), λ: λ, stage: stage)
+		}
+	}
+
+	public struct Kernel<Source: DSP.Stream, Sig: Signal<Float64>>: DSP.Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let y: Source
+		public let λ: Sig
+		public let stage: Int
+
+		public init(y: Source, λ: Sig, stage: Int) {
+			self.y = y
+			self.λ = λ
+			self.stage = stage
+		}
+
+		@inlinable
+		public var count: Int { 2 * stage * y.count * y.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y(sampleRate: sampleRate, capacity: capacity)
+			let yc = yk.count
+			let stg = stage
+			let outCh = 2 * stg * yc * yc
+			guard yc > 0, outCh > 0 else { throw DSPError.invalidChannelCount(outCh) }
+
+			let lamBox = ScalarMailbox<Float64>(initial: 0.99)
+			let bag = SubscriptionBag()
+			bag.insert(λ.subscribe { [lamBox] val in lamBox.write(val) })
+
+			let elemInBytes = align64(yc * capacity * MemoryLayout<Element>.stride)
+			let f64Bytes = align64((yc + outCh) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemInBytes + f64Bytes
+
+			switch yc {
+			case 1:
+				let flt = Autorelease.Object(object: var1_create(stg)) { var1_destroy($0) }
+				var1_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var1_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+					let f64Out = f64In.advanced(by: yc * n)
+					for ch in 0..<yc {
+						let p = inBuf.channelPointer(ch)
+						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+					}
+					var1_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 1 * stg * n), n, n)
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						let src = f64Out.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			case 2:
+				let flt = Autorelease.Object(object: var2_create(stg)) { var2_destroy($0) }
+				var2_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var2_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+					let f64Out = f64In.advanced(by: yc * n)
+					for ch in 0..<yc {
+						let p = inBuf.channelPointer(ch)
+						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+					}
+					var2_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 4 * stg * n), n, n)
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						let src = f64Out.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			case 3:
+				let flt = Autorelease.Object(object: var3_create(stg)) { var3_destroy($0) }
+				var3_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var3_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+					let f64Out = f64In.advanced(by: yc * n)
+					for ch in 0..<yc {
+						let p = inBuf.channelPointer(ch)
+						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+					}
+					var3_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 9 * stg * n), n, n)
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						let src = f64Out.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			case 4:
+				let flt = Autorelease.Object(object: var4_create(stg)) { var4_destroy($0) }
+				var4_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var4_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+					let f64Out = f64In.advanced(by: yc * n)
+					for ch in 0..<yc {
+						let p = inBuf.channelPointer(ch)
+						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+					}
+					var4_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 16 * stg * n), n, n)
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						let src = f64Out.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			default:
+				let flt = Autorelease.Object(object: var_create(yc, stg)) { var_destroy($0) }
+				var_lambda(flt.reference, lamBox.read())
+				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					var_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
+					let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
+					let f64Out = f64In.advanced(by: yc * n)
+					for ch in 0..<yc {
+						let p = inBuf.channelPointer(ch)
+						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+					}
+					var_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: yc * yc * stg * n), n, n)
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						let src = f64Out.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(y, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(y: _weakenStreamBackEdges(y, targeting: ids), λ: λ, stage: stage)
+		}
+	}
+
+	public struct Filter<Source: DSP.Stream, KernelStream: DSP.Stream>: DSP.Stream, _GraphRewrite
+	where Source.Element == KernelStream.Element {
+		public typealias Element = Source.Element
+		public let x: Source
+		public let y: KernelStream
+
+		public init(x: Source, y: KernelStream) {
+			self.x = x
+			self.y = y
+		}
+
+		@inlinable
+		public var count: Int { x.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try x(sampleRate: sampleRate, capacity: capacity)
+			let yk = try y(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let yc = yk.count
+			guard xc > 0 else { throw DSPError.invalidChannelCount(xc) }
+			let denom = 2 * xc * xc
+			let qr = yc.quotientAndRemainder(dividingBy: denom)
+			guard qr.remainder == 0, qr.quotient > 0 else {
+				throw DSPError.incompatibleChannelBroadcast(lhs: xc, rhs: yc)
+			}
+			let stg = qr.quotient
+			let space = stg * xc * xc
+			let elemBytes = align64(yc * capacity * MemoryLayout<Element>.stride)
+			let f64Bytes = align64((xc + yc + xc * xc) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemBytes + f64Bytes
+			let childWS = max(xk.workspaceByteCount, yk.workspaceByteCount)
+
+			switch xc {
+			case 1:
+				let state = Autorelease.Memory(repeating: Float64.zero, count: stg)
+				return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let kBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(subCtx, kBuf)
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let kF64 = xF64.advanced(by: n)
+					let p0 = out.channelPointer(0)
+					for i in 0..<n { xF64[i] = p0[i].float64Value }
+					for ch in 0..<yc {
+						let kp = kBuf.channelPointer(ch)
+						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+					}
+					var1(xF64, n, xF64, n, kF64, n, kF64.advanced(by: stg * n), n, state.start.assumingMemoryBound(to: Float64.self), stg, n)
+					for i in 0..<n { p0[i] = Element(xF64[i]) }
+				}
+			case 2:
+				let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: stg)
+				return DSP.Kernel(count: 2, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let kBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(subCtx, kBuf)
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let kF64 = xF64.advanced(by: 2 * n)
+					for ch in 0..<2 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+					}
+					for ch in 0..<yc {
+						let kp = kBuf.channelPointer(ch)
+						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+					}
+					var2(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 4 * stg * n), n, state.start.assumingMemoryBound(to: SIMD2<Float64>.self), stg, n)
+					for ch in 0..<2 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+					}
+				}
+			case 3:
+				let state = Autorelease.Memory(repeating: SIMD3<Float64>.zero, count: stg)
+				return DSP.Kernel(count: 3, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let kBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(subCtx, kBuf)
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let kF64 = xF64.advanced(by: 3 * n)
+					for ch in 0..<3 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+					}
+					for ch in 0..<yc {
+						let kp = kBuf.channelPointer(ch)
+						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+					}
+					var3(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 9 * stg * n), n, state.start.assumingMemoryBound(to: SIMD3<Float64>.self), stg, n)
+					for ch in 0..<3 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+					}
+				}
+			case 4:
+				let state = Autorelease.Memory(repeating: SIMD4<Float64>.zero, count: stg)
+				return DSP.Kernel(count: 4, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let kBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(subCtx, kBuf)
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let kF64 = xF64.advanced(by: 4 * n)
+					for ch in 0..<4 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+					}
+					for ch in 0..<yc {
+						let kp = kBuf.channelPointer(ch)
+						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+					}
+					var4(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 16 * stg * n), n, state.start.assumingMemoryBound(to: SIMD4<Float64>.self), stg, n)
+					for ch in 0..<4 {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+					}
+				}
+			default:
+				let state = Autorelease.Memory(repeating: Float64.zero, count: space)
+				return DSP.Kernel(count: xc, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let kBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(subCtx, kBuf)
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let kF64 = xF64.advanced(by: xc * n)
+					let matWork = kF64.advanced(by: 2 * space * n)
+					for ch in 0..<xc {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+					}
+					for ch in 0..<yc {
+						let kp = kBuf.channelPointer(ch)
+						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+					}
+					`var`(xF64, n, xF64, n, kF64, n, kF64.advanced(by: space * n), n, state.start.assumingMemoryBound(to: Float64.self), matWork, xc, stg, n)
+					for ch in 0..<xc {
+						let p = out.channelPointer(ch)
+						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(x, into: &anchors)
+			_collectStreamAnchors(y, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				x: _weakenStreamBackEdges(x, targeting: ids),
+				y: _weakenStreamBackEdges(y, targeting: ids)
+			)
+		}
+	}
 }
-extension VAR.Residual: Stream {
-    @inlinable
-    var count: Int {
-        y.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let kernel = try y(interval: interval, capacity: capacity, instance: &instance)
-        switch y.count {
-        case 1:
-            let filter = Autorelease.Object(object: var1_create(stage)) {
-                var1_destroy($0)
-            }
-            let cancel = λ.sink {
-                var1_lambda(filter.reference, $0)
-            }
-            return { [cancel] in
-                kernel($0, $1, $2, $3)
-                var1_r(filter.reference,
-                       $2, $3,
-                       $2, $3,
-                       $1)
-            }
-        case 2:
-            let filter = Autorelease.Object(object: var2_create(stage)) {
-                var2_destroy($0)
-            }
-            let cancel = λ.sink {
-                var2_lambda(filter.reference, $0)
-            }
-            return { [cancel] in
-                kernel($0, $1, $2, $3)
-                var2_r(filter.reference,
-                       $2, $3,
-                       $2, $3,
-                       $1)
-            }
-        case 3:
-            let filter = Autorelease.Object(object: var3_create(stage)) {
-                var3_destroy($0)
-            }
-            let cancel = λ.sink {
-                var3_lambda(filter.reference, $0)
-            }
-            return { [cancel] in
-                kernel($0, $1, $2, $3)
-                var3_r(filter.reference,
-                       $2, $3,
-                       $2, $3,
-                       $1)
-            }
-        case 4:
-            let filter = Autorelease.Object(object: var4_create(stage)) {
-                var4_destroy($0)
-            }
-            let cancel = λ.sink {
-                var4_lambda(filter.reference, $0)
-            }
-            return { [cancel] in
-                kernel($0, $1, $2, $3)
-                var4_r(filter.reference,
-                       $2, $3,
-                       $2, $3,
-                       $1)
-            }
-        case let count: assert(0 < count)
-            let filter = Autorelease.Object(object: var_create(count, stage)) {
-                var_destroy($0)
-            }
-            let cancel = λ.sink {
-                var_lambda(filter.reference, $0)
-            }
-            return { [cancel] in
-                kernel($0, $1, $2, $3)
-                var_r(filter.reference,
-                      $2, $3,
-                      $2, $3,
-                      $1)
-            }
-        }
-    }
+
+public func residual<S: DSP.Stream, Sig: Signal<Float64>>(target: S, `var` stage: Int, λ: Sig) -> VAR.Residual<S, Sig> {
+	VAR.Residual(y: target, λ: λ, stage: stage)
 }
-extension VAR.Kernel: Stream {
-    @inlinable
-    var count: Int {
-        2 * stage * y.count * y.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let kernel = try y(interval: interval, capacity: capacity, instance: &instance)
-        switch y.count {
-        case 1:
-            let filter = Autorelease.Object(object: var1_create(stage)) {
-                var1_destroy($0)
-            }
-            let cancel = λ.sink {
-                var1_lambda(filter.reference, $0)
-            }
-            return { [cancel, stage] in
-                kernel($0, $1, $2, $3)
-                var1_p(filter.reference,
-                       $2, $3,
-                       $2.advanced(by: 0 * $3 * stage), $3,
-                       $2.advanced(by: 1 * $3 * stage), $3,
-                       $1)
-            }
-        case 2:
-            let filter = Autorelease.Object(object: var2_create(stage)) {
-                var2_destroy($0)
-            }
-            let cancel = λ.sink {
-                var2_lambda(filter.reference, $0)
-            }
-            return { [cancel, stage] in
-                kernel($0, $1, $2, $3)
-                var2_p(filter.reference,
-                       $2, $3,
-                       $2.advanced(by: 0 * $3 * stage), $3,
-                       $2.advanced(by: 4 * $3 * stage), $3,
-                       $1)
-            }
-        case 3:
-            let filter = Autorelease.Object(object: var3_create(stage)) {
-                var3_destroy($0)
-            }
-            let cancel = λ.sink {
-                var3_lambda(filter.reference, $0)
-            }
-            return { [cancel, stage] in
-                kernel($0, $1, $2, $3)
-                var3_p(filter.reference,
-                       $2, $3,
-                       $2.advanced(by: 0 * $3 * stage), $3,
-                       $2.advanced(by: 9 * $3 * stage), $3,
-                       $1)
-            }
-        case 4:
-            let filter = Autorelease.Object(object: var4_create(stage)) {
-                var4_destroy($0)
-            }
-            let cancel = λ.sink {
-                var4_lambda(filter.reference, $0)
-            }
-            return { [cancel, stage] in
-                kernel($0, $1, $2, $3)
-                var4_p(filter.reference,
-                       $2, $3,
-                       $2.advanced(by: 0x00 * $3 * stage), $3,
-                       $2.advanced(by: 0x10 * $3 * stage), $3,
-                       $1)
-            }
-        case let count: assert(0 < count)
-            let filter = Autorelease.Object(object: var_create(count, stage)) {
-                var_destroy($0)
-            }
-            let cancel = λ.sink {
-                var_lambda(filter.reference, $0)
-            }
-            return { [cancel, count, stage] in
-                kernel($0, $1, $2, $3)
-                var_p(filter.reference,
-                      $2, $3,
-                      $2.advanced(by: 0 * count * count * $3 * stage), $3,
-                      $2.advanced(by: 1 * count * count * $3 * stage), $3,
-                      $1)
-            }
-        }
-    }
+
+public func residual<S: DSP.Stream>(target: S, `var` stage: Int, λ: Float64) -> VAR.Residual<S, JustSignal<Float64>> {
+	residual(target: target, var: stage, λ: JustSignal(λ))
 }
-extension VAR.Filter: Stream {
-    @usableFromInline
-    enum Error: Swift.Error {
-        case unmatch
-    }
-    @inlinable
-    var count: Int {
-        x.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let source = try x(interval: interval, capacity: capacity, instance: &instance)
-        let kernel = try y(interval: interval, capacity: capacity, instance: &instance)
-        let yc = y.count
-        switch x.count {
-        case 1:
-            let stage = switch yc.quotientAndRemainder(dividingBy: 2 * 1) {
-            case let answer where answer.remainder == .zero:
-                answer.quotient
-            default:
-                throw Error.unmatch
-            }
-            let state = Autorelease.Memory(repeating: Float64.zero, count: stage)
-            return { moment, length, target, stride in
-                source(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * 1 * stage * length) {
-                    let memory = $0.baseAddress.unsafelyUnwrapped
-                    kernel(moment, length, memory, length)
-                    var1(target, stride,
-                         target, stride,
-                         memory.advanced(by: 0 * stage * length), length,
-                         memory.advanced(by: 1 * stage * length), length,
-                         state.start.assumingMemoryBound(to: Float64.self),
-                         stage, length)
-                }
-            }
-        case 2:
-            let stage = switch yc.quotientAndRemainder(dividingBy: 2 * 4) {
-            case let answer where answer.remainder == .zero:
-                answer.quotient
-            default:
-                throw Error.unmatch
-            }
-            let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: stage)
-            return { moment, length, target, stride in
-                source(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * 4 * stage * length) {
-                    let memory = $0.baseAddress.unsafelyUnwrapped
-                    kernel(moment, length, memory, length)
-                    var2(target, stride,
-                         target, stride,
-                         memory.advanced(by: 0 * stage * length), length,
-                         memory.advanced(by: 4 * stage * length), length,
-                         state.start.assumingMemoryBound(to: SIMD2<Float64>.self),
-                         stage, length)
-                }
-            }
-        case 3:
-            let stage = switch yc.quotientAndRemainder(dividingBy: 2 * 9) {
-            case let answer where answer.remainder == .zero:
-                answer.quotient
-            default:
-                throw Error.unmatch
-            }
-            let state = Autorelease.Memory(repeating: SIMD3<Float64>.zero, count: stage)
-            return { moment, length, target, stride in
-                source(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * 9 * stage * length) {
-                    let memory = $0.baseAddress.unsafelyUnwrapped
-                    kernel(moment, length, memory, length)
-                    var3(target, stride,
-                         target, stride,
-                         memory.advanced(by: 0 * stage * length), length,
-                         memory.advanced(by: 9 * stage * length), length,
-                         state.start.assumingMemoryBound(to: SIMD3<Float64>.self),
-                         stage, length)
-                }
-            }
-        case 4:
-            let stage = switch yc.quotientAndRemainder(dividingBy: 2 * 16) {
-            case let answer where answer.remainder == .zero:
-                answer.quotient
-            default:
-                throw Error.unmatch
-            }
-            let state = Autorelease.Memory(repeating: SIMD4<Float64>.zero, count: stage)
-            return { moment, length, target, stride in
-                source(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * 16 * stage * length) {
-                    let memory = $0.baseAddress.unsafelyUnwrapped
-                    kernel(moment, length, memory, length)
-                    var4(target, stride,
-                         target, stride,
-                         memory.advanced(by: 0x00 * stage * length), length,
-                         memory.advanced(by: 0x10 * stage * length), length,
-                         state.start.assumingMemoryBound(to: SIMD4<Float64>.self),
-                         stage, length)
-                }
-            }
-        case let count:assert(0 < count)
-            let stage = switch yc.quotientAndRemainder(dividingBy: 2 * count * count) {
-            case let answer where answer.remainder == .zero:
-                answer.quotient
-            default:
-                throw Error.unmatch
-            }
-            let space = stage * count * count
-            let state = Autorelease.Memory(repeating: Float64.zero, count: space)
-            return { moment, length, target, stride in
-                source(moment, length, target, stride)
-                withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * space * length + count * count) {
-                    let memory = $0.baseAddress.unsafelyUnwrapped
-                    kernel(moment, length, memory, length)
-                    `var`(target, stride,
-                          target, stride,
-                          memory.advanced(by: 0 * space * length), length,
-                          memory.advanced(by: 1 * space * length), length,
-                          state.start.assumingMemoryBound(to: Float64.self),
-                          memory.advanced(by: 2 * space * length),
-                          count, stage, length)
-                }
-            }
-        }
-    }
+
+public func kernel<S: DSP.Stream, Sig: Signal<Float64>>(target: S, `var` stage: Int, λ: Sig) -> VAR.Kernel<S, Sig> {
+	VAR.Kernel(y: target, λ: λ, stage: stage)
 }
-public func residual(target: Stream, `var` stage: Int, λ: some Signal<Float64>) -> some Stream {
-    VAR.Residual(y: target, λ: λ, stage: stage)
+
+public func kernel<S: DSP.Stream>(target: S, `var` stage: Int, λ: Float64) -> VAR.Kernel<S, JustSignal<Float64>> {
+	kernel(target: target, var: stage, λ: JustSignal(λ))
 }
-public func residual(target: Stream, `var` stage: Int, λ: Float64) -> some Stream {
-    residual(target: target, var: stage, λ: JustSignal(λ))
-}
-public func kernel(target: Stream, `var` stage: Int, λ: some Signal<Float64>) -> some Stream {
-    VAR.Kernel(y: target, λ: λ, stage: stage)
-}
-public func kernel(target: Stream, `var` stage: Int, λ: Float64) -> some Stream {
-    kernel(target: target, var: stage, λ: JustSignal(λ))
-}
-public func filter(_ x: Stream, `var` y: Stream) -> some Stream {
-    VAR.Filter(x: x, y: y)
+
+public func filter<X: DSP.Stream, Y: DSP.Stream>(_ x: X, `var` y: Y) -> VAR.Filter<X, Y> where X.Element == Y.Element {
+	VAR.Filter(x: x, y: y)
 }

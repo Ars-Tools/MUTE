@@ -1,211 +1,260 @@
 //
 //  AUv3+Bus+Input.swift
-//  MUTE
+//  MUTE.ASP — AUv3 Input Bus Bridges (`Input.Direct` & `Input.WithConverter`)
 //
-//  Created by Kota on 7/4/R7.
-//
-@preconcurrency import typealias Foundation.NSError
-@preconcurrency import typealias AudioUnit.AudioUnitRenderActionFlags
-@preconcurrency import typealias AudioUnit.AudioTimeStamp
-@preconcurrency import typealias AudioUnit.AudioBufferList
-@preconcurrency import typealias AudioUnit.AUAudioUnitBus
-@preconcurrency import typealias AVFoundation.AVAudioFrameCount
-@preconcurrency import typealias AVFoundation.AVAudioPCMBuffer
-@preconcurrency import typealias AVFoundation.AVAudioConverter
-@preconcurrency import typealias AVFoundation.AVAudioConverterOutputStatus
-@preconcurrency import let AVFoundation.AVSampleRateConverterAlgorithm_Normal
-@preconcurrency import let AVFoundation.AVSampleRateConverterAlgorithm_MinimumPhase
-@preconcurrency import typealias AudioUnit.AUAudioUnitStatus
-@preconcurrency import typealias AudioUnit.AUAudioFrameCount
-@preconcurrency import typealias AudioUnit.AURenderPullInputBlock
-@preconcurrency import let AudioUnit.kAudio_NoError
-@preconcurrency import let AudioUnit.kAudioUnitErr_FormatNotSupported
+
+@preconcurrency import AVFoundation
+@preconcurrency import AudioUnit
+import Accelerate
+import CoreMedia
+import DSP
+import Foundation
+import KSP
 import Signal
-import typealias CoreMedia.CMTime
-import protocol DSP.Stream
-import typealias DSP.Instance
-import typealias Synchronization.Mutex
-import typealias Synchronization.Atomic
-import typealias Synchronization.AtomicStoreOrdering
-import typealias Accelerate.vDSP
-import func CoreMedia.CMTimeMultiplyByFloat64
-import func KSP.utility_clear
+import Synchronization
 import os.log
+
 public enum Input {
 	protocol `Protocol`: AUAudioUnitBus {
 		func allocate() throws
 		func deallocate()
-		func fetch(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-				   stamp: UnsafePointer<AudioTimeStamp>,
-				   count: AUAudioFrameCount,
-				   block: @escaping AURenderPullInputBlock) -> AUAudioUnitStatus
+		func fetch(
+			flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+			stamp: UnsafePointer<AudioTimeStamp>,
+			count: AUAudioFrameCount,
+			block: @escaping AURenderPullInputBlock
+		) -> AUAudioUnitStatus
 	}
+
 	public final class Direct: AUAudioUnitBus, @unchecked Sendable {
 		@usableFromInline
 		var buffer: AVAudioPCMBuffer
+
 		@inlinable
 		public init(sampleRate: Float64, target: Int) throws {
-			buffer = .init()
+			buffer = AVAudioPCMBuffer()
 			guard let format = AVAudioFormat(sampleRate: sampleRate, discreteChannels: target) else {
 				throw Error.unsupportedFormat
 			}
 			try super.init(format: format)
 		}
 	}
+
 	public final class WithConverter: AUAudioUnitBus, @unchecked Sendable {
 		@usableFromInline
 		var latest: (AudioUnitRenderActionFlags, AudioTimeStamp, AURenderPullInputBlock)
+
 		@inlinable
 		public init(sampleRate: Float64, target: Int) throws {
 			guard let format = AVAudioFormat(sampleRate: sampleRate, discreteChannels: target) else {
 				throw Error.unsupportedFormat
 			}
 			latest = (
-				.init(),
-				.init(),
+				AudioUnitRenderActionFlags(),
+				AudioTimeStamp(),
 				type(of: self).UninitializedRenderPullInputBlock
 			)
 			try super.init(format: format)
 		}
 	}
 }
+
 extension Input.Direct {
 	@usableFromInline
 	static let subsystem = OSLog(subsystem: String(describing: Input.Direct.self), category: .pointsOfInterest)
 }
+
 extension Input.Direct: Input.`Protocol` {
 	@inlinable
 	func allocate() throws {
-		buffer = switch AVAudioPCMBuffer(pcmFormat: format, frameCapacity: ownerAudioUnit.maximumFramesToRender) {
-		case.some(let buffer):
-			buffer
-		case.none:
+		guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: ownerAudioUnit.maximumFramesToRender) else {
 			throw Error.unsupportedFormat
 		}
+		buffer = pcm
 	}
+
 	@inlinable
 	func deallocate() {
-		buffer = .init()
+		buffer = AVAudioPCMBuffer()
 	}
+
 	@inlinable
-	func fetch(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-			   stamp: UnsafePointer<AudioTimeStamp>,
-			   count: AUAudioFrameCount,
-			   block: AURenderPullInputBlock) -> AUAudioUnitStatus {
+	func fetch(
+		flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+		stamp: UnsafePointer<AudioTimeStamp>,
+		count: AUAudioFrameCount,
+		block: AURenderPullInputBlock
+	) -> AUAudioUnitStatus {
 		buffer.frameLength = count
 		return block(flags, stamp, count, index, buffer.mutableAudioBufferList)
 	}
 }
+
 extension Input.Direct: DSP.Stream {
+	public typealias Element = Float64
+
 	public var count: Int {
-		.init(format.channelCount)
+		Int(format.channelCount)
 	}
-	public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let status = Atomic<Bool>(false)
-		let cancel = kvoSignal(for: \.format, emitInitial: true).map {
-			CMTimeMultiplyByFloat64(interval, multiplier: $0.sampleRate) == 1
-		}.sink {
-			status.store($0, ordering: .releasing)
-		}
-		return { [unowned self] in
-			let status = withExtendedLifetime(cancel) { status.load(ordering: .acquiring) }
-			guard status else {
-				utility_clear(.init(format.channelCount), $1, $2, $3)
-				return os_log(.error, log: type(of: self).subsystem, "format changed")
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Float64> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		let chCount = Int(format.channelCount)
+		let validFlag = Atomic<Bool>(false)
+		let bag = SubscriptionBag()
+		bag.insert(
+			kvoSignal(for: \.format, emitInitial: true)
+				.map { abs($0.sampleRate - sampleRate) < 1e-3 }
+				.subscribe { ok in
+					validFlag.store(ok, ordering: .releasing)
+				}
+		)
+		let scratchBytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+
+		return DSP.Kernel(
+			count: chCount,
+			sampleRate: sampleRate,
+			capacity: capacity,
+			workspaceByteCount: scratchBytes
+		) { [unowned self] ctx, out in
+			guard let ws = ctx.workspace else { return }
+			let n = ctx.frameCount
+			let isOk = withExtendedLifetime(bag) { validFlag.load(ordering: .acquiring) }
+			guard isOk else {
+				out.clear(frames: n)
+				os_log(.error, log: type(of: self).subsystem, "format changed")
+				return
 			}
-			buffer.copy(length: $1, target: $2, stride: $3)
+			let tmp = ws.assumingMemoryBound(to: Float64.self)
+			buffer.copy(length: n, target: tmp, stride: n)
+			for ch in 0..<chCount {
+				Float64.copy(from: UnsafePointer(tmp.advanced(by: ch * n)), to: out.channelPointer(ch), count: n)
+			}
 		}
 	}
 }
+
 extension Input.WithConverter {
 	@usableFromInline
 	static let subsystem = OSLog(subsystem: String(describing: Input.WithConverter.self), category: .pointsOfInterest)
+
 	@usableFromInline
 	nonisolated(unsafe) static let UninitializedRenderPullInputBlock: AURenderPullInputBlock = { _, _, _, _, _ in
 		kAudioUnitErr_FormatNotSupported
 	}
 }
+
 extension Input.WithConverter: Input.`Protocol` {
+	@inlinable func allocate() throws {}
+	@inlinable func deallocate() {}
+
 	@inlinable
-	func allocate() throws {}
-	@inlinable
-	func deallocate() {}
-	@inlinable
-	func fetch(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-					  stamp: UnsafePointer<AudioTimeStamp>,
-					  count: AUAudioFrameCount,
-					  block: @escaping AURenderPullInputBlock) -> AUAudioUnitStatus {
+	func fetch(
+		flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+		stamp: UnsafePointer<AudioTimeStamp>,
+		count: AUAudioFrameCount,
+		block: @escaping AURenderPullInputBlock
+	) -> AUAudioUnitStatus {
 		latest = (flags.pointee, stamp.pointee, block)
 		return kAudio_NoError
 	}
 }
+
 extension Input.WithConverter: DSP.Stream {
+	public typealias Element = Float64
+
 	public var count: Int {
-		.init(format.channelCount)
+		Int(format.channelCount)
 	}
-	public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat64,
-										 sampleRate: .init(interval.timescale) / .init(interval.value),
-                                         discreteChannels: .init(format.channelCount),
-										 interleaved: false) else {
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Float64> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		let chCount = Int(format.channelCount)
+		guard let targetFmt = AVAudioFormat(
+			commonFormat: .pcmFormatFloat64,
+			sampleRate: sampleRate,
+			discreteChannels: chCount,
+			interleaved: false
+		) else {
 			throw Error.unsupportedFormat
 		}
-		let syntax = Mutex<(AVAudioPCMBuffer, AVAudioConverter)>((.init(), .init()))
-		let cancel = kvoSignal(for: \.format, emitInitial: true)
-			.combineLatest(ownerAudioUnit.kvoSignal(for: \.maximumFramesToRender, emitInitial: true))
-			.map { ($0, AVAudioFrameCount(fma(.init($1), $0.sampleRate / target.sampleRate, 0.5))) }
-			.compactMap { AVAudioPCMBuffer(pcmFormat: $0.0, frameCapacity: $0.1) }.compactMap { source in
-				AVAudioConverter(from: source.format, to: target).map { (source, $0) }
-			}.sink { b, c in
-				c.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_MinimumPhase
-				syntax.withLock {
-					$0 = (b, c)
+
+		let targetStorage = Buffer(stream: chCount, period: capacity)
+		guard let targetPCM = AVAudioPCMBuffer(
+			pcmFormat: targetFmt,
+			length: capacity,
+			target: targetStorage.start,
+			stride: capacity
+		) else {
+			throw Error.pcmBufferNotAllocated
+		}
+
+		let syntax = Mutex<(AVAudioPCMBuffer, AVAudioConverter)>((AVAudioPCMBuffer(), AVAudioConverter()))
+		let bag = SubscriptionBag()
+		bag.insert(
+			kvoSignal(for: \.format, emitInitial: true)
+				.combineLatest(ownerAudioUnit.kvoSignal(for: \.maximumFramesToRender, emitInitial: true))
+				.map { ($0, AVAudioFrameCount(fma(Float64($1), $0.sampleRate / targetFmt.sampleRate, 0.5))) }
+				.compactMap { AVAudioPCMBuffer(pcmFormat: $0.0, frameCapacity: $0.1) }
+				.compactMap { src in AVAudioConverter(from: src.format, to: targetFmt).map { (src, $0) } }
+				.subscribe { pair in
+					pair.1.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_MinimumPhase
+					syntax.withLock { $0 = pair }
 				}
-			}
-		return {
-			let (b, c) = withExtendedLifetime(cancel) { syntax.withLock(\.self) }
-            guard case.some(let target) = AVAudioPCMBuffer(pcmFormat: c.outputFormat, length: $1, target: $2, stride: $3) else {
-				utility_clear(.init(c.outputFormat.channelCount), $1, $2, $3)
-				return os_log(.error, log: type(of: self).subsystem, "no buffer allocated")
-			}
-            var e = .none as Optional<NSError>
-            var t = $0.convertScale(.init(c.inputFormat.sampleRate), method: .roundTowardPositiveInfinity).value
+		)
+
+		return DSP.Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { [unowned self] ctx, out in
+			let n = ctx.frameCount
+			let (b, c) = withExtendedLifetime(bag) { syntax.withLock { $0 } }
+			targetPCM.frameLength = AVAudioFrameCount(n)
+			let _ = targetStorage
+
+			var err: NSError? = nil
 			let factor = c.inputFormat.sampleRate / c.outputFormat.sampleRate
-			let status = c.convert(to: target, error: &e) { [unowned self] in
-                var a = AudioTimeStamp(mSampleTime: .init(t + .init($0)),
-									   mHostTime: latest.1.mHostTime,
-									   mRateScalar: latest.1.mRateScalar * factor,
-									   mWordClockTime: latest.1.mWordClockTime,
-									   mSMPTETime: latest.1.mSMPTETime,
-									   mFlags: latest.1.mFlags,
-									   mReserved: latest.1.mReserved)
-                t += .init($0)
-				b.frameLength = $0
-				switch latest.2(&latest.0, &a, $0, index, b.mutableAudioBufferList) {
+			var t = Int64((Float64(ctx.sampleTime) * factor).rounded(.up))
+			let status = c.convert(to: targetPCM, error: &err) { [unowned self] reqFrames, outStatus in
+				var ts = AudioTimeStamp(
+					mSampleTime: Float64(t + Int64(reqFrames)),
+					mHostTime: latest.1.mHostTime,
+					mRateScalar: latest.1.mRateScalar * factor,
+					mWordClockTime: latest.1.mWordClockTime,
+					mSMPTETime: latest.1.mSMPTETime,
+					mFlags: latest.1.mFlags,
+					mReserved: latest.1.mReserved
+				)
+				t += Int64(reqFrames)
+				b.frameLength = reqFrames
+				switch latest.2(&latest.0, &ts, reqFrames, index, b.mutableAudioBufferList) {
 				case kAudio_NoError:
-					$1.pointee = .haveData
-					return.some(b)
+					outStatus.pointee = .haveData
+					return b
 				default:
-					$1.pointee = .noDataNow
-					return.none
+					outStatus.pointee = .noDataNow
+					return nil
 				}
 			}
-			let handle = if case.some = e {
-				.error
-			} else {
-				status
-			} as AVAudioConverterOutputStatus
-			switch handle {
-			case.haveData:
-				break
-			case.inputRanDry:
+
+			let resolved: AVAudioConverterOutputStatus = (err != nil) ? .error : status
+			switch resolved {
+			case .haveData:
+				for ch in 0..<chCount {
+					Float64.copy(
+						from: UnsafePointer(targetStorage.start.advanced(by: ch * capacity)),
+						to: out.channelPointer(ch),
+						count: n
+					)
+				}
+			case .inputRanDry:
+				out.clear(frames: n)
 				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: DRY")
-			case.endOfStream:
+			case .endOfStream:
+				out.clear(frames: n)
 				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: EOF")
-			case.error:
+			case .error:
+				out.clear(frames: n)
 				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: ERR")
 			@unknown default:
-				assertionFailure("not implemented for \(String(reflecting: handle))")
+				out.clear(frames: n)
 			}
 		}
 	}

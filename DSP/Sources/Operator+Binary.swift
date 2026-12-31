@@ -1,257 +1,292 @@
 //
 //  Operator+Binary.swift
-//  MUTE
+//  MUTE.DSP — Immutable Generic Binary Operators (`Ar` Stream×Stream & `Kr` Stream×Signal)
 //
-//  Created by Kota on 7/11/R7.
-//
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import func Layout.broadcast
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-@usableFromInline
-enum OperatorBinary {
-	@usableFromInline
-	protocol LHSRaw: Stream {
-		associatedtype Parameter: Sendable
-		associatedtype Signal: SignalProtocol<(Int, Parameter)>
-		@inlinable
-		var lhs: Stream { get }
-		@inlinable
-		var rhs: Signal { get }
-		@inlinable @inline(__always)
-		var initial: Parameter { get }
-		@inlinable @inline(__always)
-		func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-					   y: UnsafePointer<Parameter>, incy: Int,
-					   z: UnsafeMutablePointer<Float64>, ldz: Int,
-					   stream: Int, length: Int)
-	}
-	@usableFromInline
-	protocol LHSDSP: LHSRaw {
-		@inlinable @inline(__always)
-		func`operator`(x: some AccelerateBuffer<Float64>, y: Parameter, z: inout some AccelerateMutableBuffer<Float64>)
-	}
-	@usableFromInline
-	protocol RHSRaw: Stream {
-		associatedtype Parameter: Sendable
-		associatedtype Signal: SignalProtocol<(Int, Parameter)>
-		@inlinable
-		var lhs: Signal { get }
-		@inlinable
-		var rhs: Stream { get }
-		@inlinable @inline(__always)
-		var initial: Parameter { get }
-		@inlinable @inline(__always)
-		func`operator`(x: UnsafePointer<Parameter>, incx: Int,
-					   y: UnsafePointer<Float64>, ldy: Int,
-					   z: UnsafeMutablePointer<Float64>, ldz: Int,
-					   stream: Int, length: Int)
-	}
-	@usableFromInline
-	protocol RHSDSP: RHSRaw {
-		@inlinable @inline(__always)
-		func`operator`(x: Parameter, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>)
-	}
-	@usableFromInline
-	protocol Raw: Stream {
-		@inlinable
-		var lhs: Stream { get }
-		@inlinable
-		var rhs: Stream { get }
-		@inlinable @inline(__always)
-		func`operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int)
-	}
-	@usableFromInline
-	protocol DSP: Raw {
-		@inlinable @inline(__always)
-		func`operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>)
-	}
+
+import Foundation
+import Signal
+
+public protocol BinaryKernelOp<Element>: Sendable {
+	associatedtype Element: DSPScalar
+	static var defaultScalar: Element { get }
+	static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int)
+	static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int)
+	static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int)
 }
-extension OperatorBinary.LHSRaw {
-	@inlinable
-	var count: Int { lhs.count }
-}
-extension OperatorBinary.LHSRaw where Parameter == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try lhs(interval: interval, capacity: capacity, instance: &instance)
-		switch lhs.count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Float64>(initial)
-			let cancel = rhs.sink {
-				switch $0 {
-				case 0:
-					factor.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+public enum BinaryOp {
+	/// Audio-rate `Stream × Stream` binary operator (`Ar`), enforcing strict `1/N` channel broadcasting
+	/// and carving scratch buffers out of `RenderContext.workspace`.
+	public struct Ar<Op: BinaryKernelOp, LHS: Stream, RHS: Stream>: Stream, _GraphRewrite
+	where Op.Element == LHS.Element, LHS.Element == RHS.Element {
+		public typealias Element = LHS.Element
+		public let lhs: LHS
+		public let rhs: RHS
+
+		@inlinable
+		public init(lhs: LHS, rhs: RHS) {
+			self.lhs = lhs
+			self.rhs = rhs
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(lhs.count, rhs.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try lhs(sampleRate: sampleRate, capacity: capacity)
+			let yk = try rhs(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let yc = yk.count
+			let outCh = try strictBroadcast(lhs: xc, rhs: yc)
+
+			if xc == outCh {
+				// Evaluate `lhs` in-place into `out`, and `rhs` into `yc`-channel workspace scratch:
+				let rhsBytes = align64(yc * capacity * MemoryLayout<Element>.stride)
+				let totalWS = max(xk.workspaceByteCount, rhsBytes + yk.workspaceByteCount)
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalWS
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					xk.render(ctx, out)
+					let rhsBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
+					yk.render(ctx.advancingWorkspace(by: rhsBytes), rhsBuf)
+					for ch in 0..<outCh {
+						let xp = out.channelPointer(ch)
+						let yp = rhsBuf.channelPointer(yc == 1 ? 0 : ch)
+						Op.applyVV(lhs: UnsafePointer(xp), rhs: UnsafePointer(yp), into: xp, count: n)
+					}
 				}
-			}
-			return {
-				kernel($0, $1, $2, $3)
-				var v = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				`operator`(x: $2, ldx: $3,
-						   y: &v, incy: 0,
-						   z: $2, ldz: $3,
-						   stream: 1, length: $1)
-			}
-		case let stream: assert(2<=stream)
-			let factor = Mutex<Array<Float64>>(.init(repeating: initial, count: lhs.count))
-			let cancel = rhs.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
+			} else {
+				// `xc == 1 && yc == outCh`: evaluate `lhs` into 1-ch scratch, and `rhs` in-place into `out`:
+				let lhsBytes = align64(capacity * MemoryLayout<Element>.stride)
+				let totalWS = lhsBytes + max(xk.workspaceByteCount, yk.workspaceByteCount)
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalWS
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: lhsBytes)
+					let lhsBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
+					xk.render(subCtx, lhsBuf)
+					yk.render(subCtx, out)
+					let xp = UnsafePointer(lhsBuf.channelPointer(0))
+					for ch in 0..<outCh {
+						let yp = out.channelPointer(ch)
+						Op.applyVV(lhs: xp, rhs: UnsafePointer(yp), into: yp, count: n)
 					}
 				}
 			}
-			return { moment, length, target, stride in
-				kernel(moment, length, target, stride)
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				`operator`(x: target, ldx: stride,
-						   y: factor, incy: 1,
-						   z: target, ldz: stride,
-						   stream: stream, length: length)
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(lhs, into: &anchors)
+			_collectStreamAnchors(rhs, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				lhs: _weakenStreamBackEdges(lhs, targeting: ids),
+				rhs: _weakenStreamBackEdges(rhs, targeting: ids)
+			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(lhs, targeting: ids) || _streamContainsDirectClassAnchor(rhs, targeting: ids) {
+				return Ar<Op, AnyStream<Element>, AnyStream<Element>>(
+					lhs: _weakenChildErased(lhs, targeting: ids),
+					rhs: _weakenChildErased(rhs, targeting: ids)
+				)
 			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
-}
-extension OperatorBinary.LHSDSP {
-	@inlinable @inline(__always)
-	func`operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Parameter>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			let y = y.advanced(by: offset * incy).pointee
-			var z = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-			`operator`(x: x, y: y, z: &z)
+
+	/// Control-rate `Stream × Signal` (or `Signal × Stream`) binary operator (`Kr`),
+	/// backed by lock-free `KrChannelBinding` (`ScalarMailbox` / `TripleBufferMailbox`) with strict `1/N` channel broadcasting.
+	public struct Kr<Op: BinaryKernelOp, Source: Stream, Control: Signal>: Stream, _GraphRewrite
+	where Op.Element == Source.Element {
+		public typealias Element = Source.Element
+		public let stream: Source
+		public let control: Control
+		public let controlCount: Int
+		public let scalarIsLHS: Bool
+		public let extract: @Sendable (Control.Element) -> (Int, Element)
+
+		@inlinable
+		public init(
+			stream: Source,
+			control: Control,
+			controlCount: Int,
+			scalarIsLHS: Bool,
+			extract: @escaping @Sendable (Control.Element) -> (Int, Element)
+		) {
+			self.stream = stream
+			self.control = control
+			self.controlCount = controlCount
+			self.scalarIsLHS = scalarIsLHS
+			self.extract = extract
 		}
-	}
-}
-extension OperatorBinary.RHSRaw {
-	@inlinable
-	var count: Int { rhs.count }
-}
-extension OperatorBinary.RHSRaw where Parameter == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try rhs(interval: interval, capacity: capacity, instance: &instance)
-		switch rhs.count {
-		case ..<1:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Parameter>(initial)
-			let cancel = lhs.sink {
-				switch $0 {
-				case 0:
-					factor.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(stream.count, controlCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try stream(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let cc = controlCount
+			let outCh = try strictBroadcast(lhs: xc, rhs: cc)
+			let binding = KrChannelBinding<Element>(
+				signal: control,
+				channelCount: cc,
+				initial: Op.defaultScalar,
+				transform: extract
+			)
+			let isLHS = scalarIsLHS
+
+			if xc == outCh {
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: xk.workspaceByteCount
+				) { ctx, out in
+					let n = ctx.frameCount
+					xk.render(ctx, out)
+					binding.withValues { vals, valStride in
+						for ch in 0..<outCh {
+							let p = out.channelPointer(ch)
+							let s = vals[ch * valStride]
+							if isLHS {
+								Op.applySV(lhs: s, rhs: UnsafePointer(p), into: p, count: n)
+							} else {
+								Op.applyVS(lhs: UnsafePointer(p), rhs: s, into: p, count: n)
+							}
+						}
+					}
 				}
-			}
-			return {
-				kernel($0, $1, $2, $3)
-				var v = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				`operator`(x: &v, incx: 0,
-						   y: $2, ldy: $3,
-						   z: $2, ldz: $3,
-						   stream: 1, length: $1)
-			}
-		case let stream: assert(2<=stream)
-			let factor = Mutex<Array<Float64>>(.init(repeating: initial, count: stream))
-			let cancel = lhs.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
+			} else {
+				// `xc == 1 && cc == outCh`: evaluate 1-ch stream once into `out[0]`, then apply `N` control scalars:
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: xk.workspaceByteCount
+				) { ctx, out in
+					let n = ctx.frameCount
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					binding.withValues { vals, valStride in
+						for ch in (0..<outCh).reversed() {
+							let dst = out.channelPointer(ch)
+							let s = vals[ch * valStride]
+							if isLHS {
+								Op.applySV(lhs: s, rhs: ch0, into: dst, count: n)
+							} else {
+								Op.applyVS(lhs: ch0, rhs: s, into: dst, count: n)
+							}
+						}
 					}
 				}
 			}
-			return { moment, length, target, stride in
-				kernel(moment, length, target, stride)
-				let factor = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				`operator`(x: factor, incx: 1,
-						   y: target, ldy: stride,
-						   z: target, ldz: stride,
-						   stream: stream, length: length)
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(stream, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				stream: _weakenStreamBackEdges(stream, targeting: ids),
+				control: control,
+				controlCount: controlCount,
+				scalarIsLHS: scalarIsLHS,
+				extract: extract
+			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(stream, targeting: ids) {
+				return Kr<Op, AnyStream<Element>, Control>(
+					stream: _weakenChildErased(stream, targeting: ids),
+					control: control,
+					controlCount: controlCount,
+					scalarIsLHS: scalarIsLHS,
+					extract: extract
+				)
 			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
-}
-extension OperatorBinary.RHSDSP {
-	@inlinable @inline(__always)
-	func `operator`(x: UnsafePointer<Parameter>, incx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = x.advanced(by: offset * incx)
-			let y = UnsafeBufferPointer(start: y.advanced(by: offset * ldy), count: length)
-			var z = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-			`operator`(x: x.pointee, y: y, z: &z)
+
+	/// Pure static scalar fast-path (`Stream ⊕ scalar` or `scalar ⊕ Stream`), zero mailbox overhead.
+	public struct ScalarHe<Op: BinaryKernelOp, Source: Stream>: Stream, _GraphRewrite
+	where Op.Element == Source.Element {
+		public typealias Element = Source.Element
+		public let stream: Source
+		public let scalar: Element
+		public let scalarIsLHS: Bool
+
+		@inlinable
+		public init(stream: Source, scalar: Element, scalarIsLHS: Bool) {
+			self.stream = stream
+			self.scalar = scalar
+			self.scalarIsLHS = scalarIsLHS
 		}
-	}
-}
-extension OperatorBinary.Raw {
-	@inlinable
-	var count: Int { broadcast(x: lhs.count, y: rhs.count) }
-	@inlinable @inline(__always)
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xc = lhs.count
-		let yc = rhs.count
-		let xk = try lhs(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try rhs(interval: interval, capacity: capacity, instance: &instance)
-		return switch broadcast(x: xc, y: yc) {
-		case xc:
-			{ moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let ym = $0.baseAddress else { return }
-					xk(moment, length, result, stride)
-					yk(moment, length, ym, length)
-					`operator`(x: result, ldx: stride,
-							   y: ym, ldy: broadcast(target: xc, source: yc, stride: length),
-							   z: result, ldz: stride,
-							   stream: xc, length: length)
-				}
-			}
-		case yc:
-			{ moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let xm = $0.baseAddress else { return }
-					xk(moment, length, xm, length)
-					yk(moment, length, result, stride)
-					`operator`(x: xm, ldx: broadcast(target: yc, source: xc, stride: length),
-							   y: result, ldy: stride,
-							   z: result, ldz: stride,
-							   stream: yc, length: length)
-				}
-			}
-		case let zc:
-			{ moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: ( xc + yc ) * length) {
-					let xm = $0.baseAddress.unsafelyUnwrapped
-					let ym = xm.advanced(by: xc * length)
-					xk(moment, length, xm, length)
-					yk(moment, length, ym, length)
-					`operator`(x: xm, ldx: broadcast(target: zc, source: xc, stride: length),
-							   y: ym, ldy: broadcast(target: zc, source: yc, stride: length),
-							   z: result, ldz: stride,
-							   stream: zc, length: length)
+
+		@inlinable
+		public var count: Int { stream.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try stream(sampleRate: sampleRate, capacity: capacity)
+			let chCount = xk.count
+			let s = scalar
+			let isLHS = scalarIsLHS
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: xk.workspaceByteCount
+			) { ctx, out in
+				xk.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					if isLHS {
+						Op.applySV(lhs: s, rhs: UnsafePointer(p), into: p, count: n)
+					} else {
+						Op.applyVS(lhs: UnsafePointer(p), rhs: s, into: p, count: n)
+					}
 				}
 			}
 		}
-	}
-}
-extension OperatorBinary.DSP {
-	@inlinable @inline(__always)
-	func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-		for offset in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-			let y = UnsafeBufferPointer(start: y.advanced(by: offset * ldy), count: length)
-			var z = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-			`operator`(x: x, y: y, z: &z)
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(stream, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(stream: _weakenStreamBackEdges(stream, targeting: ids), scalar: scalar, scalarIsLHS: scalarIsLHS)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(stream, targeting: ids) {
+				return ScalarHe<Op, AnyStream<Element>>(
+					stream: _weakenChildErased(stream, targeting: ids),
+					scalar: scalar,
+					scalarIsLHS: scalarIsLHS
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

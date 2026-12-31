@@ -1,196 +1,90 @@
 //
 //  Generator+Tri.swift
-//  MUTE
+//  MUTE.DSP — Variable-Symmetry Triangle / Sawtooth Waveform Generator (`Tri.Kr` & `Tri.Ar`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-@usableFromInline
-enum Tri {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let signal: Signal
-		@inlinable
-		var lhs: Stream { phasor }
-		@inlinable
-		var rhs: Signal { signal }
-		@inlinable
-		var initial: Float64 { 0.5 }
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Double>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-				var w = $0
-				for offset in 0..<stream {
-					let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-					var z = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-					switch y.advanced(by: offset * incy).pointee {
-					case ...0:
-						vDSP.add(multiplication: (x, -2), 1, result: &z)
-					case 1...:
-						vDSP.add(multiplication: (x, 2), -1, result: &z)
-					case let y:
-						vDSP.add(-y, x, result: &w)
-						vDSP.threshold(w, to: 0, with: .zeroFill, result: &z)
-						vDSP.divide(z, 1 - y, result: &z)
-						vDSP.negative(w, result: &w)
-						vDSP.threshold(w, to: 0, with: .zeroFill, result: &w)
-						vDSP.divide(w, y, result: &w)
-						vDSP.add(w, z, result: &z)
-						vDSP.add(multiplication: (z, -2), 1, result: &z)
-					}
-				}
-			}
-		}
+
+import Foundation
+import Signal
+
+public enum TriPhaseOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { Element(0.5) }
+
+	@inlinable
+	public static func sample(phase pRaw: Float64, ratio rRaw: Float64) -> Element {
+		var p = pRaw - pRaw.rounded(.down)
+		if p < 0 { p += 1.0 }
+		let r = min(1.0 - 1e-9, max(1e-9, rRaw))
+		let v = (p < r) ? (2.0 * (p / r) - 1.0) : (1.0 - 2.0 * ((p - r) / (1.0 - r)))
+		return Element(v)
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.Raw {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let stream: Stream
-		@inlinable
-		var lhs: Stream { phasor }
-		@inlinable
-		var rhs: Stream { stream }
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			withUnsafeTemporaryAllocation(of: Float64.self, capacity: 2 * length) {
-				var u = $0[..<length]
-				var v = $0[length...]
-				for offset in 0..<stream {
-					let x = UnsafeBufferPointer(start: x.advanced(by: offset * ldx), count: length)
-					let y = UnsafeBufferPointer(start: y.advanced(by: offset * ldy), count: length)
-					var z = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-					
-					// u <- clip(u, 0...1)
-					vDSP.clip(y, to: 0...1, result: &u)
-					
-					// v <- x - u
-					vDSP.subtract(x, u, result: &v)
-					
-					// z <- max(v, 0)
-					vDSP.threshold(v, to: 0, with: .zeroFill, result: &z)
-					
-					// v <- max(-v, 0) / u
-					vDSP.negative(v, result: &v)
-					vDSP.threshold(v, to: 0, with: .zeroFill, result: &v)
-					vDSP.divide(v, u, result: &v)
-					vDSP.invertedClip(v, to: -0...0, result: &v)
-					
-					// z <- z / ( 1 - u )
-					vDSP.add(multiplication: (u, -1), 1, result: &u)
-					vDSP.divide(z, u, result: &z)
-					vDSP.invertedClip(z, to: -0...0, result: &z)
-					
-					// z <- 1 - 2 * ( z + v )
-					vDSP.add(z, v, result: &z)
-					vDSP.add(multiplication: (z, -2), 1, result: &z)
-					
-				}
-			}
-		}
+
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: rhs[i].float64Value) }
 	}
-}
-// Phase
-public func tri(phase: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	Tri.Kr(phasor: phase, signal: ratio)
-}
-public func tri(phase: Stream, ratio: some Signal<Float64>) -> some Stream {
-	tri(phase: phase, ratio: ratio.repeat(count: phase.count))
-}
-public func tri(phase: Stream, ratio: some Sequence<Float64>) -> some Stream {
-	tri(phase: phase, ratio: ratio.prefix(count: phase.count))
-}
-public func tri(phase: Stream, ratio: Float64) -> some Stream {
-	tri(phase: phase, ratio: `repeat`(ratio, count: phase.count))
-}
-public func tri(phase: Stream, ratio: Stream) -> some Stream {
-	Tri.Ar(phasor: phase, stream: ratio)
-}
-// Freqs Stream
-public func tri(freqs: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: Stream, ratio: some Signal<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: Stream, ratio: some Sequence<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: Stream, ratio: Float64) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: Stream, ratio: Stream) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs Signal
-public func tri(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
-	tri(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func tri(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<Float64>, count: Int) -> some Stream {
-	tri(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func tri(freqs: some Signal<(Int, Frequency)>, ratio: some Sequence<Float64>, count: Int) -> some Stream {
-	tri(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func tri(freqs: some Signal<(Int, Frequency)>, ratio: Float64, count: Int) -> some Stream {
-	tri(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func tri(freqs: some Signal<(Int, Frequency)>, ratio: Stream) -> some Stream {
-	tri(phase: phasor(freqs: freqs, count: ratio.count), ratio: ratio)
-}
-// Freqs Signal
-public func tri(freqs: some Signal<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Signal<Frequency>, ratio: some Signal<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Signal<Frequency>, ratio: some Sequence<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Signal<Frequency>, ratio: Float64) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Signal<Frequency>, ratio: Stream) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs Sequence
-public func tri(freqs: some Collection<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Collection<Frequency>, ratio: some Signal<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Collection<Frequency>, ratio: some Sequence<Float64>) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Collection<Frequency>, ratio: Float64) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func tri(freqs: some Collection<Frequency>, ratio: Stream) -> some Stream {
-	tri(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs
-@_disfavoredOverload
-public func tri(freqs: Frequency..., ratio: some Signal<(Int, Float64)>) -> some Stream {
-	tri(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func tri(freqs: Frequency..., ratio: some Signal<Float64>) -> some Stream {
-	tri(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func tri(freqs: Frequency..., ratio: some Sequence<Float64>) -> some Stream {
-	tri(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func tri(freqs: Frequency..., ratio: Float64) -> some Stream {
-	tri(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func tri(freqs: Frequency..., ratio: Stream) -> some Stream {
-	tri(freqs: freqs, ratio: ratio)
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let r = rhs.float64Value
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: r) }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let p = lhs.float64Value
+		for i in 0..<count { out[i] = sample(phase: p, ratio: rhs[i].float64Value) }
+	}
 }
 
+@inlinable
+public func tri<P: Stream, R: Stream>(phase: P, ratio: R) -> BinaryOp.Ar<TriPhaseOp<P.Element>, P, R> where P.Element == R.Element {
+	BinaryOp.Ar(lhs: phase, rhs: ratio)
+}
+
+@inlinable
+public func tri<P: Stream>(phase: P, ratio: P.Element = P.Element(0.5)) -> BinaryOp.ScalarHe<TriPhaseOp<P.Element>, P> {
+	BinaryOp.ScalarHe(stream: phase, scalar: ratio, scalarIsLHS: false)
+}
+
+@inlinable
+public func tri<P: Stream, Sig: Signal>(phase: P, ratio: Sig) -> BinaryOp.Kr<TriPhaseOp<P.Element>, P, Sig> where Sig.Element == P.Element {
+	BinaryOp.Kr(stream: phase, control: ratio, controlCount: 1, scalarIsLHS: false) { (0, $0) }
+}
+
+@inlinable
+public func tri<F: Stream>(freqs: F, ratio: F.Element = F.Element(0.5)) -> BinaryOp.ScalarHe<TriPhaseOp<F.Element>, Phasor.Ar<F>> {
+	tri(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+@inlinable
+public func tri<F: Stream, R: Stream>(freqs: F, ratio: R) -> BinaryOp.Ar<TriPhaseOp<F.Element>, Phasor.Ar<F>, R> where F.Element == R.Element {
+	tri(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+public func tri<FSig: Signal, F: Frequency>(
+	freqs: FSig,
+	ratio: Float64 = 0.5
+) -> BinaryOp.ScalarHe<TriPhaseOp<Float64>, Phasor.Kr<Float64, FSig>> where FSig.Element == F {
+	tri(phase: phasor(Float64.self, freqs: freqs), ratio: ratio)
+}
+
+public func tri<FSig: Signal, R: Stream, F: Frequency>(
+	freqs: FSig,
+	ratio: R
+) -> BinaryOp.Ar<TriPhaseOp<Float64>, Phasor.Kr<Float64, FSig>, R> where FSig.Element == F, R.Element == Float64 {
+	tri(phase: phasor(Float64.self, freqs: freqs), ratio: ratio)
+}
+
+@_disfavoredOverload
+public func tri(freqs: (any Frequency)..., ratio: Float64 = 0.5) -> BinaryOp.ScalarHe<TriPhaseOp<Float64>, Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>> {
+	tri(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+public func tri<Element: DSPScalar>(
+	_ type: Element.Type,
+	freqs: Float64...,
+	ratio: Element = Element(0.5)
+) -> BinaryOp.ScalarHe<TriPhaseOp<Element>, Phasor.Kr<Element, SequenceSignal<Array<(Int, Float64)>>>> {
+	tri(phase: phasor(type, freqs: freqs), ratio: ratio)
+}
+
+@_disfavoredOverload
+public func tri<R: Stream>(freqs: (any Frequency)..., ratio: R) -> BinaryOp.Ar<TriPhaseOp<Float64>, Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>, R>
+where R.Element == Float64 {
+	tri(phase: phasor(freqs: freqs), ratio: ratio)
+}

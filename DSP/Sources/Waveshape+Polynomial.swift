@@ -1,97 +1,143 @@
 //
 //  Waveshape+Polynomial.swift
-//  MUTE
+//  MUTE.DSP — Horner Polynomial & Clenshaw Chebyshev Harmonics Waveshapers (`Polynomial.Kr` & `Harmonics.Kr`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import struct Synchronization.Mutex
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-@usableFromInline
-enum Polynomial {
-	@usableFromInline
-	struct Kr<Output: Sequence<Float64> & Sendable, Signal: SignalProtocol<(Int, Output)>> {
-		@usableFromInline let source: Stream
-		@usableFromInline let signal: Signal
-	}
-}
-extension Polynomial.Kr: Stream {
-	@inlinable
-	var count: Int {
-		source.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let weight = Mutex<Array<Array<Float64>>>(.init(repeating: .init(), count: source.count))
-		let cancel = signal.sink { index, value in
-			weight.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = .init(value)
-				default:
-					assertionFailure("out of range")
+
+import Foundation
+import Signal
+
+public enum PolynomialShaper {
+	public struct Kr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let coefficients: Sig
+		public let coeffChannelCount: Int
+		public let maxDegree: Int
+		public let isChebyshev: Bool
+		public let extract: @Sendable (Sig.Element) -> (Int, [Float64])
+
+		public init(
+			source: Source,
+			coefficients: Sig,
+			coeffChannelCount: Int,
+			maxDegree: Int,
+			isChebyshev: Bool,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, [Float64])
+		) {
+			self.source = source
+			self.coefficients = coefficients
+			self.coeffChannelCount = coeffChannelCount
+			self.maxDegree = max(1, maxDegree)
+			self.isChebyshev = isChebyshev
+			self.extract = extract
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.count, coeffChannelCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let cc = coeffChannelCount
+			let outCh = try strictBroadcast(lhs: xc, rhs: cc)
+			let deg = maxDegree
+			let box = TripleBufferMailbox<Element>(count: cc * deg, repeating: .zero)
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(coefficients.subscribe { [box] raw in
+				let (chIdx, vals) = ext(raw)
+				guard chIdx >= 0 && chIdx < cc else { return }
+				box.writeBatch { staging in
+					let start = chIdx * deg
+					for k in 0..<deg {
+						staging[start + k] = (k < vals.count) ? Element(vals[k]) : .zero
+					}
+				}
+			})
+			let cheb = isChebyshev
+
+			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				let n = ctx.frameCount
+				if xc == outCh {
+					xk.render(ctx, out)
+				} else {
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+				}
+				withExtendedLifetime(bag) {
+					let cBase = box.readPointer()
+					for ch in 0..<outCh {
+						let coeffs = cBase.advanced(by: (cc == 1 ? 0 : ch) * deg)
+						let p = out.channelPointer(ch)
+						if cheb {
+							// Clenshaw recurrence: sum_{k=0..<deg} c_k T_k(x)
+							for i in 0..<n {
+								let x = p[i]
+								let twoX = x + x
+								var b1: Element = .zero
+								var b2: Element = .zero
+								if deg >= 2 {
+									for k in stride(from: deg - 1, through: 1, by: -1) {
+										let b0 = twoX * b1 - b2 + coeffs[k]
+										b2 = b1
+										b1 = b0
+									}
+								}
+								p[i] = x * b1 - b2 + coeffs[0]
+							}
+						} else {
+							// Horner rule: coeffs = [a_M, ..., a_1, a_0] (vDSP.evaluatePolynomial convention)
+							for i in 0..<n {
+								let x = p[i]
+								var acc = coeffs[0]
+								for k in 1..<deg {
+									acc = acc * x + coeffs[k]
+								}
+								p[i] = acc
+							}
+						}
+					}
 				}
 			}
 		}
-		return {
-			kernel($0, $1, $2, $3)
-			let factor = withExtendedLifetime(cancel) { weight.withLock(\.self) }
-			for (offset, weight) in factor.enumerated() {
-				var result = UnsafeMutableBufferPointer(start: $2.advanced(by: offset * $3), count: $1)
-				vDSP.evaluatePolynomial(usingCoefficients: weight, withVariables: result, result: &result)
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				source: _weakenStreamBackEdges(source, targeting: ids),
+				coefficients: coefficients,
+				coeffChannelCount: coeffChannelCount,
+				maxDegree: maxDegree,
+				isChebyshev: isChebyshev,
+				extract: extract
+			)
 		}
 	}
 }
-public func polynomial(_ source: Stream, coefficients: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
-	Polynomial.Kr(source: source, signal: coefficients)
+
+public func polynomial<S: Stream, C: Collection>(_ source: S, coefficients: C) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>>
+where C.Element == Float64 {
+	let arr = Array(coefficients)
+	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), isChebyshev: false) { (0, $0) }
 }
-public func polynomial(_ source: Stream, coefficients: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
-	polynomial(source, coefficients: coefficients.repeat(count: source.count))
-}
-public func polynomial(_ source: Stream, coefficients: some Sequence<some Sequence<Float64>>) -> some Stream {
-	polynomial(source, coefficients: coefficients.map(Array.init).prefix(count: source.count))
-}
-public func polynomial(_ source: Stream, coefficients: some Sequence<Float64>) -> some Stream {
-	polynomial(source, coefficients: `repeat`(Array(coefficients), count: source.count))
-}
+
 @_disfavoredOverload
-public func polynomial(_ source: Stream, coefficients: Float64...) -> some Stream {
-	polynomial(source, coefficients: `repeat`(coefficients, count: source.count))
+public func polynomial<S: Stream>(_ source: S, coefficients: Float64...) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>> {
+	polynomial(source, coefficients: coefficients)
 }
-// MARK: Harmonics (Chebyshev Polynomial)
-public func harmonics(_ source: Stream, coefficients: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
-	Polynomial.Kr(source: source, signal: coefficients.map {
-		let chebyshev = sequence(state: (Array<Float64>(arrayLiteral: 1), Array<Float64>(arrayLiteral: 1, 0))) { state in
-			defer {
-				state = (state.1, Array<Float64>(unsafeUninitializedCapacity: state.1.count + 1) {
-					$0[state.1.count] = 0
-					vDSP.multiply(2, state.1, result: &$0[..<state.1.count])
-					vDSP.subtract($0[2...], state.0, result: &$0[2...])
-					$1 = $0.count
-				})
-			}
-			return state.0
-		}
-		return ($0, zip(chebyshev, $1).reduce(into: Array<Float64>()) {
-			$0.insert(0, at: 0)
-			vDSP.add(multiplication: $1, $0, result: &$0)
-		})
-	})
+
+public func harmonics<S: Stream, C: Collection>(_ source: S, coefficients: C) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>>
+where C.Element == Float64 {
+	let arr = Array(coefficients)
+	return PolynomialShaper.Kr(source: source, coefficients: JustSignal(arr), coeffChannelCount: 1, maxDegree: max(1, arr.count), isChebyshev: true) { (0, $0) }
 }
-public func harmonics(_ source: Stream, coefficients: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
-	harmonics(source, coefficients: coefficients.repeat(count: source.count))
-}
-public func harmonics(_ source: Stream, coefficients: some Sequence<some Sequence<Float64>>) -> some Stream {
-	harmonics(source, coefficients: coefficients.map(Array.init).prefix(count: source.count))
-}
-public func harmonics(_ source: Stream, coefficients: some Sequence<Float64>) -> some Stream {
-	harmonics(source, coefficients: `repeat`(Array(coefficients), count: source.count))
-}
+
 @_disfavoredOverload
-public func harmonics(_ stream: Stream, coefficients: Float64...) -> some Stream {
-	harmonics(stream, coefficients: coefficients)
+public func harmonics<S: Stream>(_ source: S, coefficients: Float64...) -> PolynomialShaper.Kr<S, JustSignal<[Float64]>> {
+	harmonics(source, coefficients: coefficients)
 }

@@ -1,72 +1,97 @@
 //
 //  Generator+Special.swift
-//  MUTE
+//  MUTE.DSP — Built-In Symbolic Time, Sample-Rate, Channel-Index & Silence Generators (`He`)
 //
-//  Created by Kota on 7/10/R7.
-//
-import typealias Accelerate.vDSP
-@usableFromInline
-enum Special {
-	case Nil(Int)
-	case Nch(Int)
-	case ElapsedSample
-	case ElapsedSecond
-	case FrameIndex
-	case SampleRate
-}
-extension Special: Stream {
-	@inlinable
-	var count: Int {
-		switch self {
-		case.Nil(let count), .Nch(let count):
-			count
-		case.ElapsedSample, .ElapsedSecond, .FrameIndex, .SampleRate:
-			1
-		}
+
+import Foundation
+
+public enum Special {
+	public enum Kind: Equatable, Sendable {
+		case silence(Int)
+		case channelIndex(Int)
+		case elapsedSample
+		case elapsedSecond
+		case frameIndex
+		case sampleRate
 	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		switch self {
-		case.Nil(let count):
-			{
-				for var target in fold(start: $2, count: $1, stream: count, period: $3) {
-					vDSP.clear(&target)
-				}
-			}
-		case.Nch(let count):
-			{
-				for (offset, var target) in fold(start: $2, count: $1, stream: count, period: $3).enumerated() {
-					vDSP.fill(&target, with: .init(offset))
-				}
-			}
-		case.ElapsedSample:
-			{ moment, length, target, ignore in
-				var result = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: .init(moment.value), increment: 1, result: &result)
-			}
-		case.ElapsedSecond:
-			{ moment, length, target, ignore in
-				var result = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: moment.seconds, increment: interval.seconds, result: &result)
-			}
-		case.FrameIndex:
-			{ moment, length, target, ignore in
-				var result = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: 0, increment: 1, result: &result)
-			}
-		case.SampleRate:
-			{ moment, length, target, ignore in
-				var result = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.fill(&result, with: .init(interval.timescale) / .init(interval.value))
+
+	public struct He<Element: DSPScalar>: Stream, _GraphRewrite, Sendable {
+		public let kind: Kind
+
+		@inlinable
+		public init(kind: Kind) {
+			self.kind = kind
+		}
+
+		@inlinable
+		public var count: Int {
+			switch kind {
+			case .silence(let c), .channelIndex(let c):
+				return c
+			case .elapsedSample, .elapsedSecond, .frameIndex, .sampleRate:
+				return 1
 			}
 		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let chCount = count
+			guard chCount > 0 else { throw DSPError.invalidChannelCount(chCount) }
+			let k = kind
+			let invSR = Element(1.0 / sampleRate)
+			let srVal = Element(sampleRate)
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				switch k {
+				case .silence:
+					out.clear(frames: n)
+				case .channelIndex(let c):
+					for ch in 0..<c {
+						Element.fill(Element(Float64(ch)), into: out.channelPointer(ch), count: n)
+					}
+				case .elapsedSample:
+					Element.ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, into: out.channelPointer(0), count: n)
+				case .elapsedSecond:
+					let t0 = Element(Float64(ctx.sampleTime) / sampleRate)
+					Element.ramp(initial: t0, increment: invSR, into: out.channelPointer(0), count: n)
+				case .frameIndex:
+					Element.ramp(initial: .zero, increment: 1, into: out.channelPointer(0), count: n)
+				case .sampleRate:
+					Element.fill(srVal, into: out.channelPointer(0), count: n)
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
 }
-public let t: some Stream = Special.ElapsedSecond
-public let fs: some Stream = Special.SampleRate
-public func N(count: Int) -> some Stream {
-	Special.Nch(count)
+
+public let t: Special.He<Float64> = Special.He(kind: .elapsedSecond)
+public let fs: Special.He<Float64> = Special.He(kind: .sampleRate)
+
+@inlinable
+public func elapsedSeconds<Element: DSPScalar>(_ type: Element.Type = Float64.self) -> Special.He<Element> {
+	Special.He<Element>(kind: .elapsedSecond)
 }
-public func φ(count: Int) -> some Stream {
-	Special.Nil(count)
+
+@inlinable
+public func N<Element: DSPScalar>(_ type: Element.Type = Float64.self, count: Int) -> Special.He<Element> {
+	Special.He<Element>(kind: .channelIndex(count))
+}
+
+@inlinable
+public func N(count: Int) -> Special.He<Float64> {
+	Special.He<Float64>(kind: .channelIndex(count))
+}
+
+@inlinable
+public func φ<Element: DSPScalar>(_ type: Element.Type = Float64.self, count: Int) -> Special.He<Element> {
+	Special.He<Element>(kind: .silence(count))
+}
+
+@inlinable
+public func φ(count: Int) -> Special.He<Float64> {
+	Special.He<Float64>(kind: .silence(count))
 }

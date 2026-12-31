@@ -1,58 +1,106 @@
 //
 //  Waveshape+Slerp.swift
-//  MUTE
+//  MUTE.DSP — Quaternion Spherical Linear Interpolation (`Slerp.Kr`)
 //
-//  Created by Kota on 9/2/R7.
-//
-import typealias Numerics.Quaternion256
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import func KSP.slerp_shortest
-import func KSP.slerp_longest
-@usableFromInline
-enum Slerp {
-	@usableFromInline
-	struct Kr<S: Signal<Quaternion256>, T: Signal<Quaternion256>> {
-		@usableFromInline let s: S
-		@usableFromInline let t: T
-		@usableFromInline let phasor: Stream
-	}
-}
+
 import Darwin
-extension Slerp.Kr: Stream {
-	@inlinable
-	var count: Int {
-		4
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try phasor(interval: interval, capacity: capacity, instance: &instance)
-		let q₀ = Mutex<Quaternion256>(0)
-		let q₁ = Mutex<Quaternion256>(0)
-        let cancel = (
-            s.sink { s in
-                q₀.withLock {
-                    $0 = s
-                }
-            },
-            t.sink { t in
-                q₁.withLock {
-                    $0 = t
-                }
-            }
-        )
-        return { [cancel] in
-			kernel($0, $1, $2, $3)
-            slerp_longest(q₀.withLock(\.self), q₁.withLock(\.self),
-						   $2,
-						   $2, $3,
-						   $1)
+import Foundation
+import Numerics
+import Signal
+import simd
+
+public enum Slerp {
+	public struct Kr<Source: Stream, SSig: Signal, TSig: Signal>: Stream, _GraphRewrite
+	where SSig.Element == Quaternion256, TSig.Element == Quaternion256 {
+		public typealias Element = Source.Element
+		public let phasor: Source
+		public let s: SSig
+		public let t: TSig
+
+		public init(phasor: Source, s: SSig, t: TSig) {
+			self.phasor = phasor
+			self.s = s
+			self.t = t
+		}
+
+		@inlinable
+		public var count: Int { 4 }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let pk = try phasor(sampleRate: sampleRate, capacity: capacity)
+			guard pk.count == 1 else {
+				throw DSPError.incompatibleChannelBroadcast(lhs: pk.count, rhs: 1)
+			}
+			let box = TripleBufferMailbox<SIMD4<Float64>>(count: 2, repeating: SIMD4<Float64>(0, 0, 0, 1))
+			let bag = SubscriptionBag()
+			bag.insert(s.subscribe { [box] q in box.writeElement(at: 0, value: q.vector) })
+			bag.insert(t.subscribe { [box] q in box.writeElement(at: 1, value: q.vector) })
+			let phBytes = align64(capacity * MemoryLayout<Element>.stride)
+
+			return Kernel(
+				count: 4,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: phBytes + pk.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let phBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
+				pk.render(ctx.advancingWorkspace(by: phBytes), phBuf)
+				let ph = UnsafePointer(phBuf.channelPointer(0))
+
+				withExtendedLifetime(bag) {
+					let qPtr = box.readPointer()
+					let q0 = simd_normalize(qPtr[0])
+					var q1 = simd_normalize(qPtr[1])
+					var d = simd_dot(q0, q1)
+					if d < 0 {
+						q1 = -q1
+						d = -d
+					}
+					let c0 = out.channelPointer(0)
+					let c1 = out.channelPointer(1)
+					let c2 = out.channelPointer(2)
+					let c3 = out.channelPointer(3)
+					let useLinear = d > 0.9995
+					let theta0 = useLinear ? 0.0 : Darwin.acos(min(1.0, d))
+					let invSin0 = useLinear ? 1.0 : (1.0 / Darwin.sin(theta0))
+
+					for i in 0..<n {
+						let u = ph[i].float64Value
+						let v: SIMD4<Float64>
+						if useLinear {
+							v = simd_normalize(q0 + u * (q1 - q0))
+						} else {
+							let s0 = Darwin.sin((1.0 - u) * theta0) * invSin0
+							let s1 = Darwin.sin(u * theta0) * invSin0
+							v = s0 * q0 + s1 * q1
+						}
+						c0[i] = Element(v.x)
+						c1[i] = Element(v.y)
+						c2[i] = Element(v.z)
+						c3[i] = Element(v.w)
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(phasor, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), s: s, t: t)
 		}
 	}
 }
-public func slerp(phasor: Stream, s: some Signal<Quaternion256>, t: some Signal<Quaternion256>) -> some Stream {
-	Slerp.Kr(s: s, t: t, phasor: phasor)
+
+public func slerp<S: Stream, SSig: Signal, TSig: Signal>(phasor: S, s: SSig, t: TSig) -> Slerp.Kr<S, SSig, TSig>
+where SSig.Element == Quaternion256, TSig.Element == Quaternion256 {
+	Slerp.Kr(phasor: phasor, s: s, t: t)
 }
-public func slerp(phasor: Stream, s: Quaternion256, t: Quaternion256) -> some Stream {
-    Slerp.Kr(s: JustSignal(s), t: JustSignal(t), phasor: phasor)
+
+public func slerp<S: Stream>(phasor: S, s: Quaternion256, t: Quaternion256) -> Slerp.Kr<S, JustSignal<Quaternion256>, JustSignal<Quaternion256>> {
+	Slerp.Kr(phasor: phasor, s: JustSignal(s), t: JustSignal(t))
 }

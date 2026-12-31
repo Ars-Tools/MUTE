@@ -1,211 +1,79 @@
 //
 //  Basic+Comparison.swift
-//  MUTE
+//  MUTE.DSP — Sample-by-Sample Comparison Operators (`>`, `<`, `>=`, `<=`) -> `0` or `1`
 //
-//  Created by Kota on 7/11/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import func Layout.zip
-import func KSP.comparison_eq
-import func KSP.comparison_ne
-import func KSP.comparison_gt
-import func KSP.comparison_lt
-import func KSP.comparison_ge
-import func KSP.comparison_le
-// MARK: EQ
-// MARK: NE
-// MARK: GT
-@usableFromInline
-enum GT {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Signal
-		@inlinable
-		var initial: Float64 { 0 }
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Double>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for offset in 0..<stream {
-				comparison_gt(x.advanced(by: offset * ldx), 1,
-							  y, 0,
-							  z.advanced(by: offset * ldz), 1,
-							  length)
-			}
-		}
+
+import Foundation
+import Signal
+
+public enum GTOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] > rhs[i] ? 1 : .zero }
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.Raw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for (x, y, z) in zip(stride(from: 0, to: stream * ldx, by: ldx).lazy.map(x.advanced(by:)),
-								 stride(from: 0, to: stream * ldy, by: ldy).lazy.map(y.advanced(by:)),
-								 stride(from: 0, to: stream * ldz, by: ldz).lazy.map(z.advanced(by:))) {
-				comparison_gt(x, 1, y, 1, z, 1, length)
-			}
-		}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] > rhs ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs > rhs[i] ? 1 : .zero }
 	}
 }
-public func>(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	GT.Kr(lhs: lhs, rhs: rhs)
-}
-public func>(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs > rhs.repeat(count: lhs.count)
-}
-public func>(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs > rhs.prefix(count: lhs.count)
-}
-public func>(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs > `repeat`(rhs, count: lhs.count)
-}
-public func>(lhs: Stream, rhs: Stream) -> some Stream {
-	GT.Ar(lhs: lhs, rhs: rhs)
-}
-// MARK: LT
-@usableFromInline
-enum LT {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Signal
-		@inlinable
-		var initial: Float64 { 0 }
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Double>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for offset in 0..<stream {
-				comparison_lt(x.advanced(by: offset * ldx), 1,
-							  y, 0,
-							  z.advanced(by: offset * ldz), 1,
-							  length)
-			}
-		}
+
+public enum LTOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] < rhs[i] ? 1 : .zero }
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.Raw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for (x, y, z) in zip(stride(from: 0, to: stream * ldx, by: ldx).lazy.map(x.advanced(by:)),
-								 stride(from: 0, to: stream * ldy, by: ldy).lazy.map(y.advanced(by:)),
-								 stride(from: 0, to: stream * ldz, by: ldz).lazy.map(z.advanced(by:))) {
-				comparison_lt(x, 1, y, 1, z, 1, length)
-			}
-		}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] < rhs ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs < rhs[i] ? 1 : .zero }
 	}
 }
-public func<(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	LT.Kr(lhs: lhs, rhs: rhs)
-}
-public func<(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs < rhs.repeat(count: lhs.count)
-}
-public func<(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs < rhs.prefix(count: lhs.count)
-}
-public func<(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs < `repeat`(rhs, count: lhs.count)
-}
-public func<(lhs: Stream, rhs: Stream) -> some Stream {
-	LT.Ar(lhs: lhs, rhs: rhs)
-}
-// MARK: GE
-@usableFromInline
-enum GE {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Signal
-		@inlinable
-		var initial: Float64 {
-			0
-		}
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Double>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for offset in 0..<stream {
-				comparison_ge(x.advanced(by: offset * ldx), 1,
-							  y, 0,
-							  z.advanced(by: offset * ldz), 1,
-							  length)
-			}
-		}
+
+public enum GEOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] >= rhs[i] ? 1 : .zero }
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.Raw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for (x, y, z) in zip(stride(from: 0, to: stream * ldx, by: ldx).lazy.map(x.advanced(by:)),
-								 stride(from: 0, to: stream * ldy, by: ldy).lazy.map(y.advanced(by:)),
-								 stride(from: 0, to: stream * ldz, by: ldz).lazy.map(z.advanced(by:))) {
-				comparison_ge(x, 1, y, 1, z, 1, length)
-			}
-		}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] >= rhs ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs >= rhs[i] ? 1 : .zero }
 	}
 }
-public func>=(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	GE.Kr(lhs: lhs, rhs: rhs)
-}
-public func>=(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs >= rhs.repeat(count: lhs.count)
-}
-public func>=(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs >= rhs.prefix(count: lhs.count)
-}
-public func>=(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs >= `repeat`(rhs, count: lhs.count)
-}
-public func>=(lhs: Stream, rhs: Stream) -> some Stream {
-	GE.Ar(lhs: lhs, rhs: rhs)
-}
-// MARK: LE
-@usableFromInline
-enum LE {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSRaw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Signal
-		@inlinable
-		var initial: Float64 { 0 }
-		@inlinable
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Double>, incy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for offset in 0..<stream {
-				comparison_le(x.advanced(by: offset * ldx), 1,
-							  y, 0,
-							  z.advanced(by: offset * ldz), 1,
-							  length)
-			}
-		}
+
+public enum LEOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { .zero }
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] <= rhs[i] ? 1 : .zero }
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.Raw {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafePointer<Float64>, ldy: Int, z: UnsafeMutablePointer<Float64>, ldz: Int, stream: Int, length: Int) {
-			for (x, y, z) in zip(stride(from: 0, to: stream * ldx, by: ldx).lazy.map(x.advanced(by:)),
-								 stride(from: 0, to: stream * ldy, by: ldy).lazy.map(y.advanced(by:)),
-								 stride(from: 0, to: stream * ldz, by: ldz).lazy.map(z.advanced(by:))) {
-				comparison_le(x, 1, y, 1, z, 1, length)
-			}
-		}
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs[i] <= rhs ? 1 : .zero }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = lhs <= rhs[i] ? 1 : .zero }
 	}
 }
-public func<=(lhs: Stream, rhs: some Signal<(Int, Float64)>) -> some Stream {
-	LE.Kr(lhs: lhs, rhs: rhs)
-}
-public func<=(lhs: Stream, rhs: some Signal<Float64>) -> some Stream {
-	lhs <= rhs.repeat(count: lhs.count)
-}
-public func<=(lhs: Stream, rhs: some Sequence<Float64>) -> some Stream {
-	lhs <= rhs.prefix(count: lhs.count)
-}
-public func<=(lhs: Stream, rhs: Float64) -> some Stream {
-	lhs <= `repeat`(rhs, count: lhs.count)
-}
-public func<=(lhs: Stream, rhs: Stream) -> some Stream {
-	LE.Ar(lhs: lhs, rhs: rhs)
-}
+
+@inlinable public func > <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<GTOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func > <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<GTOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false) }
+@inlinable public func > <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<GTOp<S.Element>, S, Sig> where Sig.Element == S.Element { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) } }
+@inlinable public func > <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<GTOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 } }
+
+@inlinable public func < <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<LTOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func < <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<LTOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false) }
+@inlinable public func < <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<LTOp<S.Element>, S, Sig> where Sig.Element == S.Element { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) } }
+@inlinable public func < <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<LTOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 } }
+
+@inlinable public func >= <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<GEOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func >= <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<GEOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false) }
+@inlinable public func >= <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<GEOp<S.Element>, S, Sig> where Sig.Element == S.Element { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) } }
+@inlinable public func >= <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<GEOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 } }
+
+@inlinable public func <= <L: Stream, R: Stream>(lhs: L, rhs: R) -> BinaryOp.Ar<LEOp<L.Element>, L, R> where L.Element == R.Element { BinaryOp.Ar(lhs: lhs, rhs: rhs) }
+@inlinable public func <= <S: Stream>(lhs: S, rhs: S.Element) -> BinaryOp.ScalarHe<LEOp<S.Element>, S> { BinaryOp.ScalarHe(stream: lhs, scalar: rhs, scalarIsLHS: false) }
+@inlinable public func <= <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<LEOp<S.Element>, S, Sig> where Sig.Element == S.Element { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: 1, scalarIsLHS: false) { (0, $0) } }
+@inlinable public func <= <S: Stream, Sig: Signal>(lhs: S, rhs: Sig) -> BinaryOp.Kr<LEOp<S.Element>, S, Sig> where Sig.Element == (Int, S.Element) { BinaryOp.Kr(stream: lhs, control: rhs, controlCount: lhs.count, scalarIsLHS: false) { $0 } }

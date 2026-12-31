@@ -1,83 +1,115 @@
 //
 //  Edge+Hold.swift
-//  MUTE
+//  MUTE.DSP — Sample-and-Hold Gate (`Edge.Hold.Ar`) & Cross-Domain Edge Detectors (`Rise.Xe` / `Fall.Xe`)
 //
-//  Created by Kota on 7/11/R7.
-//
-import typealias Synchronization.Mutex
-import func Layout.broadcast
-import func KSP.edge_hold
-import typealias Auxiliary.Autorelease
-@usableFromInline
-enum Edge {
+
+import CoreMedia
+@preconcurrency import Dispatch
+import Foundation
+import Signal
+
+public enum Edge {
 	@usableFromInline
-	enum Hold {
+	final class HoldState<Element: DSPScalar>: @unchecked Sendable {
+		@usableFromInline let held: UnsafeMutablePointer<Element>
+		@usableFromInline let count: Int
+
 		@usableFromInline
-		struct Ar {
-			@usableFromInline let signal: Stream
-			@usableFromInline let source: Stream
+		init(count: Int) {
+			self.count = count
+			let ptr = UnsafeMutablePointer<Element>.allocate(capacity: max(1, count))
+			ptr.initialize(repeating: .zero, count: max(1, count))
+			self.held = ptr
+		}
+
+		deinit {
+			held.deallocate()
+		}
+
+		@inlinable
+		func reset() {
+			Element.clear(held, count: count)
+		}
+	}
+
+	public enum Hold {
+		public struct Ar<GateStream: Stream, SourceStream: Stream>: Stream, _GraphRewrite
+		where GateStream.Element == SourceStream.Element {
+			public typealias Element = SourceStream.Element
+			public let signal: GateStream
+			public let source: SourceStream
+
+			public init(signal: GateStream, source: SourceStream) {
+				self.signal = signal
+				self.source = source
+			}
+
+			@inlinable
+			public var count: Int { previewBroadcastCount(source.count, signal.count) }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let xk = try source(sampleRate: sampleRate, capacity: capacity)
+				let gk = try signal(sampleRate: sampleRate, capacity: capacity)
+				let xc = xk.count
+				let gc = gk.count
+				let outCh = try strictBroadcast(lhs: xc, rhs: gc)
+
+				let xBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+				let gBytes = align64(gc * capacity * MemoryLayout<Element>.stride)
+				let totalScratch = xBytes + gBytes
+				let childWS = max(xk.workspaceByteCount, gk.workspaceByteCount)
+				let state = HoldState<Element>(count: outCh)
+
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + childWS
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) {
+						state.reset()
+					}
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+					let gBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: gc, frameCount: n, stride: n)
+					xk.render(subCtx, xBuf)
+					gk.render(subCtx, gBuf)
+					for ch in 0..<outCh {
+						let xp = UnsafePointer(xBuf.channelPointer(xc == 1 ? 0 : ch))
+						let gp = UnsafePointer(gBuf.channelPointer(gc == 1 ? 0 : ch))
+						let dst = out.channelPointer(ch)
+						var h = state.held[ch]
+						for i in 0..<n {
+							if gp[i] > .zero {
+								h = xp[i]
+							}
+							dst[i] = h
+						}
+						state.held[ch] = h
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(signal, into: &anchors)
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(
+					signal: _weakenStreamBackEdges(signal, targeting: ids),
+					source: _weakenStreamBackEdges(source, targeting: ids)
+				)
+			}
 		}
 	}
 }
-extension Edge.Hold.Ar: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: source.count, y: signal.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xc = source.count
-		let yc = signal.count
-		let xk = try source(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try signal(interval: interval, capacity: capacity, instance: &instance)
-		switch broadcast(x: xc, y: yc) {
-		case xc:
-			let status = Autorelease.Memory(repeating: .zero as Float64, count: xc)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let ym = $0.baseAddress else { return }
-					xk(moment, length, result, stride)
-					yk(moment, length, ym, length)
-					edge_hold(result, stride,
-							  ym, broadcast(target: xc, source: yc, stride: length),
-							  result, stride,
-							  status.start.assumingMemoryBound(to: Float64.self),
-							  xc, length)
-				}
-			}
-		case yc:
-			let status = Autorelease.Memory(repeating: .zero as Float64, count: yc)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let xm = $0.baseAddress else { return }
-					xk(moment, length, xm, length)
-					yk(moment, length, result, stride)
-					edge_hold(xm, broadcast(target: yc, source: xc, stride: length),
-							  result, stride,
-							  result, stride,
-							  status.start.assumingMemoryBound(to: Float64.self),
-							  yc, length)
-				}
-			}
-		case let zc:
-			assertionFailure("supposed not to be reached here")
-			let status = Autorelease.Memory(repeating: .zero as Float64, count: zc)
-			return { moment, length, result, stride in
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: ( xc + yc ) * length) {
-					guard let xm = $0.baseAddress else { return }
-					let ym = xm.advanced(by: xc * length)
-					xk(moment, length, xm, length)
-					yk(moment, length, ym, length)
-					edge_hold(xm, broadcast(target: zc, source: xc, stride: length),
-							  ym, broadcast(target: zc, source: yc, stride: length),
-							  result, stride,
-							  status.start.assumingMemoryBound(to: Float64.self),
-							  zc, length)
-				}
-			}
-		}
-	}
-}
-public func edge(gate signal: Stream, hold: Stream) -> some Stream {
-	Edge.Hold.Ar(signal: signal, source: hold)
+
+@inlinable
+public func edge<G: Stream, S: Stream>(gate signal: G, hold source: S) -> Edge.Hold.Ar<G, S>
+where G.Element == S.Element {
+	Edge.Hold.Ar(signal: signal, source: source)
 }

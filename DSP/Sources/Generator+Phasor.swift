@@ -1,148 +1,208 @@
 //
 //  Generator+Phasor.swift
-//  MUTE
+//  MUTE.DSP — Phase-Continuous Sawtooth / Phasor `[0, 1)` Generator (`He`, `Kr`, `Ar`)
 //
-//  Created by Kota on 7/10/R7.
-//
-import func simd.fma
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Accelerate.vDSP
-import typealias Auxiliary.Autorelease
-@usableFromInline
-enum Phasor {
+
+import Darwin
+import Foundation
+import Signal
+import simd
+
+public enum Phasor {
 	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Frequency)>> {
-		@usableFromInline let freqs: Signal
+	final class PhaseAccumulator: @unchecked Sendable {
+		@usableFromInline let phases: UnsafeMutablePointer<Float64>
 		@usableFromInline let count: Int
-	}
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let freqs: Stream
-	}
-}
-extension Phasor.Kr: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		switch count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Float64>(.zero)
-			let cancel = freqs.sink {
-				switch $0 {
-				case 0:
-					factor.store($1.increment(for: interval), ordering: .releasing)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { moment, length, target, stride in
-				let source = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				var result = UnsafeMutableBufferPointer(start: target, count: length)
-				vDSP.formRamp(withInitialValue: .init(moment.samples(for: interval)), increment: 1, result: &result)
-				vDSP.multiply(source, result, result: &result)
-				vDSP.trunc(result, result: &result)
-				vDSP.add(1, result, result: &result)
-				vDSP.trunc(result, result: &result)
-			}
-		default:
-			let factor = Mutex<Array<Float64>>(.init(repeating: .zero, count: count))
-			let cancel = freqs.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value.increment(for: interval)
-					default:
-						assertionFailure("out of range")
-					}
-				}
-			}
-			return {
-				let source = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				var phasor = UnsafeMutableBufferPointer(start: $2, count: $1)
-				vDSP.formRamp(withInitialValue: .init($0.samples(for: interval)), increment: 1, result: &phasor)
-				for (offset, factor) in source.enumerated().reversed() {
-					var result = UnsafeMutableBufferPointer(start: $2.advanced(by: offset * $3), count: $1)
-					vDSP.multiply(factor, phasor, result: &result)
-					vDSP.trunc(result, result: &result)
-					vDSP.add(1, result, result: &result)
-					vDSP.trunc(result, result: &result)
-				}
-			}
+
+		@usableFromInline
+		init(count: Int) {
+			self.count = count
+			let ptr = UnsafeMutablePointer<Float64>.allocate(capacity: max(1, count))
+			ptr.initialize(repeating: 0.0, count: max(1, count))
+			self.phases = ptr
+		}
+
+		deinit {
+			phases.deallocate()
+		}
+
+		@inlinable
+		func reset() {
+			for i in 0..<count { phases[i] = 0.0 }
 		}
 	}
-}
-extension Phasor.Ar: Stream {
-	@inlinable
-	var count: Int {
-		freqs.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try freqs(interval: interval, capacity: capacity, instance: &instance)
-		let factor = interval.seconds
-		switch freqs.count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let latest = Atomic<Float64>(.zero)
-			return { moment, length, target, stride in
-				kernel(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-					var memory = $0
-					var result = UnsafeMutableBufferPointer(start: target, count: length)
-					vDSP.multiply(factor, result, result: &memory)
-					let head = (memory.first ?? .zero).truncatingRemainder(dividingBy: 1)
-					let tail = (memory.last ?? .zero).truncatingRemainder(dividingBy: 1)
-					vDSP.integrate(memory, using: .trapezoidal, result: &result)
-					vDSP.trunc(result, result: &result)
-					vDSP.add(fma(0.5, head, latest.load(ordering: .acquiring)).advanced(by: 1), result, result: &result)
-					vDSP.trunc(result, result: &result)
-					latest.store(fma(0.5, tail, result.last ?? .zero), ordering: .releasing)
-				}
+
+	/// Control-rate `MUCE.Signal`-driven `[0, 1)` phasor (`Kr`) with lock-free `KrChannelBinding`
+	/// and C0 phase-continuous accumulation across live frequency updates.
+	public struct Kr<Element: DSPScalar, Sig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let freqs: Sig
+		public let count: Int
+		public let extract: @Sendable (Sig.Element, Float64) -> (Int, Float64)
+
+		public init(
+			freqs: Sig,
+			count: Int,
+			extract: @escaping @Sendable (Sig.Element, Float64) -> (Int, Float64)
+		) {
+			self.freqs = freqs
+			self.count = count
+			self.extract = extract
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let chCount = count
+			let ext = extract
+			let binding = KrChannelBinding<Float64>(signal: freqs, channelCount: chCount, initial: 0.0) { raw in
+				ext(raw, sampleRate)
 			}
-		case let stream: assert(2<=stream)
-			let latest = Autorelease.Memory(repeating: .zero as Float64, count: stream)
-			return { moment, length, target, stride in
-				kernel(moment, length, target, stride)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-					for offset in 0..<stream {
-						let weight = latest.start.assumingMemoryBound(to: Float64.self).advanced(by: offset)
-						var result = UnsafeMutableBufferPointer(start: target.advanced(by: offset * stride), count: length)
-						vDSP.multiply(factor, result, result: &$0[$0.startIndex..<$0.endIndex])
-						let head = ($0.first ?? .zero).truncatingRemainder(dividingBy: 1).advanced(by: 1)
-						let tail = ($0.last ?? .zero).truncatingRemainder(dividingBy: 1).advanced(by: 1)
-						vDSP.integrate($0, using: .trapezoidal, result: &result)
-						vDSP.trunc(result, result: &result)
-						vDSP.add(fma(0.5, head, weight.pointee), result, result: &result)
-						vDSP.trunc(result, result: &result)
-						weight.pointee = fma(0.5, tail, result.last ?? .zero)
+			let state = PhaseAccumulator(count: chCount)
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					state.reset()
+				}
+				let n = ctx.frameCount
+				binding.withValues { incs, incStride in
+					for ch in 0..<chCount {
+						let dt = incs[ch * incStride]
+						var ph = state.phases[ch]
+						let dst = out.channelPointer(ch)
+						for i in 0..<n {
+							var w = ph - ph.rounded(.down)
+							if w < 0 { w += 1.0 }
+							dst[i] = Element(w)
+							ph += dt
+						}
+						ph -= ph.rounded(.down)
+						state.phases[ch] = ph
 					}
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
+	}
+
+	/// Audio-rate `Stream`-modulated `[0, 1)` phasor (`Ar`) integrating instantaneous Hz frequency.
+	public struct Ar<FreqStream: Stream>: Stream, _GraphRewrite {
+		public typealias Element = FreqStream.Element
+		public let freqs: FreqStream
+
+		public init(freqs: FreqStream) {
+			self.freqs = freqs
+		}
+
+		@inlinable
+		public var count: Int { freqs.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let fk = try freqs(sampleRate: sampleRate, capacity: capacity)
+			let chCount = fk.count
+			let invSR = 1.0 / sampleRate
+			let state = PhaseAccumulator(count: chCount)
+
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: fk.workspaceByteCount
+			) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					state.reset()
+				}
+				fk.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					var ph = state.phases[ch]
+					for i in 0..<n {
+						let f = p[i].float64Value
+						var w = ph - ph.rounded(.down)
+						if w < 0 { w += 1.0 }
+						p[i] = Element(w)
+						ph += f * invSR
+					}
+					ph -= ph.rounded(.down)
+					state.phases[ch] = ph
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(freqs, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(freqs: _weakenStreamBackEdges(freqs, targeting: ids))
+		}
 	}
 }
-public func phasor(freqs: some Signal<(Int, Frequency)>, count: Int) -> some Stream {
-	Phasor.Kr(freqs: freqs, count: count)
+
+public func phasor<Element: DSPScalar, Sig: Signal, F: Frequency>(
+	_ type: Element.Type = Float64.self,
+	freqs: Sig,
+	count: Int
+) -> Phasor.Kr<Element, Sig> where Sig.Element == (Int, F) {
+	Phasor.Kr(freqs: freqs, count: count) { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) }
 }
-public func phasor(freqs: some Signal<Frequency>) -> some Stream {
-	phasor(freqs: freqs.map{(0, $0)}, count: 1)
+
+public func phasor<Sig: Signal>(
+	freqs: Sig,
+	count: Int
+) -> Phasor.Kr<Float64, Sig> where Sig.Element == (Int, any Frequency) {
+	Phasor.Kr(freqs: freqs, count: count) { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) }
 }
-public func phasor(freqs: some AsyncSequence<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {
-	phasor(freqs: freqs.signal, count: count)
+
+public func phasor<Element: DSPScalar, Sig: Signal, F: Frequency>(
+	_ type: Element.Type = Float64.self,
+	freqs: Sig
+) -> Phasor.Kr<Element, Sig> where Sig.Element == F {
+	Phasor.Kr(freqs: freqs, count: 1) { raw, sr in (0, raw.increment(sampleRate: sr)) }
 }
-public func phasor(freqs: some AsyncSequence<Frequency, Never> & Sendable) -> some Stream {
-	phasor(freqs: freqs.signal)
+
+public func phasor<Sig: Signal>(
+	freqs: Sig
+) -> Phasor.Kr<Float64, Sig> where Sig.Element == any Frequency {
+	Phasor.Kr(freqs: freqs, count: 1) { raw, sr in (0, raw.increment(sampleRate: sr)) }
 }
-public func phasor(freqs: some Collection<Frequency>) -> some Stream {
-	phasor(freqs: freqs.prefix(count: freqs.count), count: freqs.count)
+
+public func phasor<Seq: AsyncSequence & Sendable, F: Frequency>(
+	freqs: Seq,
+	count: Int
+) -> Phasor.Kr<Float64, AsyncSequenceSignal<Seq>> where Seq.Element == (Int, F), Seq.Failure == Never {
+	phasor(Float64.self, freqs: freqs.signal, count: count)
 }
+
+public func phasor<Seq: AsyncSequence & Sendable, F: Frequency>(
+	freqs: Seq
+) -> Phasor.Kr<Float64, AsyncSequenceSignal<Seq>> where Seq.Element == F, Seq.Failure == Never {
+	phasor(Float64.self, freqs: freqs.signal)
+}
+
+public func phasor<Element: DSPScalar, C: Collection>(
+	_ type: Element.Type = Float64.self,
+	freqs: C
+) -> Phasor.Kr<Element, SequenceSignal<Array<(Int, C.Element)>>> where C.Element: Frequency {
+	Phasor.Kr(freqs: freqs.indexedSignal(), count: freqs.count) { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) }
+}
+
+public func phasor(freqs: [any Frequency]) -> Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>> {
+	Phasor.Kr(freqs: freqs.indexedSignal(), count: freqs.count) { raw, sr in (raw.0, raw.1.increment(sampleRate: sr)) }
+}
+
 @_disfavoredOverload
-public func phasor(freqs: Frequency...) -> some Stream {
+public func phasor(freqs: (any Frequency)...) -> Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>> {
 	phasor(freqs: freqs)
 }
-public func phasor(freqs: Stream) -> some Stream {
+
+public func phasor<Element: DSPScalar>(_ type: Element.Type, freqs: Float64...) -> Phasor.Kr<Element, SequenceSignal<Array<(Int, Float64)>>> {
+	phasor(type, freqs: freqs)
+}
+
+public func phasor<S: Stream>(freqs: S) -> Phasor.Ar<S> {
 	Phasor.Ar(freqs: freqs)
 }

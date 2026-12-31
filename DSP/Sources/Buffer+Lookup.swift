@@ -1,131 +1,364 @@
 //
 //  Buffer+Lookup.swift
-//  MUTE
+//  MUTE.DSP — Delay (`[delay:]`), Elapsed Time (`[elapse]`), and Normalized Phase (`(phasor:)`) Lookups
 //
-//  Created by Kota on 7/15/R7.
-//
-import func Layout.broadcast
-import func Layout.zip
-import func KSP.periodic_lookup_with_static
-import func Accelerate.vDSP_vsmulD
-import typealias Accelerate.vDSP
+
+import Foundation
+
+// MARK: - `Buffer` & `Buffer.Static` Conformance to `BufferReadable`
+
+extension Buffer: BufferReadable {
+	public typealias Sample = Float64
+	@inlinable public var streamCount: Int { stream }
+
+	public func _compileRingReader(
+		sampleRate: Float64,
+		capacity: Int
+	) throws -> (
+		count: Int,
+		ring: SharedRingStorage<Float64>,
+		prepare: @Sendable (RenderContext<Float64>) -> Void
+	) {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		guard stream > 0 else { throw DSPError.invalidChannelCount(stream) }
+		let ring = try SharedRingStorage<Float64>(channelCount: stream, period: Swift.max(1, period), backing: .heap)
+		Float64.copy(from: UnsafePointer(start), to: ring.base, count: stream * period)
+		return (stream, ring, { _ in })
+	}
+}
+
+extension Buffer.Static: BufferReadable {
+	public typealias Sample = Element
+	@inlinable public var streamCount: Int { count }
+
+	public func _compileRingReader(
+		sampleRate: Float64,
+		capacity: Int
+	) throws -> (
+		count: Int,
+		ring: SharedRingStorage<Element>,
+		prepare: @Sendable (RenderContext<Element>) -> Void
+	) {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+		return (count, storage, { _ in })
+	}
+}
+
+@inlinable
+func _collectReadableAnchors<R: BufferReadable>(_ source: R, into anchors: inout [any _GraphAnchorNode]) {
+	if let rw = source as? any _GraphRewrite {
+		rw._collectAnchors(into: &anchors)
+	}
+}
+
+@inlinable
+func _weakenReadableBackEdges<R: BufferReadable>(_ source: R, targeting ids: Set<ObjectIdentifier>) -> R {
+	if ids.isEmpty { return source }
+	if let rw = source as? any _GraphRewrite {
+		return (rw._weakeningBackEdges(targeting: ids) as! R)
+	}
+	return source
+}
+
+// MARK: - Immutable Lookup AST Structs (`Ne` / `Ar` + `_GraphRewrite`)
+
 extension Buffer {
-    @usableFromInline
-    struct Cursor: Sendable {
-        @usableFromInline let source: Buffer.Object
-        @usableFromInline let phasor: Stream
-    }
-    @usableFromInline
-    struct Elapse: Sendable {
-        @usableFromInline let source: Buffer.Object
-        @usableFromInline let elapse: Stream
-    }
+	/// Fixed-duration circular delay read (`buf[delay: 0.1]` or `buf[delay: 64 as Samples]`).
+	public struct FixedDelay<Source: BufferReadable, Lag: Duration>: Stream, _GraphRewrite {
+		public typealias Element = Source.Sample
+		public let source: Source
+		public let delay: Lag
+
+		public init(source: Source, delay: Lag) {
+			self.source = source
+			self.delay = delay
+		}
+
+		@inlinable
+		public var count: Int { source.streamCount }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let (chCount, ring, prepare) = try source._compileRingReader(sampleRate: sampleRate, capacity: capacity)
+			let exactLag = max(0.0, delay.exactSamples(sampleRate: sampleRate))
+			let intLag = Int64(exactLag.rounded(.toNearestOrAwayFromZero))
+			let isIntegerSample = abs(exactLag - Float64(intLag)) < 1e-9
+
+			if isIntegerSample {
+				return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+					prepare(ctx)
+					ring.readWindow(startSample: ctx.sampleTime - intLag, into: out, frameCount: ctx.frameCount)
+				}
+			} else {
+				let posBytes = align64(capacity * MemoryLayout<Element>.stride)
+				return Kernel(
+					count: chCount,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: posBytes
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					prepare(ctx)
+					let posPtr = ws.assumingMemoryBound(to: Element.self)
+					let startPos = Float64(ctx.sampleTime) - exactLag
+					Element.ramp(initial: Element(startPos), increment: 1, into: posPtr, count: ctx.frameCount)
+					ring.lookupLinear(
+						samplePositions: UnsafePointer(posPtr),
+						positionChannelStride: 0,
+						into: out,
+						frameCount: ctx.frameCount
+					)
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectReadableAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenReadableBackEdges(source, targeting: ids), delay: delay)
+		}
+	}
+
+	/// Audio-rate dynamic delay lookup (`buf[delay: delayStream]` in seconds).
+	public struct DynamicDelay<Source: BufferReadable, DelayStream: Stream>: Stream, _GraphRewrite
+	where Source.Sample == DelayStream.Element {
+		public typealias Element = Source.Sample
+		public let source: Source
+		public let delay: DelayStream
+
+		public init(source: Source, delay: DelayStream) {
+			self.source = source
+			self.delay = delay
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.streamCount, delay.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let (srcCh, ring, prepare) = try source._compileRingReader(sampleRate: sampleRate, capacity: capacity)
+			let delayKernel = try delay(sampleRate: sampleRate, capacity: capacity)
+			let outCh = try strictBroadcast(lhs: srcCh, rhs: delayKernel.count)
+			let delayCh = delayKernel.count
+			let scratchBytes = align64((delayCh + 1) * capacity * MemoryLayout<Element>.stride)
+			let srElem = Element(sampleRate)
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + delayKernel.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				prepare(ctx)
+				let n = ctx.frameCount
+				let delayBuf = PlanarMutableBuffer<Element>.fromWorkspace(
+					ws,
+					byteOffset: 0,
+					channelCount: delayCh,
+					frameCount: n,
+					stride: n
+				)
+				let rampPtr = ws.assumingMemoryBound(to: Element.self).advanced(by: delayCh * n)
+				delayKernel.render(ctx.advancingWorkspace(by: scratchBytes), delayBuf)
+				Element.ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, into: rampPtr, count: n)
+
+				for ch in 0..<delayCh {
+					let dp = delayBuf.channelPointer(ch)
+					Element.vsma(dp, -srElem, UnsafePointer(rampPtr), into: dp, count: n)
+				}
+				let posStride = (delayCh == 1 && outCh > 1) ? 0 : n
+				ring.lookupLinear(
+					samplePositions: UnsafePointer(delayBuf.channelPointer(0)),
+					positionChannelStride: posStride,
+					into: out,
+					frameCount: n
+				)
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectReadableAnchors(source, into: &anchors)
+			_collectStreamAnchors(delay, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				source: _weakenReadableBackEdges(source, targeting: ids),
+				delay: _weakenStreamBackEdges(delay, targeting: ids)
+			)
+		}
+	}
+
+	/// Audio-rate absolute elapsed-time lookup (`buf[t - 0.25]`).
+	public struct Elapse<Source: BufferReadable, ElapseStream: Stream>: Stream, _GraphRewrite
+	where Source.Sample == ElapseStream.Element {
+		public typealias Element = Source.Sample
+		public let source: Source
+		public let elapse: ElapseStream
+
+		public init(source: Source, elapse: ElapseStream) {
+			self.source = source
+			self.elapse = elapse
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.streamCount, elapse.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let (srcCh, ring, prepare) = try source._compileRingReader(sampleRate: sampleRate, capacity: capacity)
+			let elapseKernel = try elapse(sampleRate: sampleRate, capacity: capacity)
+			let outCh = try strictBroadcast(lhs: srcCh, rhs: elapseKernel.count)
+			let elCh = elapseKernel.count
+			let scratchBytes = align64(elCh * capacity * MemoryLayout<Element>.stride)
+			let srElem = Element(sampleRate)
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + elapseKernel.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				prepare(ctx)
+				let n = ctx.frameCount
+				let elBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: elCh, frameCount: n, stride: n)
+				elapseKernel.render(ctx.advancingWorkspace(by: scratchBytes), elBuf)
+				for ch in 0..<elCh {
+					let p = elBuf.channelPointer(ch)
+					Element.vsMul(p, srElem, into: p, count: n)
+				}
+				let posStride = (elCh == 1 && outCh > 1) ? 0 : n
+				ring.lookupLinear(
+					samplePositions: UnsafePointer(elBuf.channelPointer(0)),
+					positionChannelStride: posStride,
+					into: out,
+					frameCount: n
+				)
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectReadableAnchors(source, into: &anchors)
+			_collectStreamAnchors(elapse, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				source: _weakenReadableBackEdges(source, targeting: ids),
+				elapse: _weakenStreamBackEdges(elapse, targeting: ids)
+			)
+		}
+	}
+
+	/// Normalized `[0, 1)` periodic wavetable/ring lookup (`buf(phasor: p)`).
+	public struct Cursor<Source: BufferReadable, PhasorStream: Stream>: Stream, _GraphRewrite
+	where Source.Sample == PhasorStream.Element {
+		public typealias Element = Source.Sample
+		public let source: Source
+		public let phasor: PhasorStream
+
+		public init(source: Source, phasor: PhasorStream) {
+			self.source = source
+			self.phasor = phasor
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.streamCount, phasor.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let (srcCh, ring, prepare) = try source._compileRingReader(sampleRate: sampleRate, capacity: capacity)
+			let phasorKernel = try phasor(sampleRate: sampleRate, capacity: capacity)
+			let outCh = try strictBroadcast(lhs: srcCh, rhs: phasorKernel.count)
+			let phCh = phasorKernel.count
+			let scratchBytes = align64(phCh * capacity * MemoryLayout<Element>.stride)
+			let periodScale = Element(Float64(ring.period))
+
+			return Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + phasorKernel.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				prepare(ctx)
+				let n = ctx.frameCount
+				let phBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: phCh, frameCount: n, stride: n)
+				phasorKernel.render(ctx.advancingWorkspace(by: scratchBytes), phBuf)
+				for ch in 0..<phCh {
+					let p = phBuf.channelPointer(ch)
+					Element.vsMul(p, periodScale, into: p, count: n)
+				}
+				let posStride = (phCh == 1 && outCh > 1) ? 0 : n
+				ring.lookupLinear(
+					samplePositions: UnsafePointer(phBuf.channelPointer(0)),
+					positionChannelStride: posStride,
+					into: out,
+					frameCount: n
+				)
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectReadableAnchors(source, into: &anchors)
+			_collectStreamAnchors(phasor, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				source: _weakenReadableBackEdges(source, targeting: ids),
+				phasor: _weakenStreamBackEdges(phasor, targeting: ids)
+			)
+		}
+	}
 }
-extension Buffer.Cursor: Stream {
-    @inlinable
-    var count: Int {
-        broadcast(x: source.count, y: phasor.count)
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let buffer = try source(interval: interval, capacity: capacity, instance: &instance)
-        let kernel = try phasor(interval: interval, capacity: capacity, instance: &instance)
-        let xc = source.count
-        let yc = phasor.count
-        switch broadcast(x: xc, y: yc) {
-        case xc:
-            return {
-                let xb = buffer($0, $1)
-                let xs = xb.period
-                kernel($0, $1, $2, $3)
-                let ys = broadcast(target: xc, source: yc, stride: $3)
-                for k in 0..<yc {
-                    vDSP.multiply(.init(xb.period), UnsafeBufferPointer(start: $2.advanced(by: k * $3), count: $1),
-                                  result: &UnsafeMutableBufferPointer(start: $2.advanced(by: k * $3), count: $1)[0..<$1])
-                }
-                for k in (0..<xc).reversed() {
-                    periodic_lookup_with_static(xb.start.advanced(by: k * xs),
-                                                $2.advanced(by: k * ys),
-                                                $2.advanced(by: k * $3),
-                                                xb.period, $1)
-                }
-            }
-        case yc:
-            return {
-                let xb = buffer($0, $1)
-                let xs = broadcast(target: yc, source: xc, stride: xb.period)
-                kernel($0, $1, $2, $3)
-                let ys = $3
-                for k in (0..<yc).reversed() {
-                    vDSP.multiply(.init(xb.period), UnsafeBufferPointer(start: $2.advanced(by: k * $3), count: $1),
-                                  result: &UnsafeMutableBufferPointer(start: $2.advanced(by: k * $3), count: $1)[0..<$1])
-                    periodic_lookup_with_static(xb.start.advanced(by: k * xs),
-                                                $2.advanced(by: k * ys),
-                                                $2.advanced(by: k * $3),
-                                                xb.period, $1)
-                }
-            }
-        case let zc:
-            throw TypedError.invalidChannel(of: self, require: zc)
-        }
-    }
+
+// MARK: - Subscript & Call Extensions on `BufferReadable` and `Buffer.Lazy`
+
+extension BufferReadable {
+	public subscript<Lag: Duration>(delay lag: Lag) -> Buffer.FixedDelay<Self, Lag> {
+		Buffer.FixedDelay(source: self, delay: lag)
+	}
+
+	public subscript<DelayStream: Stream>(delay lag: DelayStream) -> Buffer.DynamicDelay<Self, DelayStream>
+	where DelayStream.Element == Sample {
+		Buffer.DynamicDelay(source: self, delay: lag)
+	}
+
+	public subscript<ElapseStream: Stream>(_ elapse: ElapseStream) -> Buffer.Elapse<Self, ElapseStream>
+	where ElapseStream.Element == Sample {
+		Buffer.Elapse(source: self, elapse: elapse)
+	}
+
+	public func callAsFunction<PhasorStream: Stream>(phasor: PhasorStream) -> Buffer.Cursor<Self, PhasorStream>
+	where PhasorStream.Element == Sample {
+		Buffer.Cursor(source: self, phasor: phasor)
+	}
 }
-extension Buffer.Elapse: Stream {
-    @inlinable
-    var count: Int {
-        broadcast(x: source.count, y: elapse.count)
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let buffer = try source(interval: interval, capacity: capacity, instance: &instance)
-        let kernel = try elapse(interval: interval, capacity: capacity, instance: &instance)
-        let factor = Float64(interval.timescale) / Float64(interval.value)
-        let xc = source.count
-        let yc = elapse.count
-        switch broadcast(x: xc, y: yc) {
-        case xc:
-            return {
-                let xb = buffer($0, $1)
-                let xs = xb.period
-                kernel($0, $1, $2, $3)
-                let ys = broadcast(target: xc, source: yc, stride: $3)
-                for k in 0..<yc {
-                    vDSP.multiply(factor, UnsafeBufferPointer(start: $2.advanced(by: k * $3), count: $1),
-                                  result: &UnsafeMutableBufferPointer(start: $2.advanced(by: k * $3), count: $1)[0..<$1])
-                }
-                for k in (0..<xc).reversed() {
-                    periodic_lookup_with_static(xb.start.advanced(by: k * xs),
-                                                $2.advanced(by: k * ys),
-                                                $2.advanced(by: k * $3),
-                                                xb.period, $1)
-                }
-            }
-        case yc:
-            return {
-                let xb = buffer($0, $1)
-                let xs = broadcast(target: yc, source: xc, stride: xb.period)
-                kernel($0, $1, $2, $3)
-                let ys = $3
-                for k in (0..<yc).reversed() {
-                    vDSP.multiply(factor, UnsafeBufferPointer(start: $2.advanced(by: k * $3), count: $1),
-                                  result: &UnsafeMutableBufferPointer(start: $2.advanced(by: k * $3), count: $1)[0..<$1])
-                    periodic_lookup_with_static(xb.start.advanced(by: k * xs),
-                                                $2.advanced(by: k * ys),
-                                                $2.advanced(by: k * $3),
-                                                xb.period, $1)
-                }
-            }
-        case let zc:
-            throw TypedError.invalidChannel(of: self, require: zc)
-        }
-    }
+
+extension Buffer.Lazy {
+	/// Routes `buf[delay: ...]` through `Buffer.Tap` so back-edge cycle rewriting automatically weakens `ref` when assigned to `buf.source`.
+	public subscript<Lag: Duration>(delay lag: Lag) -> Buffer.FixedDelay<Buffer.Tap<Element>, Lag> {
+		Buffer.FixedDelay(source: Buffer.Tap(self), delay: lag)
+	}
+
+	public subscript<DelayStream: Stream>(delay lag: DelayStream) -> Buffer.DynamicDelay<Buffer.Tap<Element>, DelayStream>
+	where DelayStream.Element == Element {
+		Buffer.DynamicDelay(source: Buffer.Tap(self), delay: lag)
+	}
+
+	public subscript<ElapseStream: Stream>(_ elapse: ElapseStream) -> Buffer.Elapse<Buffer.Tap<Element>, ElapseStream>
+	where ElapseStream.Element == Element {
+		Buffer.Elapse(source: Buffer.Tap(self), elapse: elapse)
+	}
+
+	public func callAsFunction<PhasorStream: Stream>(phasor: PhasorStream) -> Buffer.Cursor<Buffer.Tap<Element>, PhasorStream>
+	where PhasorStream.Element == Element {
+		Buffer.Cursor(source: Buffer.Tap(self), phasor: phasor)
+	}
 }
-extension Buffer.Object {
-    // index
-    public func callAsFunction(phasor: some Stream) -> some Stream {
-        Buffer.Cursor(source: self, phasor: phasor)
-    }
-    // time
-    public subscript(_ elapse: some Stream) -> some Stream {
-        Buffer.Elapse(source: self, elapse: elapse)
-    }}

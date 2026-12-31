@@ -5,7 +5,7 @@
 //  Created by Kota on 5/15/R7.
 //
 //import Testing
-//import Combine
+//import Signal
 //import Dispatch
 //import CLK
 //import Accelerate
@@ -146,16 +146,12 @@
 //		try await scenario(time: .seconds(60)) {
 //			let timer = try CMTimebase(sourceClock: .hostTimeClock)
 //			try timer.set(rate: 1)
-//			let s = PassthroughSubject<CurrentValueSubject<(CMTime, MSP.Stream), Never>, Never>()
+//			let s = Relay<Property<(CMTime, MSP.Stream)>>()
 //			let p = mix(source: s, output: 2)
 //			Task {
 //				for try await _ in timer.tick(every: .init(duration: .seconds(2))) {
-//					let v = CurrentValueSubject<(CMTime, MSP.Stream), Never>((CMTime.indefinite, 0.5 * sin(freqs: Float64.random(in: 220...400))))
+//					let v = Property<(CMTime, MSP.Stream)>((CMTime.indefinite, 0.5 * sin(freqs: Float64.random(in: 220...400))))
 //					s.send(v)
-//					Task {
-//						try await Task.sleep(for: .seconds(5))
-//						v.send(completion: .finished)
-//					}
 //				}
 //			}
 //			try $0.outputs.append(.init(sampleRate: 44100, source: p))

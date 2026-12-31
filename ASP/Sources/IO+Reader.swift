@@ -1,118 +1,128 @@
 //
 //  IO+Reader.swift
-//  MUTE
+//  MUTE.ASP — Streaming Audio File Reader (`Playback`)
 //
-//  Created by Kota on 7/16/R7.
-//
-@preconcurrency import typealias Foundation.URL
-@preconcurrency import typealias Foundation.NSError
-@preconcurrency import typealias AVFoundation.AVAudioFramePosition
-@preconcurrency import typealias AVFoundation.AVAudioCommonFormat
-@preconcurrency import typealias AVFoundation.AVAudioFile
-@preconcurrency import typealias AVFoundation.AVAudioConverter
-@preconcurrency import typealias AVFoundation.AVAudioBuffer
-@preconcurrency import typealias AVFoundation.AVAudioPacketCount
-@preconcurrency import typealias AVFoundation.AVAudioConverterInputStatus
-@preconcurrency import typealias CoreAudio.UnsafeMutableAudioBufferListPointer
+
+@preconcurrency import AVFoundation
+@preconcurrency import CoreAudio
+import Accelerate
+import CoreMedia
+import DSP
+import Foundation
 import Signal
-import typealias CoreMedia.CMTime
-import func CoreMedia.CMTimeMultiplyByFloat64
-import protocol DSP.Stream
-import typealias DSP.Instance
-import typealias Accelerate.vDSP
-import func KSP.utility_clear
 import os.log
-public struct Playback: Sendable {
+
+public struct Playback: DSP.Stream, Sendable {
+	public typealias Element = Float64
+
 	@usableFromInline let rawValue: AVAudioFile
 	@usableFromInline let infinite: Bool
-}
-extension Playback {
-    @inlinable
+
+	@inlinable
 	public init(path: URL, loop: Bool = true) throws {
-		rawValue = try.init(forReading: path)
-		infinite = loop
+		self.rawValue = try AVAudioFile(forReading: path)
+		self.infinite = loop
 	}
-}
-extension Playback {
-    @inlinable
+
+	@inlinable
 	public var framePosition: some Signal<AVAudioFramePosition> {
 		rawValue.kvoSignal(for: \.framePosition, emitInitial: true)
 	}
-}
-extension Playback {
-    @usableFromInline
+
+	@usableFromInline
 	static let subsystem = OSLog(subsystem: #file, category: .pointsOfInterest)
-}
-extension Playback: Stream {
-    @inlinable
+
+	@inlinable
 	public var count: Int {
-		.init(rawValue.processingFormat.channelCount)
+		Int(rawValue.processingFormat.channelCount)
 	}
-    @inlinable
-	public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let stream = Int(rawValue.processingFormat.channelCount)
-		guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat64,
-										 sampleRate: .init(interval.timescale) / .init(interval.value),
-                                         discreteChannels: stream,
-										 interleaved: false) else {
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Float64> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		let chCount = Int(rawValue.processingFormat.channelCount)
+		guard let outFormat = AVAudioFormat(
+			commonFormat: .pcmFormatFloat64,
+			sampleRate: sampleRate,
+			discreteChannels: chCount,
+			interleaved: false
+		) else {
 			throw Error.unsupportedFormat
 		}
-		guard let converter = AVAudioConverter(from: rawValue.processingFormat, to: format) else {
+		guard let converter = AVAudioConverter(from: rawValue.processingFormat, to: outFormat) else {
 			throw Error.converterNotAllocated
 		}
-		let loader = if infinite {
-			{
-				switch AVAudioPCMBuffer(pcmFormat: rawValue.processingFormat, frameCapacity: $0) {
-				case.some(let buffer):
-					while rawValue.isOpen {
-						do {
-							try rawValue.read(into: buffer)
-							$1.pointee = .haveData
-							return.some(buffer)
-						} catch {
-							rawValue.framePosition = 0
-							continue
-						}
-					}
-					fallthrough
-				case.none:
-					$1.pointee = .endOfStream
-					return.none
-				}
+		let staging = Buffer(stream: chCount, period: capacity)
+		guard let targetPCM = AVAudioPCMBuffer(
+			pcmFormat: outFormat,
+			length: capacity,
+			target: staging.start,
+			stride: capacity
+		) else {
+			throw Error.pcmBufferNotAllocated
+		}
+
+		let file = rawValue
+		let loop = infinite
+		let loader: @Sendable (AVAudioPacketCount, UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? = { packets, outStatus in
+			guard let readBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: packets) else {
+				outStatus.pointee = .endOfStream
+				return nil
 			}
-		} else {
-			{
-				switch AVAudioPCMBuffer(pcmFormat: rawValue.processingFormat, frameCapacity: $0) {
-				case.some(let buffer) where rawValue.isOpen:
+			if loop {
+				while file.isOpen {
 					do {
-						try rawValue.read(into: buffer)
-						$1.pointee = .haveData
-						return.some(buffer)
+						try file.read(into: readBuf)
+						if readBuf.frameLength > 0 {
+							outStatus.pointee = .haveData
+							return readBuf
+						}
+						file.framePosition = 0
 					} catch {
-						$1.pointee = .noDataNow
-						return.none
+						file.framePosition = 0
 					}
-				case.some,.none:
-					$1.pointee = .endOfStream
-					return.none
+				}
+				outStatus.pointee = .endOfStream
+				return nil
+			} else {
+				guard file.isOpen else {
+					outStatus.pointee = .endOfStream
+					return nil
+				}
+				do {
+					try file.read(into: readBuf)
+					if readBuf.frameLength > 0 {
+						outStatus.pointee = .haveData
+						return readBuf
+					}
+					outStatus.pointee = .endOfStream
+					return nil
+				} catch {
+					outStatus.pointee = .noDataNow
+					return nil
 				}
 			}
-		} as @Sendable (AVAudioPacketCount, UnsafeMutablePointer<AVAudioConverterInputStatus>) -> Optional<AVAudioBuffer>
-		return {
-			guard let target = AVAudioPCMBuffer(pcmFormat: format, length: $1, target: $2, stride: $3) else {
-				return os_log(.error, log: type(of: self).subsystem, "AVAudioPCMBuffer Not Allocated")
-			}
-			var error: NSError?
-			switch converter.convert(to: target, error: &error, withInputFrom: loader) {
-			case.haveData:
-				assert(target.frameLength == target.frameCapacity)
-			case.error,.endOfStream:
-				os_log(.error, log: type(of: self).subsystem, "no longer load signal")
-				fallthrough
-			case.inputRanDry:				
-				utility_clear(stream, $1, $2, $3)
+		}
+
+		return DSP.Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+			let n = ctx.frameCount
+			targetPCM.frameLength = AVAudioFrameCount(n)
+			var err: NSError? = nil
+			switch converter.convert(to: targetPCM, error: &err, withInputFrom: loader) {
+			case .haveData:
+				for ch in 0..<chCount {
+					Float64.copy(
+						from: UnsafePointer(staging.start.advanced(by: ch * capacity)),
+						to: out.channelPointer(ch),
+						count: n
+					)
+				}
+			case .error, .endOfStream:
+				os_log(.error, log: Playback.subsystem, "no longer load signal")
+				out.clear(frames: n)
+			case .inputRanDry:
+				out.clear(frames: n)
 			@unknown default:
-				break
+				out.clear(frames: n)
 			}
 		}
 	}

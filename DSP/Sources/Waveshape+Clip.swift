@@ -1,267 +1,199 @@
 //
 //  Waveshape+Clip.swift
-//  MUTE
+//  MUTE.DSP — Hard Clipping, NaN Sanitization, `maximum`, `minimum` & `Clip` PipeStage
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Synchronization.Mutex
-@usableFromInline
-enum Clip {
-	@usableFromInline
-	enum FixNan {
-		@usableFromInline
-		struct He: OperatorUnary.Static.DSP {
-			@usableFromInline let operand: Stream
-			@inlinable
-			func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-				vDSP.invertedClip(x, to: -0...0, result: &y)
+
+import Foundation
+import Signal
+import simd
+
+public enum ClipOps {
+	public enum FixNaNOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			for i in 0..<count {
+				let v = x[i]
+				y[i] = v.isFinite ? v : .zero
 			}
 		}
 	}
-	@usableFromInline
-	enum Bounds {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, ClosedRange<Float64>)>> {
-			@usableFromInline let source: Stream
-			@usableFromInline let signal: Signal
+
+	public enum MaxOp<Element: DSPScalar>: BinaryKernelOp {
+		@inlinable public static var defaultScalar: Element { .zero }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMax(lhs, rhs, into: out, count: count) }
+		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vsClip(lhs, low: rhs, high: Element.greatestFiniteMagnitude, into: out, count: count)
+		}
+		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
 		}
 	}
-	@usableFromInline
-	enum Inv {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, ClosedRange<Float64>)>> {
-			@usableFromInline let source: Stream
-			@usableFromInline let signal: Signal
+
+	public enum MinOp<Element: DSPScalar>: BinaryKernelOp {
+		@inlinable public static var defaultScalar: Element { .zero }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMin(lhs, rhs, into: out, count: count) }
+		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vsClip(lhs, low: -Element.greatestFiniteMagnitude, high: rhs, into: out, count: count)
+		}
+		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
 		}
 	}
-	@usableFromInline
-	enum Sup {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
-			@usableFromInline let source: Stream
-			@usableFromInline let signal: Signal
+
+	public struct RangeHe<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let low: Element
+		public let high: Element
+
+		@inlinable
+		public init(source: Source, low: Element, high: Element) {
+			self.source = source
+			self.low = low
+			self.high = high
 		}
-		@usableFromInline
-		struct Ar {
-			@usableFromInline let source: Stream
-			@usableFromInline let stream: Stream
-		}
-	}
-	@usableFromInline
-	enum Inf {
-		@usableFromInline
-		struct Kr<Signal: SignalProtocol<(Int, Float64)>> {
-			@usableFromInline let source: Stream
-			@usableFromInline let signal: Signal
-		}
-		@usableFromInline
-		struct Ar {
-			@usableFromInline let source: Stream
-			@usableFromInline let stream: Stream
-		}
-	}
-}
-extension Clip.Bounds.Kr: Stream {
-	@inlinable
-	var count: Int {
-		source.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let ranges = Mutex<Array<ClosedRange<Float64>>>(.init(repeating: .init(uncheckedBounds: (-.infinity, .infinity)), count: source.count))
-		let cancel = signal.sink { index, value in
-			ranges.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = value
-				default:
-					assertionFailure("out of range")
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let chCount = xk.count
+			let lo = low
+			let hi = high
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				xk.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					Element.vsClip(UnsafePointer(p), low: lo, high: hi, into: p, count: n)
 				}
 			}
 		}
-		return {
-			kernel($0, $1, $2, $3)
-			let ranges = withExtendedLifetime(cancel) { ranges.withLock(\.self) }
-			for (offset, source) in ranges.enumerated() {
-				var target = UnsafeMutableBufferPointer(start: $2.advanced(by: offset * $3), count: $1)
-				vDSP.clip(target, to: source, result: &target)
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), low: low, high: high)
 		}
 	}
-}
-extension Clip.Inv.Kr: Stream {
-	@inlinable
-	var count: Int {
-		source.count
-	}
-	@inlinable
-	var dependencies: Array<Stream> {
-		.init(arrayLiteral: source)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let ranges = Mutex<Array<ClosedRange<Float64>>>(.init(repeating: -.infinity ... .infinity, count: source.count))
-		let cancel = signal.sink { index, value in
-			ranges.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = value
-				default:
-					assertionFailure("out of range")
+
+	public struct RangeKr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let bounds: Sig
+		public let boundsCount: Int
+		public let inverted: Bool
+		public let extract: @Sendable (Sig.Element) -> (Int, SIMD2<Float64>)
+
+		public init(
+			source: Source,
+			bounds: Sig,
+			boundsCount: Int,
+			inverted: Bool = false,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, SIMD2<Float64>)
+		) {
+			self.source = source
+			self.bounds = bounds
+			self.boundsCount = boundsCount
+			self.inverted = inverted
+			self.extract = extract
+		}
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(source.count, boundsCount) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let bc = boundsCount
+			let outCh = try strictBroadcast(lhs: xc, rhs: bc)
+			let box = TripleBufferMailbox<SIMD2<Float64>>(count: bc, repeating: SIMD2<Float64>(-1.0, 1.0))
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(bounds.subscribe { [box] raw in
+				let (idx, b) = ext(raw)
+				box.writeElement(at: idx, value: b)
+			})
+			let inv = inverted
+
+			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				let n = ctx.frameCount
+				if xc == outCh {
+					xk.render(ctx, out)
+				} else {
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+				}
+				withExtendedLifetime(bag) {
+					let bPtr = box.readPointer()
+					for ch in 0..<outCh {
+						let b = bPtr[bc == 1 ? 0 : ch]
+						let lo = Element(b.x)
+						let hi = Element(b.y)
+						let p = out.channelPointer(ch)
+						if inv {
+							let mid = Element(0.5 * (b.x + b.y))
+							for i in 0..<n {
+								let v = p[i]
+								if v > lo && v < hi { p[i] = (v < mid) ? lo : hi }
+							}
+						} else {
+							Element.vsClip(UnsafePointer(p), low: lo, high: hi, into: p, count: n)
+						}
+					}
 				}
 			}
 		}
-		return {
-			kernel($0, $1, $2, $3)
-			let ranges = withExtendedLifetime(cancel) { ranges.withLock(\.self) }
-			for (offset, source) in ranges.enumerated() {
-				var target = UnsafeMutableBufferPointer(start: $2.advanced(by: offset * $3), count: $1)
-				vDSP.invertedClip(target, to: source, result: &target)
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), bounds: bounds, boundsCount: boundsCount, inverted: inverted, extract: extract)
 		}
 	}
 }
-extension Clip.Sup.Kr: OperatorBinary.LHSDSP {
-	@inlinable
-	var lhs: Stream { source }
-	@inlinable
-	var rhs: Signal { signal }
-	@inlinable
-	var initial: Float64 {
-		.zero
+
+@inlinable
+public func clip<S: Stream>(_ source: S, range: ClosedRange<S.Element>) -> ClipOps.RangeHe<S> {
+	ClipOps.RangeHe(source: source, low: range.lowerBound, high: range.upperBound)
+}
+
+public func clip<S: Stream, Sig: Signal>(_ source: S, range signal: Sig) -> ClipOps.RangeKr<S, Sig>
+where Sig.Element == ClosedRange<Float64> {
+	ClipOps.RangeKr(source: source, bounds: signal, boundsCount: 1) { (0, SIMD2<Float64>($0.lowerBound, $0.upperBound)) }
+}
+
+public func clip<S: Stream, Sig: Signal>(_ source: S, range signal: Sig) -> ClipOps.RangeKr<S, Sig>
+where Sig.Element == (Int, ClosedRange<Float64>) {
+	ClipOps.RangeKr(source: source, bounds: signal, boundsCount: source.count) { ($0.0, SIMD2<Float64>($0.1.lowerBound, $0.1.upperBound)) }
+}
+
+@inlinable public func clip<S: Stream>(_ source: S, sup: S.Element) -> BinaryOp.ScalarHe<ClipOps.MinOp<S.Element>, S> { minimum(source, sup) }
+@inlinable public func clip<S: Stream>(_ source: S, inf: S.Element) -> BinaryOp.ScalarHe<ClipOps.MaxOp<S.Element>, S> { maximum(source, inf) }
+
+public func clip<S: Stream>(_ source: S, inv range: ClosedRange<Float64>) -> ClipOps.RangeKr<S, JustSignal<ClosedRange<Float64>>> {
+	ClipOps.RangeKr(source: source, bounds: JustSignal(range), boundsCount: 1, inverted: true) { (0, SIMD2<Float64>($0.lowerBound, $0.upperBound)) }
+}
+
+@inlinable public func fixnan<S: Stream>(_ source: S) -> UnaryOp.He<ClipOps.FixNaNOp<S.Element>, S> { UnaryOp.He(operand: source) }
+@inlinable public func maximum<A: Stream, B: Stream>(_ a: A, _ b: B) -> BinaryOp.Ar<ClipOps.MaxOp<A.Element>, A, B> where A.Element == B.Element { BinaryOp.Ar(lhs: a, rhs: b) }
+@inlinable public func minimum<A: Stream, B: Stream>(_ a: A, _ b: B) -> BinaryOp.Ar<ClipOps.MinOp<A.Element>, A, B> where A.Element == B.Element { BinaryOp.Ar(lhs: a, rhs: b) }
+@inlinable public func maximum<S: Stream>(_ a: S, _ b: S.Element) -> BinaryOp.ScalarHe<ClipOps.MaxOp<S.Element>, S> { BinaryOp.ScalarHe(stream: a, scalar: b, scalarIsLHS: false) }
+@inlinable public func minimum<S: Stream>(_ a: S, _ b: S.Element) -> BinaryOp.ScalarHe<ClipOps.MinOp<S.Element>, S> { BinaryOp.ScalarHe(stream: a, scalar: b, scalarIsLHS: false) }
+
+/// `@PipeBuilder` stage applying `clip(input, range: low...high)` with the exact same `ClipOps.RangeHe` AST type.
+public struct Clip<Scalar: DSPScalar>: Sendable {
+	public let range: ClosedRange<Scalar>
+	@inlinable public init(_ range: ClosedRange<Scalar>) { self.range = range }
+	@inlinable @inline(__always)
+	public func apply<Input: Stream>(to input: Input) -> ClipOps.RangeHe<Input> where Input.Element == Scalar {
+		clip(input, range: range)
 	}
-	@inlinable
-	func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-		vDSP.negative(x, result: &z)
-		vDSP.threshold(z, to: -y, with: .clampToThreshold, result: &z)
-		vDSP.negative(z, result: &z)
-	}
-}
-extension Clip.Sup.Ar: OperatorBinary.DSP {
-	@inlinable
-	var lhs: Stream {
-		source
-	}
-	@inlinable
-	var rhs: Stream {
-		stream
-	}
-	@inlinable
-	func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-		x.withUnsafeBufferPointer { x in
-			y.withUnsafeBufferPointer { y in
-				vDSP.minimum(x, y, result: &z)
-			}
-		}
-	}
-}
-extension Clip.Inf.Kr: OperatorBinary.LHSDSP {
-	@inlinable
-	var lhs: Stream { source }
-	@inlinable
-	var rhs: Signal { signal }
-	@inlinable
-	var initial: Float64 {
-		.zero
-	}
-	@inlinable
-	func `operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-		vDSP.threshold(x, to: y, with: .clampToThreshold, result: &z)
-	}
-}
-extension Clip.Inf.Ar: OperatorBinary.DSP {
-	@inlinable
-	var lhs: Stream {
-		source
-	}
-	@inlinable
-	var rhs: Stream {
-		stream
-	}
-	@inlinable
-	func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-		x.withUnsafeBufferPointer { x in
-			y.withUnsafeBufferPointer { y in
-				vDSP.maximum(x, y, result: &z)
-			}
-		}
-	}
-}
-// MARK: Bounds
-public func clip(_ source: Stream, range signal: some Signal<(Int, ClosedRange<Float64>)>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: signal)
-}
-public func clip(_ source: Stream, range: some Signal<ClosedRange<Float64>>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: range.repeat(count: source.count))
-}
-public func clip(_ source: Stream, range: some Sequence<ClosedRange<Float64>>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: range.prefix(count: source.count))
-}
-public func clip(_ source: Stream, range: ClosedRange<Float64>) -> some Stream {
-	Clip.Bounds.Kr(source: source, signal: `repeat`(range, count: source.count))
-}
-// MARK: Sup
-public func clip(_ source: Stream, sup signal: some Signal<(Int, Float64)>) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: signal)
-}
-public func clip(_ source: Stream, sup: some Signal<Float64>) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: sup.repeat(count: source.count))
-}
-public func clip(_ source: Stream, sup: some Sequence<Float64>) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: sup.prefix(count: source.count))
-}
-public func clip(_ source: Stream, sup: Float64) -> some Stream {
-	Clip.Sup.Kr(source: source, signal: `repeat`(sup, count: source.count))
-}
-// MARK: Inf
-public func clip(_ source: Stream, inf signal: some Signal<(Int, Float64)>) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: signal)
-}
-public func clip(_ source: Stream, inf: some Signal<Float64>) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: inf.repeat(count: source.count))
-}
-public func clip(_ source: Stream, inf: some Sequence<Float64>) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: inf.prefix(count: source.count))
-}
-public func clip(_ source: Stream, inf: Float64) -> some Stream {
-	Clip.Inf.Kr(source: source, signal: `repeat`(inf, count: source.count))
-}
-// MARK: Inv
-public func clip(_ source: Stream, inv signal: some Signal<(Int, ClosedRange<Float64>)>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: signal)
-}
-public func clip(_ source: Stream, inv: some Signal<ClosedRange<Float64>>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: inv.repeat(count: source.count))
-}
-public func clip(_ source: Stream, inv: some Sequence<ClosedRange<Float64>>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: inv.prefix(count: source.count))
-}
-public func clip(_ source: Stream, inv: ClosedRange<Float64>) -> some Stream {
-	Clip.Inv.Kr(source: source, signal: `repeat`(inv, count: source.count))
-}
-// MARK: Fixnan
-public func fixnan(_ source: Stream) -> some Stream {
-	clip(source, inv: -0...0)
-}
-// MARK: Max/Min
-@inline(__always)
-public func maximum(_ a: Stream, _ b: Stream) -> some Stream {
-	Clip.Inf.Ar(source: a, stream: b)
-}
-@inline(__always)
-public func minimum(_ a: Stream, _ b: Stream) -> some Stream {
-	Clip.Sup.Ar(source: a, stream: b)
-}
-@inline(__always)
-public func maximum(_ a: Stream, _ b: Float64) -> some Stream {
-	clip(a, inf: b)
-}
-@inline(__always)
-public func minimum(_ a: Stream, _ b: Float64) -> some Stream {
-	clip(a, sup: b)
 }

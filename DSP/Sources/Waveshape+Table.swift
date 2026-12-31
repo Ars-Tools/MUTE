@@ -1,102 +1,94 @@
 //
 //  Waveshape+Table.swift
-//  MUTE
+//  MUTE.DSP — Periodic Wavetable Shaper (`Wavetable.Kr` & `Wavetable.Ar`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import typealias Synchronization.Mutex
-import func KSP.periodic_lookup_with_static
-import func KSP.periodic_lookup_with_active
-@usableFromInline
-enum Table {
-	@usableFromInline
-	struct Kr<Table: Sequence<Float64> & Sendable, Signal: SignalProtocol<(Int, Table)>> {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let signal: Signal
-	}
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let stream: Stream
-	}
-}
-extension Table.Kr: Stream {
-	@inlinable
-	var count: Int {
-		phasor.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try phasor(interval: interval, capacity: capacity, instance: &instance)
-		let stream = phasor.count
-		let tables = Mutex<Array<Array<Float64>>>(.init(repeating: .init(), count: stream))
-		let cancel = signal.sink { index, value in
-			let table = Array(value)
-			tables.withLock {
-				switch index {
-				case $0.indices:
-					$0[index] = table
-				default:
-					assertionFailure("out of range")
+
+import Foundation
+import Signal
+
+public enum Wavetable {
+	public struct Kr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let table: Sig
+		public let tableSize: Int
+		public let extract: @Sendable (Sig.Element) -> [Float64]
+
+		public init(
+			source: Source,
+			table: Sig,
+			tableSize: Int,
+			extract: @escaping @Sendable (Sig.Element) -> [Float64]
+		) {
+			self.source = source
+			self.table = table
+			self.tableSize = max(2, tableSize)
+			self.extract = extract
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let chCount = xk.count
+			let tLen = tableSize
+			let box = TripleBufferMailbox<Element>(count: tLen, repeating: .zero)
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(table.subscribe { [box] raw in
+				let vals = ext(raw)
+				box.writeBatch { staging in
+					for i in 0..<tLen {
+						staging[i] = (i < vals.count) ? Element(vals[i]) : .zero
+					}
+				}
+			})
+			let scale = Float64(tLen)
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				xk.render(ctx, out)
+				let n = ctx.frameCount
+				withExtendedLifetime(bag) {
+					let tbl = box.readPointer()
+					for ch in 0..<chCount {
+						let p = out.channelPointer(ch)
+						for i in 0..<n {
+							var pos = (p[i].float64Value * scale).truncatingRemainder(dividingBy: scale)
+							if pos < 0 { pos += scale }
+							let fl = pos.rounded(.down)
+							let frac = Element(pos - fl)
+							let i0 = Int(fl) % tLen
+							let i1 = (i0 + 1 == tLen) ? 0 : (i0 + 1)
+							p[i] = tbl[i0] + frac * (tbl[i1] - tbl[i0])
+						}
+					}
 				}
 			}
 		}
-		return {
-			kernel($0, $1, $2, $3)
-			let tables = withExtendedLifetime(cancel) { tables.withLock(\.self) }
-			for (offset, buffer) in tables.enumerated() {
-				periodic_lookup_with_static(buffer,
-											$2.advanced(by: $3 * offset),
-											$2.advanced(by: $3 * offset),
-											buffer.count,
-											$1)
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), table: table, tableSize: tableSize, extract: extract)
 		}
 	}
 }
-extension Table.Ar: Stream {
-	@inlinable
-	var count: Int {
-		phasor.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try stream(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try phasor(interval: interval, capacity: capacity, instance: &instance)
-		let xc = stream.count
-		let yc = phasor.count
-		return { moment, length, result, stride in
-			yk(moment, length, result, stride)
-			withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-				guard let source = $0.baseAddress else { return }
-				xk(moment, length, source, length)
-				for cursor in Swift.stride(from: 0, to: yc * stride, by: stride).lazy.map(result.advanced(by:)) {
-					periodic_lookup_with_active(source, length,
-												cursor,
-												cursor,
-												xc,
-												length)
-				}
-			}
-		}
-	}
+
+public func wavetable<S: Stream, C: Collection>(_ source: S, table: C) -> Wavetable.Kr<S, JustSignal<[Float64]>>
+where C.Element == Float64 {
+	let arr = Array(table)
+	return Wavetable.Kr(source: source, table: JustSignal(arr), tableSize: max(2, arr.count)) { $0 }
 }
-public func wavetable(_ source: Stream, table signal: some Signal<(Int, some Sequence<Float64> & Sendable)>) -> some Stream {
-	Table.Kr(phasor: source, signal: signal)
-}
-public func wavetable(_ source: Stream, table: some Signal<some Sequence<Float64> & Sendable>) -> some Stream {
-	wavetable(source, table: table.repeat(count: source.count))
-}
-public func wavetable(_ source: Stream, table: some Sequence<Float64>) -> some Stream {
-	wavetable(source, table: `repeat`(Array(table), count: source.count))
-}
+
 @_disfavoredOverload
-public func wavetable(_ source: Stream, table: Float64...) -> some Stream {
+public func wavetable<S: Stream>(_ source: S, table: Float64...) -> Wavetable.Kr<S, JustSignal<[Float64]>> {
 	wavetable(source, table: table)
 }
-public func wavetable(_ source: Stream, table: Stream) -> some Stream {
-	Table.Ar(phasor: source, stream: table)
-}
-public func wavetable(_ source: Stream, table: Buffer) -> some Stream {
-	wavetable(source, table: table.unsafeMutableBufferPointer.map(Array.init).prefix(count: source.count))
+
+public func wavetable<S: Stream>(_ source: S, table: Buffer) -> Buffer.Cursor<Buffer, S> where S.Element == Float64 {
+	table(phasor: source)
 }

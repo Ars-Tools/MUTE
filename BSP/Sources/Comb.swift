@@ -1,72 +1,144 @@
 //
 //  Comb.swift
-//  MUTE
+//  MUTE.BSP — Feedback Comb (`cmb`) & Schroeder All-Pass (`apf`) Filters
 //
-//  Created by Kota on 10/15/25.
-//
-import Signal
-import typealias CoreMedia.CMTime
-import typealias Synchronization.Atomic
+
+import CoreMedia
 import DSP
+import Foundation
 import KSP
-import protocol DSP.Stream
-@usableFromInline
-enum Echo {
-    @usableFromInline
-    struct Kr<Control: Signal<(Duration, Float64)>> {
-        @usableFromInline let source: Stream
-        @usableFromInline let period: Duration
-        @usableFromInline let object: Control
-    }
+import Signal
+import Synchronization
+
+public enum Echo {
+	public struct Kr<Source: DSP.Stream, Lag: DSP.Duration, Control: Signal>: DSP.Stream, _GraphRewrite
+	where Control.Element == (Lag, Float64) {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let period: any DSP.Duration
+		public let control: Control
+
+		public init(source: Source, period: any DSP.Duration, control: Control) {
+			self.source = source
+			self.period = period
+			self.control = control
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+			let chCount = upstream.count
+			let maxLagSamples = max(1, period.samples(sampleRate: sampleRate))
+			let ring = Buffer(stream: chCount, period: capacity + maxLagSamples + 4)
+
+			let offsetBox = Atomic<Int>(0)
+			let weightBox = ScalarMailbox<Float64>(initial: 0.0)
+			let bag = SubscriptionBag()
+			bag.insert(control.subscribe { [weightBox] pair in
+				let (lagVal, g) = pair
+				offsetBox.store(max(0, lagVal.samples(sampleRate: sampleRate)), ordering: .releasing)
+				weightBox.write(g)
+			})
+
+			let scratchBytes = align64(chCount * capacity * MemoryLayout<Float64>.stride)
+			return DSP.Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: scratchBytes + upstream.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) {
+					Float64.clear(ring.start, count: ring.stream * ring.period)
+				}
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
+				let w = withExtendedLifetime(bag) { weightBox.read() }
+				let off = offsetBox.load(ordering: .acquiring)
+				let cursor = Int(ctx.sampleTime)
+
+				if Element.self == Float64.self {
+					upstream.render(subCtx, out)
+					var wVar = w
+					for ch in 0..<chCount {
+						let ptr = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+						periodic_lookup_with_update(
+							ptr,
+							ptr,
+							ring.start.advanced(by: ch * ring.period),
+							&wVar, 0,
+							cursor,
+							off,
+							ring.period,
+							n
+						)
+					}
+				} else {
+					upstream.render(subCtx, out)
+					let f64Scratch = ws.assumingMemoryBound(to: Float64.self)
+					var wVar = w
+					for ch in 0..<chCount {
+						let elemPtr = out.channelPointer(ch)
+						let tmp = f64Scratch.advanced(by: ch * n)
+						for i in 0..<n { tmp[i] = elemPtr[i].float64Value }
+						periodic_lookup_with_update(
+							tmp,
+							tmp,
+							ring.start.advanced(by: ch * ring.period),
+							&wVar, 0,
+							cursor,
+							off,
+							ring.period,
+							n
+						)
+						for i in 0..<n { elemPtr[i] = Element(tmp[i]) }
+					}
+				}
+			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), period: period, control: control)
+		}
+	}
 }
-extension Echo.Kr: Stream {
-    @inlinable
-    var count: Int {
-        source.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-        let buffer = Buffer(stream: count, period: capacity + period.samples(for: interval))
-        let offset = Atomic<Int>(0)
-        let weight = Atomic<Float64>(0)
-        let cancel = object.sink {
-            offset.store($0.samples(for: interval), ordering: .releasing)
-            weight.store($1, ordering: .releasing)
-        }
-        instance.store(cancel, interval: interval, capacity: capacity)
-        return {
-            kernel($0, $1, $2, $3)
-            let cursor = $0.samples(for: interval)
-            var (weight, offset) = (
-                weight.load(ordering: .acquiring),
-                offset.load(ordering: .acquiring)
-            )
-            for stream in 0..<buffer.stream {
-                periodic_lookup_with_update($2.advanced(by: stream * $3),
-                                            $2.advanced(by: stream * $3),
-                                            buffer.start.advanced(by: stream * buffer.period),
-                                            &weight, 0,
-                                            cursor,
-                                            offset,
-                                            buffer.period,
-                                            $1)
-            }
-        }
-    }
+
+public func filter<S: DSP.Stream, Lag: DSP.Duration, LagSig: Signal<Lag>, GainSig: Signal<Float64>>(
+	_ source: S,
+	cmb object: (lag: LagSig, gain: GainSig),
+	period: any DSP.Duration
+) -> Echo.Kr<S, Lag, CombineLatest2Signal<LagSig, GainSig>> {
+	Echo.Kr(source: source, period: period, control: object.lag.combineLatest(object.gain))
 }
-public func filter(_ source: Stream, cmb object: (lag: some Signal<Duration>, gain: some Signal<Float64>), period: Duration) -> some Stream {
-    Echo.Kr(source: source, period: period, object: object.0.combineLatest(object.1))
+
+public func filter<S: DSP.Stream, Lag: DSP.Duration, LagSig: Signal<Lag>, GainSig: Signal<Float64>>(
+	_ source: S,
+	apf object: (lag: LagSig, gain: GainSig),
+	period: any DSP.Duration
+) -> some DSP.Stream<S.Element> {
+	let cached = Buffer.Lazy<S.Element>(source, history: period)
+	let combed = filter(cached, cmb: object, period: period)
+	let g2m1 = object.gain.map { S.Element(($0 * $0) - 1.0) }
+	return DSP.fma(combed, g2m1, cached)
 }
-public func filter(_ source: Stream, apf object: (lag: some Signal<Duration>, gain: some Signal<Float64>), period: Duration) -> some Stream {
-    switch buffer(source) {
-    case let cached:
-        fma(filter(cached, cmb: object, period: period), object.1.map { fma($0, $0, -1) }, cached)
-    }
+
+public func filter<S: DSP.Stream, Lag: DSP.Duration>(
+	_ source: S,
+	cmb object: (lag: Lag, gain: Float64)
+) -> Echo.Kr<S, Lag, CombineLatest2Signal<JustSignal<Lag>, JustSignal<Float64>>> {
+	filter(source, cmb: (JustSignal(object.lag), JustSignal(object.gain)), period: object.lag)
 }
-public func filter(_ source: Stream, cmb object: (lag: Duration, gain: Float64)) -> some Stream {
-    filter(source, cmb: (JustSignal(object.0), JustSignal(object.1)), period: object.0)
-}
-public func filter(_ source: Stream, apf object: (lag: Duration, gain: Float64)) -> some Stream {
-    filter(source, apf: (JustSignal(object.0), JustSignal(object.1)), period: object.0)
+
+public func filter<S: DSP.Stream, Lag: DSP.Duration>(
+	_ source: S,
+	apf object: (lag: Lag, gain: Float64)
+) -> some DSP.Stream<S.Element> {
+	filter(source, apf: (JustSignal(object.lag), JustSignal(object.gain)), period: object.lag)
 }

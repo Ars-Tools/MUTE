@@ -27,8 +27,7 @@ import func simd.sqrt
 import func simd.recip
 import func simd.__sincos_stret
 import func simd.length_squared
-import protocol DSP.Stream
-import protocol DSP.Frequency
+import DSP
 import Signal
 import os.log
 @inlinable
@@ -180,66 +179,62 @@ func cauer(hpf n: Int, ε: Float64, η: Float64) -> (Array<(SIMD2<Float64>, SIMD
 	return (H₁, H₂)
 }
 // LPF
-public func filter(_ source: Stream, lpf ω₀: some Signal<(Int, Frequency)>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<(Int, Freq)>, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<Freq>, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: some Sequence<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, lpf ω₀: Seq, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, lpf ω₀: Frequency, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, lpf ω₀: Frequency..., cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq..., cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	filter(source, lpf: ω₀, cauer: order, ε: ε, η: η)
 }
-public func filter(_ source: Stream, lpf ω₀: Stream, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, lpf ω₀: C, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> where S.Element == C.Element {
 	let (H₁, H₂) = cauer(lpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 // HPF
-public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<(Int, Freq)>, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
 	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<Freq>, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: some Sequence<Frequency>, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, hpf ω₀: Seq, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
-public func filter(_ source: Stream, hpf ω₀: Frequency, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, hpf ω₀: Frequency..., cauer order: Int, ε: Float64, η: Float64) -> some Stream {
-    let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq..., cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> {
+	filter(source, hpf: ω₀, cauer: order, ε: ε, η: η)
 }
-public func filter(_ source: Stream, hpf ω₀: Stream, cauer order: Int, ε: Float64, η: Float64) -> some Stream {
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, hpf ω₀: C, cauer order: Int, ε: Float64, η: Float64) -> some DSP.Stream<S.Element> where S.Element == C.Element {
 	let (H₁, H₂) = cauer(hpf: order, ε: ε, η: η)
-    assert(H₁.count + 2 * H₂.count == order)
-    return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
+	assert(H₁.count + 2 * H₂.count == order)
+	return filter(source, ω₀: ω₀, H₁: H₁, H₂: H₂)
 }

@@ -1,59 +1,40 @@
 //
 //  Waveshape+Rounding.swift
-//  MUTE
+//  MUTE.DSP — Quantization & Unit-Wrap Waveshapers (`floor`, `round`, `ceil`, `wrap`) (`He`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-@usableFromInline
-enum Round {
-	@usableFromInline
-	struct Ceil: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.ceil(x, result: &y)
+
+import Foundation
+
+public enum RoundingOps {
+	public enum FloorOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vvFloor(x, into: y, count: count)
 		}
 	}
-	@usableFromInline
-	struct Floor: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.floor(x, result: &y)
+
+	public enum RoundOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vvRound(x, into: y, count: count)
 		}
 	}
-	@usableFromInline
-	struct Round: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.nearestInteger(x, result: &y)
+
+	public enum CeilOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vvCeil(x, into: y, count: count)
 		}
 	}
-	@usableFromInline
-	struct Wrap: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.trunc(x, result: &y)
-			vDSP.add(1, y, result: &y)
-			vDSP.trunc(y, result: &y)
+
+	public enum WrapOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			for i in 0..<count {
+				let v = x[i].float64Value
+				y[i] = Element(v - v.rounded(.down))
+			}
 		}
 	}
 }
-public func floor(_ stream: Stream) -> some Stream {
-	Round.Floor(operand: stream)
-}
-public func round(_ stream: Stream) -> some Stream {
-	Round.Round(operand: stream)
-}
-public func ceil(_ stream: Stream) -> some Stream {
-	Round.Ceil(operand: stream)
-}
-public func wrap(_ stream: Stream) -> some Stream {
-	Round.Wrap(operand: stream)
-}
+
+@inlinable public func floor<S: Stream>(_ stream: S) -> UnaryOp.He<RoundingOps.FloorOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func round<S: Stream>(_ stream: S) -> UnaryOp.He<RoundingOps.RoundOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func ceil<S: Stream>(_ stream: S) -> UnaryOp.He<RoundingOps.CeilOp<S.Element>, S> { UnaryOp.He(operand: stream) }
+@inlinable public func wrap<S: Stream>(_ stream: S) -> UnaryOp.He<RoundingOps.WrapOp<S.Element>, S> { UnaryOp.He(operand: stream) }

@@ -1,64 +1,114 @@
 //
 //  Buffer+IO.swift
-//  MUTE
+//  MUTE.DSP — File-Mapped `Buffer` Initializers & Offline `Stream` Rendering into `Buffer`
 //
-//  Created by Kota on 7/14/R7.
-//
-import typealias CoreMedia.CMTime
-import func CoreMedia.CMTimeMultiply
-import typealias Auxiliary.Autorelease
+
+import CoreMedia
+import Foundation
+
 extension Buffer {
 	public init(raw path: String, offset: Int = 0, stream: Int) throws {
-		let memory = try Autorelease.Memory(ro: path)
-		self.init(stream: stream,
-				  period: (memory.count - offset) / stream / MemoryLayout<Float64>.stride,
-				  memory: memory,
-				  offset: offset)
+		let url = URL(fileURLWithPath: path)
+		let slab = try MemorySlab(byteCount: 64, backing: .mappedFile(url, readOnly: true, removeOnDeinit: false))
+		let p = max(1, (slab.byteCount - offset) / max(1, stream) / MemoryLayout<Float64>.stride)
+		self.init(stream: stream, period: p, slab: slab, offset: offset)
 	}
+
 	public init(raw path: String, offset: Int = 0, period: Int) throws {
-		let memory = try Autorelease.Memory(ro: path)
-		self.init(stream: (memory.count - offset) / period / MemoryLayout<Float64>.stride,
-				  period: period,
-				  memory: memory,
-				  offset: offset)
+		let url = URL(fileURLWithPath: path)
+		let slab = try MemorySlab(byteCount: 64, backing: .mappedFile(url, readOnly: true, removeOnDeinit: false))
+		let s = max(1, (slab.byteCount - offset) / max(1, period) / MemoryLayout<Float64>.stride)
+		self.init(stream: s, period: period, slab: slab, offset: offset)
 	}
-    public init(ro path: String, offset: Int = 0, period: Int) throws {
-        let memory = try Autorelease.Memory(ro: path)
-        self.init(stream: (memory.count - offset) / period / MemoryLayout<Float64>.stride,
-                  period: period,
-                  memory: memory,
-                  offset: offset)
-    }
-}
-extension Buffer {
+
+	public init(ro path: String, offset: Int = 0, period: Int) throws {
+		try self.init(raw: path, offset: offset, period: period)
+	}
+
 	public init(stream: Int, period: Int, offset: Int = 0, backing storage: String, release: Bool) throws {
-		try self.init(stream: stream,
-					  period: period,
-					  memory: .init(rw: storage, minimum: stream * period * MemoryLayout<Float64>.stride + offset, release: release),
-					  offset: offset)
+		let url = URL(fileURLWithPath: storage)
+		let minBytes = stream * period * MemoryLayout<Float64>.stride + offset
+		let slab = try MemorySlab(byteCount: minBytes, backing: .mappedFile(url, readOnly: false, removeOnDeinit: release))
+		self.init(stream: stream, period: period, slab: slab, offset: offset)
 	}
-}
-extension Buffer {
-	public init(stream: DSP.Stream, interval: CMTime, capacity: Duration, progress: Optional<Duration> = .none) throws {
-		self.init(stream: stream.count, period: capacity.samples(for: interval))
-		try`import`(stream: stream, interval: interval, capacity: progress)
+
+	public init<S: Stream>(
+		stream: S,
+		sampleRate: Float64,
+		capacity: some Duration,
+		blockSize: Int? = nil,
+		backing: MemoryBacking = .automatic()
+	) throws where S.Element == Float64 {
+		let totalSamples = max(1, capacity.samples(sampleRate: sampleRate))
+		self.init(stream: stream.count, period: totalSamples, backing: backing)
+		try self.import(stream: stream, sampleRate: sampleRate, blockSize: blockSize)
 	}
-	public init(stream: DSP.Stream, interval: CMTime, capacity: Duration, progress: Optional<Duration> = .none, backing storage: String, release: Bool) throws {
-		try self.init(stream: stream.count, period: capacity.samples(for: interval), backing: storage, release: release)
-		try`import`(stream: stream, interval: interval, capacity: progress)
+
+	public init<S: Stream>(
+		stream: S,
+		interval: CMTime,
+		capacity: any Duration,
+		progress: Optional<any Duration> = .none
+	) throws where S.Element == Float64 {
+		let sr = Float64(interval.timescale) / Float64(max(1, interval.value))
+		let blk = progress.map { max(1, $0.samples(sampleRate: sr)) }
+		let totalSamples = max(1, capacity.samples(sampleRate: sr))
+		self.init(stream: stream.count, period: totalSamples)
+		try self.import(stream: stream, sampleRate: sr, blockSize: blk)
 	}
-	public func`import`(stream: DSP.Stream, interval: CMTime, capacity: Optional<Duration> = .none) throws {
-		var instance = Instance()
-		let length = capacity.map { $0.samples(for: interval) } ?? period
-		let render = try stream(interval: interval, capacity: length, instance: &instance)
-		let commit = instance.commit
-		for cursor in stride(from: 0, to: period, by: length) {
-            render(CMTimeMultiply(interval, multiplier: .init(cursor)),
-				   Swift.min(period - cursor, length),
-				   start.advanced(by: cursor),
-				   period)
-            commit(moment: CMTimeMultiply(interval, multiplier: .init(cursor)),
-                   length: Swift.min(period - cursor, length))
+
+	public init<S: Stream>(
+		stream: S,
+		interval: CMTime,
+		capacity: any Duration,
+		progress: Optional<any Duration> = .none,
+		backing storage: String,
+		release: Bool
+	) throws where S.Element == Float64 {
+		let sr = Float64(interval.timescale) / Float64(max(1, interval.value))
+		let blk = progress.map { max(1, $0.samples(sampleRate: sr)) }
+		let totalSamples = max(1, capacity.samples(sampleRate: sr))
+		try self.init(stream: stream.count, period: totalSamples, backing: storage, release: release)
+		try self.import(stream: stream, sampleRate: sr, blockSize: blk)
+	}
+
+	public func `import`<S: Stream>(
+		stream: S,
+		sampleRate: Float64,
+		blockSize: Int? = nil
+	) throws where S.Element == Float64 {
+		let step = max(1, min(period, blockSize ?? period))
+		let kernel = try stream(sampleRate: sampleRate, capacity: step)
+		let ws = kernel.makeWorkspace()
+		var cursor = 0
+		while cursor < period {
+			let len = min(step, period - cursor)
+			let out = PlanarMutableBuffer<Float64>.strided(
+				base: start.advanced(by: cursor),
+				channelCount: self.stream,
+				frameCount: len,
+				stride: period
+			)
+			let ctx = RenderContext<Float64>(
+				sampleTime: Int64(cursor),
+				frameCount: len,
+				flags: [.offline],
+				workspace: ws.baseAddress
+			)
+			kernel(ctx, into: out)
+			cursor += len
 		}
+	}
+
+	public func `import`<S: Stream>(
+		stream: S,
+		interval: CMTime,
+		capacity: Optional<any Duration> = .none
+	) throws where S.Element == Float64 {
+		let sr = (interval.isNumeric && interval.value > 0)
+			? (Float64(interval.timescale) / Float64(interval.value))
+			: 48_000.0
+		let blk = capacity.map { max(1, $0.samples(sampleRate: sr)) }
+		try self.import(stream: stream, sampleRate: sr, blockSize: blk)
 	}
 }

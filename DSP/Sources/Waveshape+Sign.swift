@@ -1,56 +1,40 @@
 //
 //  Waveshape+Sign.swift
-//  MUTE
+//  MUTE.DSP — Magnitude & Sign Waveshapers (`abs`, `nabs`, `copysign`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import typealias Accelerate.vForce
-@usableFromInline
-enum Sign {
-	@usableFromInline
-	struct Abs: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.absolute(x, result: &y)
+
+import Foundation
+
+public enum SignOps {
+	public enum AbsOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vAbs(x, into: y, count: count)
 		}
 	}
-	@usableFromInline
-	struct Nabs: OperatorUnary.Static.DSP {
-		@usableFromInline let operand: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.negativeAbsolute(x, result: &y)
+
+	public enum NabsOp<Element: DSPScalar>: UnaryKernelOp {
+		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vNabs(x, into: y, count: count)
 		}
 	}
-	@usableFromInline
-	struct Copysign: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.copysign(magnitudes: x, signs: y, result: &z)
+
+	public enum CopysignOp<Element: DSPScalar>: BinaryKernelOp {
+		@inlinable public static var defaultScalar: Element { 1 }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			Element.vvCopysign(mag: lhs, sign: rhs, into: out, count: count)
 		}
-	}
-	@usableFromInline
-	struct Mod: OperatorBinary.DSP {
-		@usableFromInline let lhs: Stream
-		@usableFromInline let rhs: Stream
-		@inlinable @inline(__always)
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vForce.truncatingRemainder(dividends: x, divisors: y, result: &z)
+		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+			if rhs < .zero { Element.vNabs(lhs, into: out, count: count) } else { Element.vAbs(lhs, into: out, count: count) }
+		}
+		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			let m = Swift.abs(lhs)
+			for i in 0..<count { out[i] = rhs[i] < .zero ? -m : m }
 		}
 	}
 }
-public func abs(_ x: Stream) -> some Stream {
-	Sign.Abs(operand: x)
-}
-public func nabs(_ x: Stream) -> some Stream {
-	Sign.Nabs(operand: x)
-}
-public func copysign(magnitudes: Stream, signs: Stream) -> some Stream {
-	Sign.Copysign(lhs: magnitudes, rhs: signs)
+
+@inlinable public func abs<S: Stream>(_ x: S) -> UnaryOp.He<SignOps.AbsOp<S.Element>, S> { UnaryOp.He(operand: x) }
+@inlinable public func nabs<S: Stream>(_ x: S) -> UnaryOp.He<SignOps.NabsOp<S.Element>, S> { UnaryOp.He(operand: x) }
+@inlinable public func copysign<M: Stream, S: Stream>(magnitudes: M, signs: S) -> BinaryOp.Ar<SignOps.CopysignOp<M.Element>, M, S> where M.Element == S.Element {
+	BinaryOp.Ar(lhs: magnitudes, rhs: signs)
 }

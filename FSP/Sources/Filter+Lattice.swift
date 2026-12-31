@@ -1,124 +1,223 @@
 //
-//  Special+Lattice.swift
-//  MUTE
+//  Filter+Lattice.swift
+//  MUTE.FSP — All-Pole / PARCOR Lattice Filter (`Filter.Lattice.Kr` & `Filter.Lattice.Ar`)
 //
-//  Created by Kota on 5/11/26.
-//
-import func DSP.`repeat`
-import typealias Accelerate.vDSP
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import func Accelerate.vDSP_wienerD
-import typealias CoreMedia.CMTime
-import protocol DSP.Stream
-import typealias DSP.Filter
-import typealias DSP.Instance
-import func KSP.lattice_filter_create
-import func KSP.lattice_filter_destroy
-import func KSP.lattice_filter_static
-import func KSP.lattice_filter_active
-import typealias Auxiliary.Autorelease
-import typealias Synchronization.Mutex
-import func simd.fma
+
+import Accelerate
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
 import Signal
-extension Filter {
-    @usableFromInline
-    enum Lattice {
-        @usableFromInline
-        struct Kr<Signal: SignalProtocol<(Int, Kernel)>, Kernel: Filter.Kernel<Float64>> {
-            @usableFromInline let x₀: Stream
-            @usableFromInline let p₀: Signal
-            @usableFromInline let order: Int
-        }
-        @usableFromInline
-        struct Ar {
-            @usableFromInline let x₀: Stream
-            @usableFromInline let p₀: Stream
-        }
-    }
-}
-extension Filter.Lattice.Kr: Stream {
-    @inlinable
-    var count: Int {
-        x₀.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let xₖ = try x₀(interval: interval, capacity: capacity, instance: &instance)
-        let object = Autorelease.Object(object: lattice_filter_create(order, x₀.count)) {
-            lattice_filter_destroy($0)
-        }
-        let parcor = Mutex<Array<Float64>>(.init(repeating: .zero, count: order * x₀.count))
-        let cancel = p₀.flatMap { k, v in
-            v.coefficient(for: interval).map { (k ,$0) }
-        }.sink {
-            switch $0 {
-            case 0..<object.reference.pointee.c:
-                let value = $1.prefix(object.reference.pointee.n)
-                let range = $0 * object.reference.pointee.n ..< $0 * object.reference.pointee.n + value.count
-                parcor.withLock {
-                    $0.replaceSubrange(range, with: value)
-                    $0.replaceSubrange(range.upperBound..<range.lowerBound+object.reference.pointee.n,
-                                       with: repeatElement(0, count: object.reference.pointee.n - value.count))
-                }
-            default:
-                assertionFailure("out of range")
-            }
-        }
-        instance.store(cancel, interval: interval, capacity: capacity)
-        return {
-            xₖ($0, $1, $2, $3)
-            lattice_filter_static(object.reference,
-                                  parcor.withLock(\.self), object.reference.pointee.n,
-                                  $2, $3,
-                                  $2, $3,
-                                  $1)
-        }
-    }
-}
-extension Filter.Lattice.Ar: Stream {
-    @inlinable
-    var count: Int {
-        x₀.count
-    }
-    @inlinable
-    func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        let xₖ = try x₀(interval: interval, capacity: capacity, instance: &instance)
-        let pₖ = try p₀(interval: interval, capacity: capacity, instance: &instance)
-        let object = Autorelease.Object(object: lattice_filter_create(p₀.count, x₀.count)) {
-            lattice_filter_destroy($0)
-        }
-        return { moment, length, target, stride in
-            xₖ(moment, length, target, stride)
-            withUnsafeTemporaryAllocation(of: Float64.self, capacity: object.reference.pointee.n * length) {
-                guard case.some(let source) = $0.baseAddress else { return }
-                pₖ(moment, length, source, length)
-                lattice_filter_active(object.reference,
-                                      source, length,
-                                      target, stride,
-                                      target, stride,
-                                      length)
-            }
-        }
-    }
-}
-public func filter(_ source: Stream, stg pₙ: some Signal<(Int, some Filter.Kernel<Float64>)>, order: Int) -> some Stream {
-    Filter.Lattice.Kr(x₀: source, p₀: pₙ, order: order)
-}
-public func filter(_ source: Stream, stg pₙ: some Signal<some Filter.Kernel<Float64>>, order: Int) -> some Stream {
-    filter(source, stg: pₙ.repeat(count: source.count), order: order)
-}
-public func filter(_ source: Stream, stg pₙ: some Sequence<some Filter.Kernel<Float64>>, order: Int) -> some Stream {
-    filter(source, stg: pₙ.prefix(count: source.count), order: order)
-}
-public func filter(_ source: Stream, stg pₙ: some Filter.Kernel<Float64>) -> some Stream {
-    filter(source, stg: `repeat`(pₙ, count: source.count), order: pₙ.count)
-}
-@_disfavoredOverload
-public func filter(_ source: Stream, stg pₙ: Float64...) -> some Stream {
-    filter(source, stg: pₙ)
-}
-public func filter(_ source: Stream, stg parcor: Stream) -> some Stream {
-    Filter.Lattice.Ar(x₀: source, p₀: parcor)
+
+extension DSP.Filter {
+	public enum Lattice {
+		public struct Kr<Source: DSP.Stream, Sig: Signal, K: DSP.Filter.Kernel<Float64>>: DSP.Stream, _GraphRewrite
+		where Sig.Element == (Int, K) {
+			public typealias Element = Source.Element
+			public let x₀: Source
+			public let p₀: Sig
+			public let filterChannels: Int
+			public let order: Int
+
+			public init(x₀: Source, p₀: Sig, filterChannels: Int? = nil, order: Int) {
+				self.x₀ = x₀
+				self.p₀ = p₀
+				self.filterChannels = filterChannels ?? x₀.count
+				self.order = order
+			}
+
+			@inlinable
+			public var count: Int { fspPreviewBroadcast(x₀.count, filterChannels) }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let xk = try x₀(sampleRate: sampleRate, capacity: capacity)
+				let xc = xk.count
+				let fc = filterChannels
+				let outCh = try strictBroadcast(lhs: xc, rhs: fc)
+				let ord = max(1, order)
+				let interval = CMTime(value: 1, timescale: CMTimeScale(clamping: Int(sampleRate.rounded())))
+
+				let obj = Autorelease.Object(object: lattice_filter_create(ord, outCh)) { lattice_filter_destroy($0) }
+				let parcorBox = TripleBufferMailbox<Float64>(count: outCh * ord, repeating: 0.0)
+				let bag = SubscriptionBag()
+
+				let flat = p₀.flatMap { pair -> MapSignal<K.KernelCoefficients, (Int, K.B)> in
+					let (idx, k) = pair
+					return k.coefficient(for: interval).map { (idx, $0) }
+				}
+				bag.insert(flat.subscribe { [parcorBox] pair in
+					let (idx, coeffs) = pair
+					parcorBox.writeBatch { buf in
+						if fc == 1 {
+							for ch in 0..<outCh {
+								let base = ch * ord
+								var j = 0
+								for v in coeffs.prefix(ord) { buf[base + j] = v; j += 1 }
+								while j < ord { buf[base + j] = 0.0; j += 1 }
+							}
+						} else if idx >= 0 && idx < outCh {
+							let base = idx * ord
+							var j = 0
+							for v in coeffs.prefix(ord) { buf[base + j] = v; j += 1 }
+							while j < ord { buf[base + j] = 0.0; j += 1 }
+						}
+					}
+				})
+
+				let elemBytes = align64(xc * capacity * MemoryLayout<Element>.stride)
+				let f64Bytes = align64(outCh * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = elemBytes + f64Bytes
+
+				return DSP.Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + xk.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let pPtr = withExtendedLifetime(bag) { parcorBox.readPointer() }
+					let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+					xk.render(ctx.advancingWorkspace(by: totalScratch), xBuf)
+
+					let f64Mem = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					for ch in 0..<outCh {
+						let src = xBuf.channelPointer(xc == 1 ? 0 : ch)
+						let dst = f64Mem.advanced(by: ch * n)
+						for i in 0..<n { dst[i] = src[i].float64Value }
+					}
+					lattice_filter_static(obj.reference, pPtr, ord, f64Mem, n, f64Mem, n, n)
+					for ch in 0..<outCh {
+						let src = f64Mem.advanced(by: ch * n)
+						let dst = out.channelPointer(ch)
+						for i in 0..<n { dst[i] = Element(src[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(x₀, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(x₀: _weakenStreamBackEdges(x₀, targeting: ids), p₀: p₀, filterChannels: filterChannels, order: order)
+			}
+		}
+
+		public struct Ar<Source: DSP.Stream, ParcorStream: DSP.Stream>: DSP.Stream, _GraphRewrite
+		where Source.Element == ParcorStream.Element {
+			public typealias Element = Source.Element
+			public let x₀: Source
+			public let p₀: ParcorStream
+
+			public init(x₀: Source, p₀: ParcorStream) {
+				self.x₀ = x₀
+				self.p₀ = p₀
+			}
+
+			@inlinable
+			public var count: Int { x₀.count }
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				let xk = try x₀(sampleRate: sampleRate, capacity: capacity)
+				let pk = try p₀(sampleRate: sampleRate, capacity: capacity)
+				let xc = xk.count
+				let pc = pk.count
+				guard xc > 0, pc > 0 else { throw DSPError.invalidChannelCount(min(xc, pc)) }
+
+				let obj = Autorelease.Object(object: lattice_filter_create(pc, xc)) { lattice_filter_destroy($0) }
+				let elemBytes = align64(pc * capacity * MemoryLayout<Element>.stride)
+				let f64Bytes = align64((xc + pc) * capacity * MemoryLayout<Float64>.stride)
+				let totalScratch = elemBytes + f64Bytes
+				let childWS = max(xk.workspaceByteCount, pk.workspaceByteCount)
+
+				return DSP.Kernel(
+					count: xc,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: totalScratch + childWS
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					let n = ctx.frameCount
+					let subCtx = ctx.advancingWorkspace(by: totalScratch)
+					xk.render(subCtx, out)
+					let pBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: pc, frameCount: n, stride: n)
+					pk.render(subCtx, pBuf)
+
+					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
+					let pF64 = xF64.advanced(by: xc * n)
+					for ch in 0..<xc {
+						let s = out.channelPointer(ch)
+						let d = xF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+					for ch in 0..<pc {
+						let s = pBuf.channelPointer(ch)
+						let d = pF64.advanced(by: ch * n)
+						for i in 0..<n { d[i] = s[i].float64Value }
+					}
+					lattice_filter_active(obj.reference, pF64, n, xF64, n, xF64, n, n)
+					for ch in 0..<xc {
+						let s = xF64.advanced(by: ch * n)
+						let d = out.channelPointer(ch)
+						for i in 0..<n { d[i] = Element(s[i]) }
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(x₀, into: &anchors)
+				_collectStreamAnchors(p₀, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(x₀: _weakenStreamBackEdges(x₀, targeting: ids), p₀: _weakenStreamBackEdges(p₀, targeting: ids))
+			}
+		}
+	}
 }
 
+public func filter<S: DSP.Stream, K: DSP.Filter.Kernel<Float64>, Sig: Signal<(Int, K)>>(
+	_ source: S,
+	stg pₙ: Sig,
+	order: Int
+) -> DSP.Filter.Lattice.Kr<S, Sig, K> {
+	DSP.Filter.Lattice.Kr(x₀: source, p₀: pₙ, filterChannels: source.count, order: order)
+}
+
+public func filter<S: DSP.Stream, K: DSP.Filter.Kernel<Float64>, Sig: Signal<K>>(
+	_ source: S,
+	stg pₙ: Sig,
+	order: Int
+) -> DSP.Filter.Lattice.Kr<S, MapSignal<Sig, (Int, K)>, K> {
+	DSP.Filter.Lattice.Kr(x₀: source, p₀: pₙ.map { (0, $0) }, filterChannels: 1, order: order)
+}
+
+public func filter<S: DSP.Stream, K: DSP.Filter.Kernel<Float64>, C: Collection<K>>(
+	_ source: S,
+	stg pₙ: C,
+	order: Int
+) -> DSP.Filter.Lattice.Kr<S, SequenceSignal<Array<(Int, K)>>, K> where C: Sendable {
+	let indexed = Array(pₙ.enumerated().map { ($0.offset, $0.element) }).signal
+	return DSP.Filter.Lattice.Kr(x₀: source, p₀: indexed, filterChannels: pₙ.count, order: order)
+}
+
+public func filter<S: DSP.Stream, K: DSP.Filter.Kernel<Float64>>(
+	_ source: S,
+	stg pₙ: K
+) -> DSP.Filter.Lattice.Kr<S, JustSignal<(Int, K)>, K> {
+	DSP.Filter.Lattice.Kr(x₀: source, p₀: JustSignal((0, pₙ)), filterChannels: 1, order: pₙ.count)
+}
+
+@_disfavoredOverload
+public func filter<S: DSP.Stream>(_ source: S, stg pₙ: Float64...) -> DSP.Filter.Lattice.Kr<S, JustSignal<(Int, [Float64])>, [Float64]> {
+	filter(source, stg: pₙ)
+}
+
+public func filter<S: DSP.Stream, P: DSP.Stream>(_ source: S, stg parcor: P) -> DSP.Filter.Lattice.Ar<S, P>
+where S.Element == P.Element {
+	DSP.Filter.Lattice.Ar(x₀: source, p₀: parcor)
+}

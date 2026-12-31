@@ -1,143 +1,73 @@
 //
 //  Generator+Rec.swift
-//  MUTE
+//  MUTE.DSP — Pulse-Width Modulated Rectangular Waveform Generator (`Rec.Kr` & `Rec.Ar`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-@usableFromInline
-enum Rec {
-	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Float64)>>: OperatorBinary.LHSDSP {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let signal: Signal
-		@inlinable
-		var lhs: Stream { phasor }
-		@inlinable
-		var rhs: Signal { signal }
-		@inlinable
-		var initial: Float64 { 0.5 }
-		@inlinable
-		func`operator`(x: some AccelerateBuffer<Float64>, y: Float64, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.limit(x, limit: y, withOutputConstant: -1, result: &z)
-		}
+
+import Foundation
+import Signal
+
+public enum RecPhaseOp<Element: DSPScalar>: BinaryKernelOp {
+	@inlinable public static var defaultScalar: Element { Element(0.5) }
+
+	@inlinable
+	public static func sample(phase pRaw: Float64, ratio rRaw: Float64) -> Element {
+		var p = pRaw - pRaw.rounded(.down)
+		if p < 0 { p += 1.0 }
+		return (p < rRaw) ? 1 : -1
 	}
-	@usableFromInline
-	struct Ar: OperatorBinary.DSP {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let stream: Stream
-		@inlinable
-		var lhs: Stream { phasor }
-		@inlinable
-		var rhs: Stream { stream }
-		@inlinable
-		func `operator`(x: some AccelerateBuffer<Float64>, y: some AccelerateBuffer<Float64>, z: inout some AccelerateMutableBuffer<Float64>) {
-			vDSP.subtract(x, y, result: &z)
-			vDSP.limit(z, limit: 0, withOutputConstant: -1, result: &z)
-		}
+
+	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: rhs[i].float64Value) }
 	}
-}
-// Phase
-public func rec(phase: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	Rec.Kr(phasor: phase, signal: ratio)
-}
-public func rec(phase: Stream, ratio: some Signal<Float64>) -> some Stream {
-	rec(phase: phase, ratio: ratio.repeat(count: phase.count))
-}
-public func rec(phase: Stream, ratio: some Sequence<Float64>) -> some Stream {
-	rec(phase: phase, ratio: ratio.prefix(count: phase.count))
-}
-public func rec(phase: Stream, ratio: Float64) -> some Stream {
-	rec(phase: phase, ratio: `repeat`(ratio, count: phase.count))
-}
-public func rec(phase: Stream, ratio: Stream) -> some Stream {
-	Rec.Ar(phasor: phase, stream: ratio)
-}
-// Freqs Stream
-public func rec(freqs: Stream, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: Stream, ratio: some Signal<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: Stream, ratio: some Sequence<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: Stream, ratio: Float64) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: Stream, ratio: Stream) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs Signal
-public func rec(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<(Int, Float64)>, count: Int) -> some Stream {
-	rec(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func rec(freqs: some Signal<(Int, Frequency)>, ratio: some Signal<Float64>, count: Int) -> some Stream {
-	rec(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func rec(freqs: some Signal<(Int, Frequency)>, ratio: some Sequence<Float64>, count: Int) -> some Stream {
-	rec(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func rec(freqs: some Signal<(Int, Frequency)>, ratio: Float64, count: Int) -> some Stream {
-	rec(phase: phasor(freqs: freqs, count: count), ratio: ratio)
-}
-public func rec(freqs: some Signal<(Int, Frequency)>, ratio: Stream) -> some Stream {
-	rec(phase: phasor(freqs: freqs, count: ratio.count), ratio: ratio)
-}
-// Freqs Signal
-public func rec(freqs: some Signal<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Signal<Frequency>, ratio: some Signal<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Signal<Frequency>, ratio: some Sequence<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Signal<Frequency>, ratio: Float64) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Signal<Frequency>, ratio: Stream) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs Sequence
-public func rec(freqs: some Collection<Frequency>, ratio: some Signal<(Int, Float64)>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Collection<Frequency>, ratio: some Signal<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Collection<Frequency>, ratio: some Sequence<Float64>) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Collection<Frequency>, ratio: Float64) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-public func rec(freqs: some Collection<Frequency>, ratio: Stream) -> some Stream {
-	rec(phase: phasor(freqs: freqs), ratio: ratio)
-}
-// Freqs
-@_disfavoredOverload
-public func rec(freqs: Frequency..., ratio: some Signal<(Int, Float64)>) -> some Stream {
-	rec(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func rec(freqs: Frequency..., ratio: some Signal<Float64>) -> some Stream {
-	rec(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func rec(freqs: Frequency..., ratio: some Sequence<Float64>) -> some Stream {
-	rec(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func rec(freqs: Frequency..., ratio: Float64) -> some Stream {
-	rec(freqs: freqs, ratio: ratio)
-}
-@_disfavoredOverload
-public func rec(freqs: Frequency..., ratio: Stream) -> some Stream {
-	rec(freqs: freqs, ratio: ratio)
+	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let r = rhs.float64Value
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: r) }
+	}
+	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+		let p = lhs.float64Value
+		for i in 0..<count { out[i] = sample(phase: p, ratio: rhs[i].float64Value) }
+	}
 }
 
+@inlinable
+public func rec<P: Stream, R: Stream>(phase: P, ratio: R) -> BinaryOp.Ar<RecPhaseOp<P.Element>, P, R> where P.Element == R.Element {
+	BinaryOp.Ar(lhs: phase, rhs: ratio)
+}
+
+@inlinable
+public func rec<P: Stream>(phase: P, ratio: P.Element = P.Element(0.5)) -> BinaryOp.ScalarHe<RecPhaseOp<P.Element>, P> {
+	BinaryOp.ScalarHe(stream: phase, scalar: ratio, scalarIsLHS: false)
+}
+
+@inlinable
+public func rec<P: Stream, Sig: Signal>(phase: P, ratio: Sig) -> BinaryOp.Kr<RecPhaseOp<P.Element>, P, Sig> where Sig.Element == P.Element {
+	BinaryOp.Kr(stream: phase, control: ratio, controlCount: 1, scalarIsLHS: false) { (0, $0) }
+}
+
+@inlinable
+public func rec<F: Stream>(freqs: F, ratio: F.Element = F.Element(0.5)) -> BinaryOp.ScalarHe<RecPhaseOp<F.Element>, Phasor.Ar<F>> {
+	rec(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+@inlinable
+public func rec<F: Stream, R: Stream>(freqs: F, ratio: R) -> BinaryOp.Ar<RecPhaseOp<F.Element>, Phasor.Ar<F>, R> where F.Element == R.Element {
+	rec(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+public func rec<FSig: Signal, F: Frequency>(
+	freqs: FSig,
+	ratio: Float64 = 0.5
+) -> BinaryOp.ScalarHe<RecPhaseOp<Float64>, Phasor.Kr<Float64, FSig>> where FSig.Element == F {
+	rec(phase: phasor(Float64.self, freqs: freqs), ratio: ratio)
+}
+
+@_disfavoredOverload
+public func rec(freqs: (any Frequency)..., ratio: Float64 = 0.5) -> BinaryOp.ScalarHe<RecPhaseOp<Float64>, Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>> {
+	rec(phase: phasor(freqs: freqs), ratio: ratio)
+}
+
+@_disfavoredOverload
+public func rec<R: Stream>(freqs: (any Frequency)..., ratio: R) -> BinaryOp.Ar<RecPhaseOp<Float64>, Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>, R>
+where R.Element == Float64 {
+	rec(phase: phasor(freqs: freqs), ratio: ratio)
+}

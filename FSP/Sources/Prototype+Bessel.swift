@@ -6,9 +6,7 @@
 //
 import typealias ESP.Polynomial
 import protocol Accelerate.AccelerateBuffer
-import protocol DSP.Stream
-import protocol DSP.Frequency
-import func DSP.filter
+import DSP
 import func simd.length_squared
 import Signal
 import typealias Numerics.Complex128
@@ -47,96 +45,71 @@ func bessel(hpf order: Int) -> (Array<(SIMD2<Float64>, SIMD2<Float64>)>, Array<(
         (SIMD3<Float64>($0.magnitudeSquared, 0, 0), SIMD3<Float64>($0.magnitudeSquared, -2*$0.real, 1))
     })
 }
-public func filter(_ source: Stream, lpf ω₀: some Signal<Frequency>, bessel order: Int) -> some Stream {
-//	let (H₁, H₂) = bessel(lpf: order)
-//	assert(H₁.count + 2 * H₂.count == order)
-//	return Prototype.Kr(x₀: source, ω₀: ω₀, H₁: H₁, H₂: H₂)
-    let Aₛ = bessel(count: order).map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.suffix(1).update(fromContentsOf: Aₛ.suffix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<(Int, Freq)>, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let last = Aₛ.last { Bₛ[Bₛ.count - 1] = last }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, lpf ω₀: some Sequence<Frequency>, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.suffix(1).update(fromContentsOf: Aₛ.suffix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: some Signal<Freq>, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let last = Aₛ.last { Bₛ[Bₛ.count - 1] = last }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, lpf ω₀: Frequency, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.suffix(1).update(fromContentsOf: Aₛ.suffix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, lpf ω₀: Seq, bessel order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let Aₛ = bessel(count: order).map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let last = Aₛ.last { Bₛ[Bₛ.count - 1] = last }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+}
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let last = Aₛ.last { Bₛ[Bₛ.count - 1] = last }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, lpf ω₀: Frequency..., bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.suffix(1).update(fromContentsOf: Aₛ.suffix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, lpf ω₀: Freq..., bessel order: Int) -> some DSP.Stream<S.Element> {
+	filter(source, lpf: ω₀, bessel: order)
 }
-public func filter(_ source: Stream, lpf ω₀: Stream, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.suffix(1).update(fromContentsOf: Aₛ.suffix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, lpf ω₀: C, bessel order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let Aₛ = bessel(count: order).map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let last = Aₛ.last { Bₛ[Bₛ.count - 1] = last }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<(Int, Frequency)>, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<(Int, Freq)>, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).reversed().map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let first = Aₛ.first { Bₛ[0] = first }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: some Signal<Frequency>, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: some Signal<Freq>, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).reversed().map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let first = Aₛ.first { Bₛ[0] = first }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: some Sequence<Frequency>, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Seq: Sequence>(_ source: S, hpf ω₀: Seq, bessel order: Int) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
+	let Aₛ = bessel(count: order).reversed().map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let first = Aₛ.first { Bₛ[0] = first }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
-public func filter(_ source: Stream, hpf ω₀: Frequency, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq, bessel order: Int) -> some DSP.Stream<S.Element> {
+	let Aₛ = bessel(count: order).reversed().map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let first = Aₛ.first { Bₛ[0] = first }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }
 @_disfavoredOverload
-public func filter(_ source: Stream, hpf ω₀: Frequency..., bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, Freq: DSP.Frequency>(_ source: S, hpf ω₀: Freq..., bessel order: Int) -> some DSP.Stream<S.Element> {
+	filter(source, hpf: ω₀, bessel: order)
 }
-public func filter(_ source: Stream, hpf ω₀: Stream, bessel order: Int) -> some Stream {
-    let Aₛ = bessel(count: order).reversed().map(Float64.init)
-    let Bₛ = Array<Float64>(unsafeUninitializedCapacity: Aₛ.count) {
-        $0.initialize(repeating: .zero)
-        $1 = $0.prefix(1).update(fromContentsOf: Aₛ.prefix(1))
-    }
-    return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
+public func filter<S: DSP.Stream, C: DSP.Stream>(_ source: S, hpf ω₀: C, bessel order: Int) -> some DSP.Stream<S.Element> where S.Element == C.Element {
+	let Aₛ = bessel(count: order).reversed().map(Float64.init)
+	var Bₛ = [Float64](repeating: 0.0, count: Aₛ.count)
+	if let first = Aₛ.first { Bₛ[0] = first }
+	return filter(source, ω₀: ω₀, Bₛ: Bₛ, Aₛ: Aₛ)
 }

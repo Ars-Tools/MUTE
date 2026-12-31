@@ -37,16 +37,22 @@ struct ParameterSignalTests {
 
 		// Symbolic stream driven directly by AUParameter Signal
 		let stream = DSP.const(param.map(Float64.init))
-		var i1: Instance = [:]
-		var i2: Instance = [:]
-		let r1 = try stream(interval: CMTime(value: 1, timescale: 48_000), capacity: 64, instance: &i1)
-		let r2 = try stream(interval: CMTime(value: 1, timescale: 48_000), capacity: 64, instance: &i2)
+		let r1 = try stream(sampleRate: 48_000, capacity: 64)
+		let r2 = try stream(sampleRate: 48_000, capacity: 64)
+		let ws1 = r1.makeWorkspace()
+		let ws2 = r2.makeWorkspace()
 
 		param.value = 1234
 		var b1 = [Float64](repeating: 0, count: 64)
 		var b2 = [Float64](repeating: 0, count: 64)
-		r1(CMTime(value: 0, timescale: 48_000), 64, &b1, 64)
-		r2(CMTime(value: 0, timescale: 48_000), 64, &b2, 64)
+		b1.withUnsafeMutableBufferPointer { p in
+			let out = PlanarMutableBuffer<Float64>.strided(base: p.baseAddress!, channelCount: 1, frameCount: 64, stride: 64)
+			r1(RenderContext(sampleTime: 0, frameCount: 64, workspace: ws1.baseAddress), into: out)
+		}
+		b2.withUnsafeMutableBufferPointer { p in
+			let out = PlanarMutableBuffer<Float64>.strided(base: p.baseAddress!, channelCount: 1, frameCount: 64, stride: 64)
+			r2(RenderContext(sampleTime: 0, frameCount: 64, workspace: ws2.baseAddress), into: out)
+		}
 		#expect(abs(b1[63] - 1234.0) < 1e-5)
 		#expect(abs(b2[63] - 1234.0) < 1e-5)
 		_ = tree

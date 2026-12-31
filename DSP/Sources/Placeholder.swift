@@ -1,124 +1,227 @@
 //
-//  Generator+Placeholder.swift
-//  MUTE
+//  Placeholder.swift
+//  MUTE.DSP — Late-Bound Graph Anchor (`Placeholder<Element>`) & Host Input Bus Reader (`Input<Element>`)
 //
-//  Created by Kota on 12/1/25.
-//
-import typealias Accelerate.vDSP
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Auxiliary.Autorelease
-import os.log
-public enum Placeholder {
-    public struct Buffer {
-        @usableFromInline let stream: Int
-        @usableFromInline let period: Int
-        @usableFromInline let offset: Int
-        @usableFromInline let buffer: Autorelease.Memory
-    }
-    public final class Memory: Identifiable, @unchecked Sendable {
-        public let count: Int
-        @usableFromInline let store: Mutex<Optional<(UnsafePointer<Float64>, Int)>>
-        @inlinable
-        public init(stream: Int) {
-            count = stream
-            store = .init(.none)
-        }
-    }
+
+import Foundation
+import Synchronization
+
+/// Late-bound mutable graph anchor (`final class` with `var source: (any Stream<Element>)?`),
+/// enabling deferred graph wiring and cycle-free recursive graph patching.
+/// - Assigning `placeholder.source = expr` automatically weakens any direct or transitive back-edges targeting `self`.
+/// - Instantiating an unbound `Placeholder` (`source == nil` and `readsContextInputs == false`) throws `DSPError.unboundSource`.
+public final class Placeholder<Element: DSPScalar>: Stream, _GraphAnchorNode, _GraphRewrite, @unchecked Sendable {
+	public let count: Int
+	public let readsContextInputs: Bool
+
+	private struct State {
+		var source: (any Stream<Element>)?
+		var gate: UpdateGate
+	}
+	private let stateLock: Mutex<State>
+
+	public init(
+		count: Int,
+		readsContextInputs: Bool = false,
+		source: (any Stream<Element>)? = nil
+	) {
+		self.count = count
+		self.readsContextInputs = readsContextInputs
+		self.stateLock = Mutex(State(source: nil, gate: UpdateGate()))
+		if let initial = source {
+			self.source = initial
+		}
+	}
+
+	public var source: (any Stream<Element>)? {
+		get { stateLock.withLock { $0.source } }
+		set {
+			let rewritten = newValue.map { _weakenExistentialStream($0, for: self) }
+			stateLock.withLock { $0.source = rewritten }
+		}
+	}
+
+	/// Explicit weak-reference tap view onto `self`.
+	public var tap: Tap {
+		Tap(ref: .weak(WeakBox(self)), count: count)
+	}
+
+	public struct Tap: Stream, _GraphRewrite, Sendable {
+		@usableFromInline let ref: _AnchorRef<Placeholder<Element>>
+		public let count: Int
+
+		@usableFromInline
+		init(ref: _AnchorRef<Placeholder<Element>>, count: Int) {
+			self.ref = ref
+			self.count = count
+		}
+
+		public init(_ placeholder: Placeholder<Element>) {
+			self.ref = .strong(placeholder)
+			self.count = placeholder.count
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			if let obj = ref.object {
+				anchors.append(obj)
+			}
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			guard let obj = ref.object else { return self }
+			if ids.contains(obj._anchorID) {
+				return Self(ref: .weak(WeakBox(obj)), count: count)
+			}
+			return self
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			guard let target = ref.object else {
+				throw DSPError.unboundSource
+			}
+			return try target(sampleRate: sampleRate, capacity: capacity)
+		}
+	}
+
+	// MARK: _GraphAnchorNode & _GraphRewrite
+
+	public var _anchorID: ObjectIdentifier { ObjectIdentifier(self) }
+
+	public var _sharedGate: UpdateGate {
+		get { stateLock.withLock { $0.gate } }
+		set { stateLock.withLock { $0.gate = newValue } }
+	}
+
+	public func _canReachAnchor(_ targetID: ObjectIdentifier, visited: inout Set<ObjectIdentifier>) -> Bool {
+		let myID = _anchorID
+		if myID == targetID { return true }
+		if !visited.insert(myID).inserted { return false }
+		guard let src = stateLock.withLock({ $0.source }) else { return false }
+		var children: [any _GraphAnchorNode] = []
+		if let rw = src as? any _GraphRewrite {
+			rw._collectAnchors(into: &children)
+		}
+		for child in children {
+			if child._canReachAnchor(targetID, visited: &visited) {
+				return true
+			}
+		}
+		return false
+	}
+
+	public func _unifyCycleGates(targetID: ObjectIdentifier, gate: UpdateGate, visited: inout Set<ObjectIdentifier>) -> Bool {
+		let myID = _anchorID
+		if myID == targetID { return true }
+		if !visited.insert(myID).inserted { return false }
+		guard let src = stateLock.withLock({ $0.source }) else { return false }
+		var children: [any _GraphAnchorNode] = []
+		if let rw = src as? any _GraphRewrite {
+			rw._collectAnchors(into: &children)
+		}
+		var found = false
+		for child in children {
+			if child._unifyCycleGates(targetID: targetID, gate: gate, visited: &visited) {
+				found = true
+			}
+		}
+		if found {
+			self._sharedGate = gate
+		}
+		return found
+	}
+
+	public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+		anchors.append(self)
+	}
+
+	public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+		self
+	}
+
+	public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+		if ids.contains(_anchorID) {
+			return self.tap
+		}
+		return self
+	}
+
+	// MARK: Stream Compilation
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+		if let src = stateLock.withLock({ $0.source }) {
+			let k = try src(sampleRate: sampleRate, capacity: capacity)
+			let outCount = try strictBroadcast(lhs: count, rhs: k.count)
+			guard outCount == count else {
+				throw DSPError.incompatibleChannelBroadcast(lhs: count, rhs: k.count)
+			}
+			if k.count == count {
+				return k
+			}
+			let monoBytes = align64(capacity * MemoryLayout<Element>.stride)
+			let c = count
+			return Kernel(
+				count: c,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: monoBytes + k.workspaceByteCount
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let mono = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: ctx.frameCount)
+				k.render(ctx.advancingWorkspace(by: monoBytes), mono)
+				out.copy(from: PlanarBuffer(mono), frames: ctx.frameCount)
+			}
+		}
+		guard readsContextInputs else {
+			throw DSPError.unboundSource
+		}
+		let c = count
+		return Kernel(count: c, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+			if ctx.inputs.channelCount > 0 {
+				out.copy(from: ctx.inputs, frames: ctx.frameCount)
+			} else {
+				out.clear(frames: ctx.frameCount)
+			}
+		}
+	}
 }
-extension Placeholder.Memory: Effect {
-    public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws {
-        switch instance[.init(interval: interval, capacity: capacity, identity: id)] {
-        case.some(is Commit.Element):
-            break
-        case.none:
-            instance.updateValue({ [self] moment, length in
-                store.withLock { $0 = .none }
-            } as Commit.Element, forKey: .init(interval: interval, capacity: capacity, identity: id))
-        case.some:
-            throw TypedError.resourceConflict(of: self, interval: interval, capacity: capacity)
-        }
-    }
+
+/// Immutable value-type stream reading `RenderContext.inputs` (e.g., AUv3 / host audio input bus) with zero copy.
+public struct InputStream<Element: DSPScalar>: Stream, _GraphRewrite, Sendable {
+	public let count: Int
+	public let channelRange: Range<Int>
+
+	public init(count: Int, channelOffset: Int = 0) {
+		self.count = count
+		self.channelRange = channelOffset..<(channelOffset + max(0, count))
+	}
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+		let range = channelRange
+		let c = count
+		return Kernel(count: c, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+			let n = ctx.frameCount
+			if ctx.inputs.channelCount >= range.upperBound {
+				out.copy(from: ctx.inputs.sliceChannels(range), frames: n)
+			} else if ctx.inputs.channelCount == 1 && range.lowerBound == 0 {
+				out.copy(from: ctx.inputs, frames: n)
+			} else {
+				out.clear(frames: n)
+			}
+		}
+	}
+
+	public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+	public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 }
-extension Placeholder.Memory: Stream {
-    @inlinable
-    public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        try callAsFunction(interval: interval, capacity: capacity, instance: &instance) as Void
-        return { [self] in
-            switch store.withLock(\.self) {
-            case.some((let memory, let stride)):
-                DSP.copy(x: memory, ldx: stride,
-                         y: $2, ldy: $3,
-                         rows: count, cols: $1)
-            case.none:
-                os_log(.error, "placeholder is empty")
-                for var target in fold(start: $2, count: $1, stream: count, period: $3) {
-                    vDSP.clear(&target)
-                }
-            }
-        }
-    }
-}
-extension Placeholder.Memory {
-    @inlinable
-    public func set(memory: UnsafePointer<Float64>, stride: Int) {
-        store.withLock(unsafeBitCast({
-            $0 = (memory, stride)
-        } as (inout Optional<(UnsafePointer<Float64>, Int)>) -> sending Void,
-                                     to: (@Sendable(inout Optional<(UnsafePointer<Float64>, Int)>) -> sending Void).self))
-    }
-}
-extension Placeholder.Buffer {
-    @inlinable
-    public init(stream: Int, length: Int) {
-        self.stream = stream
-        period = length
-        offset = 0
-        buffer = .init(repeating: 0 as Float64, count: stream * length)
-    }
-}
-extension Placeholder.Buffer {
-    @inlinable
-    var memory: UnsafeMutablePointer<Float64> {
-        buffer.start.advanced(by: offset).assumingMemoryBound(to: Float64.self)
-    }
-}
-extension Placeholder.Buffer {
-    @inlinable
-    public func set(source: UnsafePointer<Float64>, stride: Int, length: Int) {
-        DSP.copy(x: source, ldx: stride,
-                 y: memory, ldy: period,
-                 rows: stream, cols: length)
-    }
-}
-extension Placeholder.Buffer: Stream {
-    @inlinable
-    public var count: Int {
-        stream
-    }
-    @inlinable
-    public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-        {
-            DSP.copy(x: memory, ldx: period,
-                     y: $2, ldy: $3,
-                     rows: stream, cols: $1)
-        }
-    }
-}
-extension Placeholder.Buffer: RandomAccessCollection {
-    @inlinable
-    public var startIndex: Int { 0 }
-    @inlinable
-    public var endIndex: Int { count }
-    @inlinable
-    public subscript(position: Int) -> Placeholder.Buffer {
-        self[position...position]
-    }
-    public subscript(bounds: some RangeExpression<Int>) -> Placeholder.Buffer {
-        let bounds = bounds.relative(to: startIndex..<endIndex)
-        return.init(stream: bounds.count,
-                    period: period,
-                    offset: offset + bounds.lowerBound * period * MemoryLayout<Float64>.stride,
-                    buffer: buffer)
-    }
+
+public func input<Element: DSPScalar>(
+	_ type: Element.Type = Float64.self,
+	count: Int,
+	channelOffset: Int = 0
+) -> InputStream<Element> {
+	InputStream<Element>(count: count, channelOffset: channelOffset)
 }

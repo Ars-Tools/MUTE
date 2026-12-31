@@ -1,266 +1,313 @@
 //
 //  Buffer.swift
-//  MUTE
+//  MUTE.DSP — Planar Ring / Offline Buffer & Generic `Buffer.Static<Element>`
 //
-//  Created by Kota on 7/10/R7.
-//
-import typealias Accelerate.vDSP
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMatrixBuffer
-import typealias Accelerate.AccelerateMatrixOrder
-import typealias Auxiliary.Autorelease
-import func Accelerate.vDSP_vclrD
-import func Accelerate.vDSP_vmulD
-import func Accelerate.vDSP_vsbmD
-import func Accelerate.vDSP_vmaD
-import func Accelerate.vDSP_vmsbD
-import func KSP.periodic_lookup_with_static
-import func KSP.periodic_lookup_with_active
+
+import Accelerate
+import CoreMedia
+import Darwin
+import Foundation
 import func KSP.mix_linear
-public struct Buffer: Sendable {
+import func KSP.periodic_lookup_with_static
+
+/// Concrete `Float64` planar circular/offline buffer (`[stream][period]`), backed by `MemorySlab`
+/// (supporting `.heap`, `.virtualMemory` `mmap`, and `.mappedFile(URL)`).
+/// Also serves as the namespace for `Buffer.Static<Element>`, `Buffer.Lazy<Element>`, `Buffer.Loop<Element>`, and `Buffer.Tap<Element>`.
+public struct Buffer: @unchecked Sendable {
 	public let stream: Int
 	public let period: Int
-	@usableFromInline let memory: Autorelease.Memory
+	@usableFromInline let slab: MemorySlab
 	@usableFromInline let offset: Int
-}
-extension Buffer {
-	@inlinable
-	public init(stream rows: Int, period cols: Int) {
-		stream = rows
-		period = cols
-		memory = .init(repeating: .zero as Float64, count: stream * period)
-		offset = 0
+
+	@usableFromInline
+	init(stream: Int, period: Int, slab: MemorySlab, offset: Int) {
+		self.stream = stream
+		self.period = period
+		self.slab = slab
+		self.offset = offset
 	}
-}
-extension Buffer: Buffer.Object {
-    @inlinable
-    public var count: Int {
-        stream
-    }
-    @inlinable
-    public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int) -> Buffer {
-        { moment, length in self }
-    }
-}
-extension Buffer {
-    @inlinable@_transparent
-    public var start: UnsafeMutablePointer<Float64> {
-        memory.start.advanced(by: offset).assumingMemoryBound(to: Float64.self)
-    }
-}
-extension Buffer {
-    @inlinable@_transparent
+
+	public typealias Object = BufferReadable
+
+	public init(stream rows: Int, period cols: Int, backing: MemoryBacking = .automatic()) {
+		let r = Swift.max(1, rows)
+		let c = Swift.max(1, cols)
+		let bytes = r * c * MemoryLayout<Float64>.stride
+		// Fallback to .heap if .automatic fails only under extreme pressure:
+		let allocated = (try? MemorySlab(byteCount: bytes, backing: backing))
+			?? (try! MemorySlab(byteCount: bytes, backing: .heap))
+		self.stream = rows
+		self.period = cols
+		self.slab = allocated
+		self.offset = 0
+	}
+
+	public var memoryBackingKind: MemorySlab.ResolvedKind {
+		slab.kind
+	}
+
+	@inlinable
+	@_transparent
+	public var start: UnsafeMutablePointer<Float64> {
+		slab.pointer.advanced(by: offset).assumingMemoryBound(to: Float64.self)
+	}
+
+	@inlinable
+	@_transparent
 	public var unsafeMutableBufferPointer: some Collection<UnsafeMutableBufferPointer<Float64>> {
-		// use lazy map to keep memory
 		Swift.stride(from: 0, to: stream * period, by: period).lazy.map {
 			UnsafeMutableBufferPointer(start: start.advanced(by: $0), count: period)
 		}
 	}
-}
-extension Buffer {
-    @inlinable@_transparent
+
+	@inlinable
+	@_transparent
 	public func withUnsafePointer<R>(_ body: (UnsafePointer<Float64>) throws -> R) rethrows -> R {
-		try body(memory.start.advanced(by: offset).assumingMemoryBound(to: Float64.self))
+		try body(UnsafePointer(start))
 	}
-    @inlinable@_transparent
+
+	@inlinable
+	@_transparent
 	public func withUnsafeMutablePointer<R>(_ body: (UnsafeMutablePointer<Float64>) throws -> R) rethrows -> R {
-		try body(memory.start.advanced(by: offset).assumingMemoryBound(to: Float64.self))
+		try body(start)
 	}
 }
-extension Buffer: DSP.Stream {
-    @inlinable@_transparent
-	public func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		{ // oneshot
-			let lower = $0.samples(for: interval)
-			let upper = lower + $1
+
+// MARK: - Buffer as One-Shot `Stream<Float64>`
+
+extension Buffer: Stream {
+	public typealias Element = Float64
+
+	@inlinable
+	public var count: Int { stream }
+
+	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Float64> {
+		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+		guard stream > 0 else { throw DSPError.invalidChannelCount(stream) }
+		let captured = self
+		return Kernel(count: stream, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+			let n = ctx.frameCount
+			let lower = Int(ctx.sampleTime)
+			let upper = lower + n
 			let range = lower..<upper
-			let valid = range.clamped(to: 0..<period)
-			for var target in fold(start: $2, count: $1, stream: stream, period: $3) {
-				vDSP.clear(&target[..<Swift.max(target.startIndex, Swift.min(target.endIndex, valid.lowerBound - range.lowerBound))])
-				vDSP.clear(&target[Swift.max(target.startIndex, Swift.min(target.endIndex, valid.upperBound - range.lowerBound))...])
+			let valid = range.clamped(to: 0..<captured.period)
+			out.clear(frames: n)
+			if !valid.isEmpty {
+				let dstOffset = valid.lowerBound - lower
+				for ch in 0..<captured.stream {
+					Float64.copy(
+						from: UnsafePointer(captured.start.advanced(by: ch * captured.period + valid.lowerBound)),
+						to: out.channelPointer(ch).advanced(by: dstOffset),
+						count: valid.count
+					)
+				}
 			}
-			DSP.copy(x: start.advanced(by: valid.lowerBound), ldx: period,
-					 y: $2.advanced(by: valid.lowerBound - range.lowerBound), ldy: $3,
-					 rows: stream, cols: valid.count)
 		}
 	}
 }
+
+// MARK: - Circular Ring, Lookup & Overlap-Add Operations on `Buffer`
+
 extension Buffer {
-    @inlinable@_transparent
+	@inlinable
+	@_transparent
+	func positiveMod(_ cursor: Int) -> Int {
+		guard period > 0 else { return 0 }
+		let r = cursor % period
+		return r >= 0 ? r : r + period
+	}
+
+	@inlinable
+	@_transparent
 	public func copy(cursor: Int, length: Int, target: UnsafeMutablePointer<Float64>, stride: Int) {
-		assert([(0, cursor), (length, period)].allSatisfy(<=))
-		let source = start
-		let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-		DSP.copy(x: source.advanced(by: base), ldx: period,
-				 y: target, ldy: stride,
-				 rows: stream, cols: head)
-		DSP.copy(x: source, ldx: period,
-				 y: target.advanced(by: head), ldy: stride,
-				 rows: stream, cols: tail)
+		guard length > 0, period > 0, stream > 0 else { return }
+		let source = UnsafePointer(start)
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		DSP.copy(x: source.advanced(by: base), ldx: period, y: target, ldy: stride, rows: stream, cols: head)
+		if tail > 0 {
+			DSP.copy(x: source, ldx: period, y: target.advanced(by: head), ldy: stride, rows: stream, cols: tail)
+		}
 	}
-}
-extension Buffer {
-    @inlinable@_transparent
+
+	@inlinable
+	@_transparent
 	public func copy(cursor: Int, length: Int, source: UnsafePointer<Float64>, stride: Int) {
-		assert([(0, cursor), (length, period)].allSatisfy(<=))
+		guard length > 0, period > 0, stream > 0 else { return }
 		let target = start
-		let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-		DSP.copy(x: source, ldx: stride,
-				 y: target.advanced(by: base), ldy: period,
-				 rows: stream, cols: head)
-		DSP.copy(x: source.advanced(by: head), ldx: stride,
-				 y: target, ldy: period,
-				 rows: stream, cols: tail)
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		DSP.copy(x: source, ldx: stride, y: target.advanced(by: base), ldy: period, rows: stream, cols: head)
+		if tail > 0 {
+			DSP.copy(x: source.advanced(by: head), ldx: stride, y: target, ldy: period, rows: stream, cols: tail)
+		}
+	}
+
+	@inlinable
+	@_transparent
+	public func read(cursor: UnsafePointer<Float64>, length: Int, target: UnsafeMutablePointer<Float64>, stride: Int) {
+		let source = UnsafePointer(start)
+		for ch in (0..<stream).reversed() {
+			periodic_lookup_with_static(
+				source.advanced(by: ch * period),
+				cursor,
+				target.advanced(by: ch * stride),
+				period,
+				length
+			)
+		}
+	}
+
+	@inlinable
+	@_transparent
+	public func flush(cursor: Int, length: Int) {
+		guard length > 0, period > 0, stream > 0 else { return }
+		let source = start
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		for ch in 0..<stream {
+			let p = source.advanced(by: ch * period)
+			vDSP_vclrD(p.advanced(by: base), 1, vDSP_Length(head))
+			if tail > 0 {
+				vDSP_vclrD(p, 1, vDSP_Length(tail))
+			}
+		}
+	}
+
+	@inlinable
+	@_transparent
+	public func fetch(cursor: Int, length: Int, window: UnsafePointer<Float64>, target: UnsafeMutablePointer<Float64>, stride: Int) {
+		guard length > 0, period > 0, stream > 0 else { return }
+		let source = UnsafePointer(start)
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		for ch in 0..<stream {
+			let s = source.advanced(by: ch * period)
+			let t = target.advanced(by: ch * stride)
+			vDSP_vmulD(window, 1, s.advanced(by: base), 1, t, 1, vDSP_Length(head))
+			if tail > 0 {
+				vDSP_vmulD(window.advanced(by: head), 1, s, 1, t.advanced(by: head), 1, vDSP_Length(tail))
+			}
+		}
+	}
+
+	@inlinable
+	@_transparent
+	public func merge(cursor: Int, length: Int, window: UnsafePointer<Float64>, source: UnsafePointer<Float64>, stride: Int) {
+		guard length > 0, period > 0, stream > 0 else { return }
+		let target = start
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		for ch in 0..<stream {
+			let s = source.advanced(by: ch * stride)
+			let t = target.advanced(by: ch * period)
+			vDSP_vmaD(window, 1, s, 1, t.advanced(by: base), 1, t.advanced(by: base), 1, vDSP_Length(head))
+			if tail > 0 {
+				vDSP_vmaD(window.advanced(by: head), 1, s.advanced(by: head), 1, t, 1, t, 1, vDSP_Length(tail))
+			}
+		}
+	}
+
+	@inlinable
+	@_transparent
+	public func blend(cursor: Int, length: Int, weight: UnsafePointer<Float64>, source: UnsafePointer<Float64>, stride: Int) {
+		guard length > 0, period > 0, stream > 0 else { return }
+		let target = start
+		let base = positiveMod(cursor)
+		let head = Swift.min(length, period - base)
+		let tail = Swift.max(0, length - head)
+		for ch in 0..<stream {
+			let s = source.advanced(by: ch * stride)
+			let t = target.advanced(by: ch * period)
+			mix_linear(t.advanced(by: base), s, weight, t.advanced(by: base), head)
+			if tail > 0 {
+				mix_linear(t, s.advanced(by: head), weight.advanced(by: head), t, tail)
+			}
+		}
 	}
 }
-// Direct Storing
+
+// MARK: - Generic `Buffer.Static<Element>` (`Float32` & `Float64`)
+
 extension Buffer {
-    @inlinable@inline(__always)@_transparent
-	public func copy(cursor: Int, length: Int, source: (borrowing UnsafeMutablePointer<Float64>, Int) -> Void) {
-        assertionFailure("deprecated")
-		assert([(0, cursor), (length, period)].allSatisfy(<=))
-        withUnsafeTemporaryAllocation(of: Float64.self, capacity: stream * length) {
-            guard let memory = $0.baseAddress else { return }
-            source(memory, length)
-            let target = start
-            let base = cursor % period
-            let head = Swift.min(length, period - base - 0)
-            let tail = Swift.max(0, base + length - period)
-            DSP.copy(x: memory, ldx: length,
-                     y: target.advanced(by: base), ldy: period,
-                     rows: stream, cols: head)
-            DSP.copy(x: memory.advanced(by: head), ldx: length,
-                     y: target, ldy: period,
-                     rows: stream, cols: tail)
-        }
+	/// Reference-counted static audio/wavetable sample buffer generic over `Element: DSPScalar`,
+	/// supporting `.heap`, `.virtualMemory` (`mmap`), and `.mappedFile(URL)` backing.
+	public final class Static<Element: DSPScalar>: Stream, @unchecked Sendable {
+		public let count: Int
+		public let period: Int
+		public let loop: Bool
+		public let storage: SharedRingStorage<Element>
+
+		public init(
+			count: Int,
+			period: Int,
+			loop: Bool = false,
+			backing: MemoryBacking = .automatic()
+		) throws {
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			guard period > 0 else { throw DSPError.invalidCapacity(period) }
+			self.count = count
+			self.period = period
+			self.loop = loop
+			self.storage = try SharedRingStorage<Element>(channelCount: count, period: period, backing: backing)
+		}
+
+		public convenience init(
+			channels: [[Element]],
+			loop: Bool = false,
+			backing: MemoryBacking = .automatic()
+		) throws {
+			let chCount = channels.count
+			let p = channels.map(\.count).max() ?? 0
+			try self.init(count: chCount, period: p, loop: loop, backing: backing)
+			for (ch, row) in channels.enumerated() where !row.isEmpty {
+				row.withUnsafeBufferPointer { buf in
+					Element.copy(from: buf.baseAddress!, to: storage.base.advanced(by: ch * p), count: row.count)
+				}
+			}
+		}
+
+		public var backingKind: MemorySlab.ResolvedKind {
+			storage.slab.kind
+		}
+
+		@inlinable
+		public func channelBuffer(_ channel: Int) -> UnsafeMutableBufferPointer<Element> {
+			precondition(channel >= 0 && channel < count)
+			return UnsafeMutableBufferPointer(start: storage.base.advanced(by: channel * period), count: period)
+		}
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let ring = storage
+			let chCount = count
+			let p = period
+			let isLoop = loop
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				let n = ctx.frameCount
+				if isLoop {
+					ring.readWindow(startSample: ctx.sampleTime, into: out, frameCount: n)
+				} else {
+					let lower = Int(ctx.sampleTime)
+					let valid = (lower..<(lower + n)).clamped(to: 0..<p)
+					out.clear(frames: n)
+					if !valid.isEmpty {
+						let dstOff = valid.lowerBound - lower
+						for ch in 0..<chCount {
+							Element.copy(
+								from: UnsafePointer(ring.base.advanced(by: ch * p + valid.lowerBound)),
+								to: out.channelPointer(ch).advanced(by: dstOff),
+								count: valid.count
+							)
+						}
+					}
+				}
+			}
+		}
 	}
-    @inlinable@inline(__always)@_transparent
-    public func copy(cursor: Int, length: Int, source: (Int, Int, borrowing UnsafeMutablePointer<Float64>, Int) -> Void) {
-        assert([(0, cursor), (length, period)].allSatisfy(<=))
-        let bank = start
-        let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-        if 0 < head {
-            source(   0, head, bank.advanced(by: base), period)
-        }
-        if 0 < tail {
-            source(head, tail, bank.advanced(by:    0), period)
-        }
-    }
-}
-// Feed
-extension Buffer {
-    @inlinable@_transparent
-    public func read(cursor: UnsafePointer<Float64>, length: Int, target: UnsafeMutablePointer<Float64>, stride: Int) {
-        let source = start
-        for stream in (0..<stream).reversed() {
-            periodic_lookup_with_static(source.advanced(by: stream * period),
-                                        cursor,
-                                        target.advanced(by: stream * stride),
-                                        period, length)
-        }
-    }
-}
-// OLA
-extension Buffer {
-    @inlinable@_transparent
-    public func flush(cursor: Int, length: Int) {
-        let source = start
-        let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-        for cursor in Swift.stride(from: source, to: source.advanced(by: stream * period), by: period) {
-            vDSP_vclrD(cursor.advanced(by: base), 1, .init(head))
-            vDSP_vclrD(cursor, 1, .init(tail))
-        }
-    }
-    @inlinable@_transparent
-    public func fetch(cursor: Int, length: Int, window: UnsafePointer<Float64>, target: UnsafeMutablePointer<Float64>, stride: Int) {
-        assert([(0, cursor), (length, period)].allSatisfy(<=))
-        let source = start
-        let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-        for offset in 0..<stream {
-            let source = source.advanced(by: offset * period)
-            let target = target.advanced(by: offset * stride)
-            vDSP_vmulD(window, 1,
-                       source.advanced(by: base), 1,
-                       target, 1,
-                       .init(head))
-            vDSP_vmulD(window.advanced(by: head), 1,
-                       source, 1,
-                       target.advanced(by: head), 1,
-                       .init(tail))
-        }
-    }
-    @inlinable@_transparent // OLA
-    public func merge(cursor: Int, length: Int, window: UnsafePointer<Float64>, source: UnsafePointer<Float64>, stride: Int) {
-        assert([(0, cursor), (length, period)].allSatisfy(<=))
-        let target = start
-        let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-        for offset in 0..<stream {
-            let source = source.advanced(by: offset * stride)
-            let target = target.advanced(by: offset * period)
-            vDSP_vmaD(window, 1,
-                      source, 1,
-                      target.advanced(by: base), 1,
-                      target.advanced(by: base), 1,
-                      .init(head))
-            vDSP_vmaD(window.advanced(by: head), 1,
-                      source.advanced(by: head), 1,
-                      target, 1,
-                      target, 1,
-                      .init(tail))
-        }
-    }
-    @inlinable@_transparent // mix(buffer, source, weight)
-    public func blend(cursor: Int, length: Int, weight: UnsafePointer<Float64>, source: UnsafePointer<Float64>, stride: Int) {
-        assert([(0, cursor), (length, period)].allSatisfy(<=))
-        let target = start
-        let base = cursor % period
-        let head = Swift.min(length, period - base - 0)
-        let tail = Swift.max(0, base + length - period)
-        for offset in 0..<stream {
-            let source = source.advanced(by: offset * stride)
-            let target = target.advanced(by: offset * period)
-            mix_linear(target.advanced(by: base),
-                       source,
-                       weight,
-                       target.advanced(by: base),
-                       head)
-            mix_linear(target,
-                       source.advanced(by: head),
-                       weight.advanced(by: head),
-                       target,
-                       tail)
-//            vDSP_vmsbD(weight, 1,
-//                       target.advanced(by: head.lowerBound), 1,
-//                       target.advanced(by: head.lowerBound), 1,
-//                       target.advanced(by: head.lowerBound), 1,
-//                       .init(head.count))
-//            vDSP_vmsbD(weight, 1,
-//                       source, 1,
-//                       target.advanced(by: head.lowerBound), 1,
-//                       target.advanced(by: head.lowerBound), 1,
-//                       .init(head.count))
-//            vDSP_vmsbD(weight.advanced(by: head.count), 1,
-//                       target, 1,
-//                       target, 1,
-//                       target, 1,
-//                       .init(tail.count))
-//            vDSP_vmsbD(weight.advanced(by: head.count), 1,
-//                       source.advanced(by: head.count), 1,
-//                       target, 1,
-//                       target, 1,
-//                       .init(tail.count))
-        }
-    }
 }

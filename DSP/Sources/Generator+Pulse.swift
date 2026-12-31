@@ -1,68 +1,99 @@
 //
 //  Generator+Pulse.swift
-//  MUTE
+//  MUTE.DSP — Periodic Unit-Impulse Train Generator (`Pulse.Ar`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Accelerate.vDSP
-import func KSP.calculus_differentiation
-@usableFromInline
-enum Pulse {
-	@usableFromInline
-	struct Ar {
-		@usableFromInline let phasor: Stream
-	}
-}
-extension Pulse.Ar: OperatorUnary.Latest.Raw {
-	@inlinable
-	var operand: Stream {
-		phasor
-	}
-	@inlinable
-	var initial: Float64 {
-		0
-	}
-	@inlinable
-	func `operator`(x: UnsafePointer<Float64>, ldx: Int,
-					y: UnsafeMutablePointer<Float64>, incy: Int,
-					z: UnsafeMutablePointer<Float64>, ldz: Int,
-					stream: Int, length: Int) {
-		withUnsafeTemporaryAllocation(of: Float64.self, capacity: length) {
-			for offset in 0..<stream {
-				let result = UnsafeMutableBufferPointer(start: z.advanced(by: offset * ldz), count: length)
-				vDSP.subtract(result.dropLast(1), result.dropFirst(1), result: &$0[1..<$0.count])
-				$0[0] = y[offset * incy] - ( result.first ?? .zero )
-				y[offset * incy] = result.last ?? .zero
-				vDSP.threshold($0, to: 0, with: .signedConstant(0.5), result: &$0[0..<$0.count])
-				vDSP.add(0.5, $0, result: &result[0..<$0.count])
+
+import Foundation
+import Signal
+
+public enum Pulse {
+	/// Detects phase wrap-around (or first sample at phase `0`) on `[0, 1)` phasor to emit a unit impulse (`1.0`).
+	public struct Ar<PhaseStream: Stream>: Stream, _GraphRewrite {
+		public typealias Element = PhaseStream.Element
+		public let phase: PhaseStream
+
+		public init(phase: PhaseStream) {
+			self.phase = phase
+		}
+
+		@inlinable
+		public var count: Int { phase.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let pk = try phase(sampleRate: sampleRate, capacity: capacity)
+			let chCount = pk.count
+			let state = Phasor.PhaseAccumulator(count: chCount)
+			// Initialize previous phase to `1.0` so `phase == 0.0` at Sample 0 emits a clean initial unit impulse:
+			for c in 0..<chCount { state.phases[c] = 1.0 }
+
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: pk.workspaceByteCount
+			) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					for c in 0..<chCount { state.phases[c] = 1.0 }
+				}
+				pk.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					var prev = state.phases[ch]
+					for i in 0..<n {
+						let cur = p[i].float64Value
+						p[i] = (cur < prev) ? 1 : .zero
+						prev = cur
+					}
+					state.phases[ch] = prev
+				}
 			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(phase, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(phase: _weakenStreamBackEdges(phase, targeting: ids))
 		}
 	}
 }
-public func pulse(phase phasor: Stream) -> some Stream {
-	Pulse.Ar(phasor: phasor)
+
+@inlinable
+public func pulse<P: Stream>(phase: P) -> Pulse.Ar<P> {
+	Pulse.Ar(phase: phase)
 }
-public func pulse(freqs: Stream) -> some Stream {
-	pulse(phase: phasor(freqs: freqs))
+
+@inlinable
+public func pulse<F: Stream>(freqs: F) -> Pulse.Ar<Phasor.Ar<F>> {
+	Pulse.Ar(phase: phasor(freqs: freqs))
 }
-public func pulse(freqs: some Signal<(Int, Frequency)>, count: Int) -> some Stream {
-	pulse(phase: phasor(freqs: freqs, count: count))
+
+public func pulse<Sig: Signal, F: Frequency>(freqs: Sig, count: Int) -> Pulse.Ar<Phasor.Kr<Float64, Sig>>
+where Sig.Element == (Int, F) {
+	Pulse.Ar(phase: phasor(Float64.self, freqs: freqs, count: count))
 }
-public func pulse(freqs: some Signal<Frequency>) -> some Stream {
-	pulse(phase: phasor(freqs: freqs))
+
+public func pulse<Sig: Signal, F: Frequency>(freqs: Sig) -> Pulse.Ar<Phasor.Kr<Float64, Sig>>
+where Sig.Element == F {
+	Pulse.Ar(phase: phasor(Float64.self, freqs: freqs))
 }
-public func pulse(freqs: some AsyncSequence<(Int, Frequency), Never> & Sendable, count: Int) -> some Stream {
-	pulse(phase: phasor(freqs: freqs, count: count))
+
+public func pulse<C: Collection>(freqs: C) -> Pulse.Ar<Phasor.Kr<Float64, SequenceSignal<Array<(Int, C.Element)>>>>
+where C.Element: Frequency {
+	Pulse.Ar(phase: phasor(Float64.self, freqs: freqs))
 }
-public func pulse(freqs: some AsyncSequence<Frequency, Never> & Sendable) -> some Stream {
-	pulse(phase: phasor(freqs: freqs))
-}
-public func pulse(freqs: some Collection<Frequency>) -> some Stream {
-	pulse(phase: phasor(freqs: freqs))
-}
+
 @_disfavoredOverload
-public func pulse(freqs: Frequency...) -> some Stream {
-	pulse(phase: phasor(freqs: freqs))
+public func pulse(freqs: (any Frequency)...) -> Pulse.Ar<Phasor.Kr<Float64, SequenceSignal<Array<(Int, any Frequency)>>>> {
+	Pulse.Ar(phase: phasor(freqs: freqs))
+}
+
+public func pulse<Element: DSPScalar>(
+	_ type: Element.Type,
+	freqs: Float64...
+) -> Pulse.Ar<Phasor.Kr<Element, SequenceSignal<Array<(Int, Float64)>>>> {
+	Pulse.Ar(phase: phasor(type, freqs: freqs))
 }

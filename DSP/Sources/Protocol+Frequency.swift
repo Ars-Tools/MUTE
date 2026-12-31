@@ -1,151 +1,192 @@
 //
 //  Protocol+Frequency.swift
-//  MUTE
+//  MUTE.DSP — Physical (Hz) & Normalized (Cycles/Sample) Frequency Protocol
 //
-//  Created by Kota on 7/10/R7.
-//
-import protocol Synchronization.AtomicRepresentable
-import typealias Accelerate.vDSP
-import func CoreMedia.CMTimeGetSeconds
-import func CoreMedia.CMTimeMultiply
-import func CoreMedia.CMTimeMultiplyByRatio
-import func CoreMedia.CMTimeMultiplyByFloat64
-import typealias Numerics.Rational64
-import typealias Numerics.Rational128
+
+import CoreMedia
+import Numerics
+import Synchronization
+
 public protocol Frequency: Sendable, Comparable, Equatable, AdditiveArithmetic {
 	@inlinable func multiply(time: CMTime) -> CMTime
 	@inlinable func increment(for time: CMTime) -> Float64
+	@inlinable func increment(sampleRate: Float64) -> Float64
 }
+
 extension Frequency {
-	@inlinable@inline(__always)@_transparent
+	@inlinable
+	@inline(__always)
 	public func increment(for time: CMTime) -> Float64 {
 		CMTimeGetSeconds(multiply(time: time))
 	}
 }
+
 extension Int32: Frequency {
-    @inlinable@inline(__always)@_transparent
+	@inlinable
+	@inline(__always)
 	public func multiply(time: CMTime) -> CMTime {
 		CMTimeMultiply(time, multiplier: self)
 	}
+
+	@inlinable
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		Float64(self) / sampleRate
+	}
 }
+
+extension Int: Frequency {
+	@inlinable
+	@inline(__always)
+	public func multiply(time: CMTime) -> CMTime {
+		CMTimeMultiply(time, multiplier: Int32(clamping: self))
+	}
+
+	@inlinable
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		Float64(self) / sampleRate
+	}
+}
+
 extension Rational64: Frequency {
-    @inlinable@inline(__always)@_transparent
+	@inlinable
+	@inline(__always)
 	public func multiply(time: CMTime) -> CMTime {
 		CMTimeMultiplyByRatio(time, multiplier: numerator, divisor: denominator)
 	}
+
+	@inlinable
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		(Float64(numerator) / Float64(denominator)) / sampleRate
+	}
 }
+
 extension Float64: Frequency {
-    @inlinable@inline(__always)@_transparent
+	@inlinable
+	@inline(__always)
 	public func multiply(time: CMTime) -> CMTime {
 		CMTimeMultiplyByFloat64(time, multiplier: self)
 	}
+
+	@inlinable
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		self / sampleRate
+	}
 }
-// Independed from Sampling Frequency
-public struct AngularFrequency: RawRepresentable & Sendable & BitwiseCopyable & Equatable & Hashable & AtomicRepresentable {
+
+extension Float32: Frequency {
+	@inlinable
+	@inline(__always)
+	public func multiply(time: CMTime) -> CMTime {
+		CMTimeMultiplyByFloat64(time, multiplier: Float64(self))
+	}
+
+	@inlinable
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		Float64(self) / sampleRate
+	}
+}
+
+/// Sample-rate-independent normalized frequency (cycles per sample).
+public struct AngularFrequency: RawRepresentable, Sendable, BitwiseCopyable, Equatable, Hashable, AtomicRepresentable {
 	public let rawValue: Rational128
-    @inlinable
-	public init(rawValue value: RawValue) {
+
+	@inlinable
+	public init(rawValue value: Rational128) {
 		rawValue = value
 	}
-}
-extension AngularFrequency {
-    @inlinable
-    public init(numerator: some BinaryInteger, denominator: some BinaryInteger) {
-        rawValue = .init(numerator: .init(numerator), denominator: .init(denominator))
-    }
-}
-extension AngularFrequency: AdditiveArithmetic {
-    @inlinable@inline(__always)@_transparent
-	public static func+(lhs: Self, rhs: Self) -> Self {
-		.init(rawValue: lhs.rawValue + rhs.rawValue)
+
+	@inlinable
+	public init(numerator: some BinaryInteger, denominator: some BinaryInteger) {
+		rawValue = .init(numerator: .init(numerator), denominator: .init(denominator))
 	}
-    @inlinable@inline(__always)@_transparent
-	public static func-(lhs: Self, rhs: Self) -> Self {
-		.init(rawValue: lhs.rawValue - rhs.rawValue)
-	}
-	public static let zero: AngularFrequency = .init(rawValue: .zero)
 }
+
+extension AngularFrequency: AdditiveArithmetic, Comparable {
+	public static let zero = AngularFrequency(rawValue: .zero)
+
+	@inlinable @inline(__always) public static func + (lhs: Self, rhs: Self) -> Self { .init(rawValue: lhs.rawValue + rhs.rawValue) }
+	@inlinable @inline(__always) public static func - (lhs: Self, rhs: Self) -> Self { .init(rawValue: lhs.rawValue - rhs.rawValue) }
+	@inlinable @inline(__always) public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
 extension AngularFrequency: Frequency {
-    @inlinable@inline(__always)@_transparent
+	@inlinable
+	@inline(__always)
 	public func multiply(time: CMTime) -> CMTime {
 		.init(value: .init(rawValue.numerator), timescale: .init(rawValue.denominator))
 	}
-    @inlinable@inline(__always)@_transparent
-    public static func > (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue > rhs.rawValue
-    }
-    @inlinable@inline(__always)@_transparent
-    public static func < (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
-    @inlinable@inline(__always)@_transparent
-    public static func <= (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue <= rhs.rawValue
-    }
-    @inlinable@inline(__always)@_transparent
-    public static func >= (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue >= rhs.rawValue
-    }
-    @inlinable@inline(__always)@_transparent
-    public static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.rawValue == rhs.rawValue
-    }
-}
-@usableFromInline
-enum θHz {
-	@usableFromInline
-	struct Ne {
-		@usableFromInline let source: Stream
-		@usableFromInline let factor: Float64
-	}
-}
-@usableFromInline
-enum Hzθ {
-	@usableFromInline
-	struct Ne {
-		@usableFromInline let source: Stream
-		@usableFromInline let factor: Float64
-	}
-}
-extension θHz.Ne: Stream {
+
 	@inlinable
-	var count: Int {
-		source.count
+	@inline(__always)
+	public func increment(sampleRate: Float64) -> Float64 {
+		Float64(rawValue.numerator) / Float64(rawValue.denominator)
 	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let stream = source.count
-		let factor = factor * interval.seconds
-		return {
-			kernel($0, $1, $2, $3)
-			for target in fold(start: $2, count: $1, stream: stream, period: $3) {
-                vDSP.multiply(factor, target, result: &target[0..<$1])
+}
+
+// MARK: - Unit Scaling Nodes (`Ne` — Structural / Sample-Rate Factor)
+
+public enum FrequencyUnit {
+	public struct HzToNormalized: Sendable {
+		public init() {}
+	}
+	public struct NormalizedToHz: Sendable {
+		public init() {}
+	}
+
+	public struct Ne<Source: Stream, Direction: Sendable>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let source: Source
+		public let factor: Float64
+		public let isForward: Bool
+
+		public init(source: Source, factor: Float64 = 1.0, isForward: Bool) {
+			self.source = source
+			self.factor = factor
+			self.isForward = isForward
+		}
+
+		@inlinable
+		public var count: Int { source.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+			let chCount = upstream.count
+			let scale = Element(isForward ? (factor / sampleRate) : (factor * sampleRate))
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: upstream.workspaceByteCount
+			) { ctx, out in
+				upstream.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let ptr = out.channelPointer(ch)
+					Element.vsMul(ptr, scale, into: ptr, count: n)
+				}
 			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(source: _weakenStreamBackEdges(source, targeting: ids), factor: factor, isForward: isForward)
 		}
 	}
 }
-extension Hzθ.Ne: Stream {
-	@inlinable
-	var count: Int {
-		source.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let stream = source.count
-		let factor = factor * interval.seconds
-		return {
-			kernel($0, $1, $2, $3)
-			for target in fold(start: $2, count: $1, stream: stream, period: $3) {
-                vDSP.divide(target, factor, result: &target[0..<$1])
-			}
-		}
-	}
+
+public func θ<S: Stream>(hz source: S) -> FrequencyUnit.Ne<S, FrequencyUnit.HzToNormalized> {
+	FrequencyUnit.Ne(source: source, factor: 1.0, isForward: true)
 }
-public func θ(hz source: Stream) -> some Stream {
-	θHz.Ne(source: source, factor: 1)
-}
-public func hz(θ source: Stream) -> some Stream {
-	Hzθ.Ne(source: source, factor: 1)
+
+public func hz<S: Stream>(θ source: S) -> FrequencyUnit.Ne<S, FrequencyUnit.NormalizedToHz> {
+	FrequencyUnit.Ne(source: source, factor: 1.0, isForward: false)
 }

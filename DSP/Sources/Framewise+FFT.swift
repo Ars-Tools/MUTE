@@ -1,141 +1,207 @@
 //
 //  Framewise+FFT.swift
-//  MUTE
+//  MUTE.DSP — Radix-2 STFT Overlap-Add Frame Processor (`Framewise.FFT.Ne`)
 //
-//  Created by Kota on 7/11/R7.
-//
-import typealias Synchronization.Mutex
-import func CoreMedia.CMTimeMultiply
-import typealias Accelerate.vDSP
-import typealias Accelerate.DSPDoubleSplitComplex
-import func Accelerate.vDSP_fftm_ziptD
-import func Accelerate.vDSP_create_fftsetupD
-import func Accelerate.vDSP_destroy_fftsetupD
-import func Accelerate.vDSP_vclrD
-import let Accelerate.kFFTRadix2
-import let Accelerate.kFFTDirection_Forward
-import let Accelerate.kFFTDirection_Inverse
-import typealias Numerics.Rational64
-import typealias Auxiliary.Autorelease
+
+import Accelerate
+import CoreMedia
+import Foundation
+import Numerics
+
 extension Framewise {
-	@usableFromInline
-	enum FFT {
-		@usableFromInline
-		struct Ne {
-			@usableFromInline let source: Stream
-			@usableFromInline let window: Window
-			@usableFromInline let stride: Stride
-			@usableFromInline let margin: Rational64
-			@usableFromInline let count: Int
-			@usableFromInline let scale: Float64
-			@usableFromInline let value: @Sendable (CMTime, Int) throws -> @Sendable (CMTime, ArraySlice<UnsafeMutableBufferPointer<Float64>>, ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>) -> Void
-		}
-	}
-}
-extension Framewise.FFT.Ne: Stream {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try source(interval: interval, capacity: capacity, instance: &instance)
-		let stream = (i: source.count, o: count)
-		let window = window.coefficients(for: interval)
-		let length = (window.count * Int(margin.numerator) - 1) / Int(margin.denominator) + 1
-		let log2n = MemoryLayout<Int>.size * 8 - length.leadingZeroBitCount
-		let frame = 1 << log2n
-		let scale = scale / Float64(frame)
-		let stride = switch stride {
-		case.absolute(let duration):
-			duration.samples(for: interval)
-		case.relative(let duration):
-			(window.count * Int(duration.numerator) - 1) / Int(duration.denominator) + 1
-		}
-		let worker = try value(interval, frame)
-		let period = capacity + frame
-		let buffer = Buffer(stream: stream.o + stream.i, period: period)
-		let object = switch vDSP_create_fftsetupD(.init(log2n), .init(kFFTRadix2)) {
-		case.some(let table):
-			Autorelease.Opaque(pointer: table) {
-				vDSP_destroy_fftsetupD($0)
-			}
-		case.none:
-			throw Error.failedToAllocate(OpaquePointer.self)
-		}
-		return { moment, length, target, bounds in
-			withUnsafeTemporaryAllocation(of: Float64.self, capacity: max((stream.o + stream.i + 1) * 2 * frame, stream.i * length)) {
-				guard let memory = $0.baseAddress else { return }
-				var p = DSPDoubleSplitComplex(realp: memory.advanced(by: (0 * stream.i + 0 * stream.o + 0) * frame),
-											  imagp: memory.advanced(by: (1 * stream.i + 0 * stream.o + 0) * frame))
-				var q = DSPDoubleSplitComplex(realp: memory.advanced(by: (2 * stream.i + 0 * stream.o + 0) * frame),
-											  imagp: memory.advanced(by: (2 * stream.i + 1 * stream.o + 0) * frame))
-				var b = DSPDoubleSplitComplex(realp: memory.advanced(by: (2 * stream.i + 2 * stream.o + 0) * frame),
-											  imagp: memory.advanced(by: (2 * stream.i + 2 * stream.o + 1) * frame))
-				let d = fold(start: memory, count: frame, stream: (stream.i * stream.o) * 2, period: frame) as Array
-				let i = (r: d[(stream.i * 0 + stream.o * 0)..<(stream.i * 1 + stream.o * 0)],
-						 i: d[(stream.i * 1 + stream.o * 0)..<(stream.i * 2 + stream.o * 0)])
-				var o = (r: d[(stream.i * 2 + stream.o * 0)..<(stream.i * 2 + stream.o * 1)],
-						 i: d[(stream.i * 2 + stream.o * 1)..<(stream.i * 2 + stream.o * 2)])
-				let cursor = moment.samples(for: interval)
-				let ic = switch ( cursor + window.count ) % period {
-				case let index: (
-					head: index..<min(index + length, period),
-					tail: 0..<max(0, index + length - period)
-				)}
-				let oc = switch ( cursor                ) % period {
-				case let index: (
-					head: index..<min(index + length, period),
-					tail: 0..<max(0, index + length - period)
-				)}
-				let ob = buffer.start
-				let ib = ob.advanced(by: stream.o * period)
-				kernel(moment, length, memory, length)
-				copy(x: memory, ldx: length,
-					 y: ib.advanced(by: ic.head.lowerBound), ldy: period,
-					 rows: stream.i, cols: ic.head.count)
-				copy(x: memory.advanced(by: ic.head.count), ldx: length,
-					 y: ib, ldy: period,
-					 rows: stream.i, cols: ic.tail.count)
-				let lower = ( ( cursor          - 1 ) / stride + 1 ) * stride
-				let upper = ( ( cursor + length - 1 ) / stride + 1 ) * stride
-				for offset in Swift.stride(from: lower, to: upper, by: stride) {
-					let index = offset % period
-					let head = index..<min(index + window.count, period)
-					let tail = 0..<max(0, index + window.count - period)
-					vDSP_vclrD(memory, 1, .init(stream.i * 2 * frame))
-					for (offset, target) in i.r.enumerated() {
-						let source = UnsafeBufferPointer(start: ib.advanced(by: offset * period), count: period)
-						vDSP.clear(&target[window.count..<target.count])
-						var target = target.extracting(..<window.count)
-						vDSP.multiply(window[..<head.count], source[head], result: &target[..<head.count])
-						vDSP.multiply(window[head.count...], source[tail], result: &target[head.count...])
-					}
-					vDSP_fftm_ziptD(object.pointer, &p, 1, .init(frame), &b, .init(log2n), .init(stream.i), .init(kFFTDirection_Forward))
-					worker(CMTimeMultiply(interval, multiplier: .init(offset)), i.r, i.i, &o.r, &o.i)
-					vDSP_fftm_ziptD(object.pointer, &q, 1, .init(frame), &b, .init(log2n), .init(stream.o), .init(kFFTDirection_Inverse))
-					for (offset, source) in o.r.enumerated() {
-						var source = source.extracting(..<window.count)
-						let target = UnsafeMutableBufferPointer(start: ob.advanced(by: offset * period), count: period)
-						vDSP.multiply(scale, source, result: &source)
-						vDSP.add(multiplication: (window[..<head.count], source[..<head.count]), target[head], result: &target[head])
-						vDSP.add(multiplication: (window[head.count...], source[head.count...]), target[tail], result: &target[tail])
-					}
+	public enum FFT {
+		private final class Views: @unchecked Sendable {
+			let storage: Buffer
+			let irSlice: ArraySlice<UnsafeMutableBufferPointer<Float64>>
+			let iiSlice: ArraySlice<UnsafeMutableBufferPointer<Float64>>
+			var orSlice: ArraySlice<UnsafeMutableBufferPointer<Float64>>
+			var oiSlice: ArraySlice<UnsafeMutableBufferPointer<Float64>>
+			init(storage: Buffer, inCh: Int, outCh: Int, frame: Int) {
+				self.storage = storage
+				let all = (0..<((inCh + outCh) * 2)).map { k in
+					UnsafeMutableBufferPointer(start: storage.start.advanced(by: k * frame), count: frame)
 				}
-				copy(x: ob.advanced(by: oc.head.lowerBound), ldx: period,
-					 y: target, ldy: bounds,
-					 rows: stream.o, cols: oc.head.count)
-				copy(x: ob, ldx: period,
-					 y: target.advanced(by: oc.head.count), ldy: bounds,
-					 rows: stream.o, cols: oc.tail.count)
-				for target in fold(start: ob, count: period, stream: stream.o, period: period) {
-					vDSP.clear(&target[oc.head])
-					vDSP.clear(&target[oc.tail])
-				}
+				self.irSlice = all[0..<inCh]
+				self.iiSlice = all[inCh..<(2 * inCh)]
+				self.orSlice = all[(2 * inCh)..<(2 * inCh + outCh)]
+				self.oiSlice = all[(2 * inCh + outCh)..<(2 * inCh + 2 * outCh)]
 			}
 		}
+
+		public struct Ne<Source: Stream>: Stream, _GraphRewrite {
+			public typealias Element = Source.Element
+			public let source: Source
+			public let window: Window
+			public let stride: Stride
+			public let margin: Rational64
+			public let count: Int
+			public let scale: Float64
+			public let value: @Sendable (CMTime, Int) throws -> @Sendable (
+				CMTime,
+				ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+				ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+				inout ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+				inout ArraySlice<UnsafeMutableBufferPointer<Float64>>
+			) -> Void
+
+			public init(
+				source: Source,
+				window: Window,
+				stride: Stride,
+				margin: Rational64,
+				count: Int,
+				scale: Float64,
+				value: @escaping @Sendable (CMTime, Int) throws -> @Sendable (
+					CMTime,
+					ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+					ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+					inout ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+					inout ArraySlice<UnsafeMutableBufferPointer<Float64>>
+				) -> Void
+			) {
+				self.source = source
+				self.window = window
+				self.stride = stride
+				self.margin = margin
+				self.count = count
+				self.scale = scale
+				self.value = value
+			}
+
+			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+				guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+				let interval = sampleIntervalCMTime(sampleRate: sampleRate)
+				let upstream = try source(sampleRate: sampleRate, capacity: capacity)
+				let inCh = upstream.count
+				let outCh = count
+				let win = window.coefficients(sampleRate: sampleRate)
+				let winLen = max(1, win.count)
+				let minFrame = max(4, (winLen * Int(margin.numerator) - 1) / max(1, Int(margin.denominator)) + 1)
+				let log2n = Int.bitWidth - (minFrame - 1).leadingZeroBitCount
+				let frame = 1 << log2n
+				let normScale = scale / Float64(frame)
+				let hop = stride.hopSamples(windowLength: winLen, sampleRate: sampleRate)
+				let worker = try value(interval, frame)
+				guard let fftBox = SpectralFilter.FFTSetupBox(log2n: log2n) else {
+					throw DSPError.allocationFailed("vDSP_create_fftsetupD(\(log2n))")
+				}
+
+				let period = capacity + frame * 2
+				let olaBuffer = Buffer(stream: outCh + inCh, period: period)
+				let splitPlanes = (inCh + outCh + 1) * 2
+				let fftStorage = Buffer(stream: splitPlanes, period: frame)
+				let views = Views(storage: fftStorage, inCh: inCh, outCh: outCh, frame: frame)
+				let inElemBytes = align64(inCh * capacity * MemoryLayout<Element>.stride)
+
+				return Kernel(
+					count: outCh,
+					sampleRate: sampleRate,
+					capacity: capacity,
+					workspaceByteCount: inElemBytes + upstream.workspaceByteCount
+				) { ctx, out in
+					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) {
+						Float64.clear(olaBuffer.start, count: olaBuffer.stream * olaBuffer.period)
+					}
+					let n = ctx.frameCount
+					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
+					upstream.render(ctx.advancingWorkspace(by: inElemBytes), inBuf)
+
+					let memory = views.storage.start
+					let ob = olaBuffer.start
+					let ib = ob.advanced(by: outCh * period)
+					let cursor = max(0, Int(ctx.sampleTime))
+
+					for ch in 0..<inCh {
+						let src = inBuf.channelPointer(ch)
+						let wStart = (cursor + winLen) % period
+						for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64Value }
+					}
+
+					var workSplit = DSPDoubleSplitComplex(
+						realp: memory.advanced(by: (2 * inCh + 2 * outCh) * frame),
+						imagp: memory.advanced(by: (2 * inCh + 2 * outCh + 1) * frame)
+					)
+
+					let lower = ((cursor - 1) / hop + 1) * hop
+					let upper = ((cursor + n - 1) / hop + 1) * hop
+					for off in Swift.stride(from: lower, to: upper, by: hop) {
+						Float64.clear(memory, count: splitPlanes * frame)
+						for ch in 0..<inCh {
+							let dst = views.irSlice[ch]
+							for k in 0..<winLen { dst[k] = ib[ch * period + ((off + k) % period)] * win[k] }
+						}
+						var pIn = DSPDoubleSplitComplex(realp: memory, imagp: memory.advanced(by: inCh * frame))
+						vDSP_fftm_ziptD(fftBox.setup, &pIn, 1, vDSP_Stride(frame), &workSplit, fftBox.log2n, vDSP_Length(inCh), FFTDirection(kFFTDirection_Forward))
+						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.irSlice, views.iiSlice, &views.orSlice, &views.oiSlice)
+						var pOut = DSPDoubleSplitComplex(
+							realp: memory.advanced(by: 2 * inCh * frame),
+							imagp: memory.advanced(by: (2 * inCh + outCh) * frame)
+						)
+						vDSP_fftm_ziptD(fftBox.setup, &pOut, 1, vDSP_Stride(frame), &workSplit, fftBox.log2n, vDSP_Length(outCh), FFTDirection(kFFTDirection_Inverse))
+						for ch in 0..<outCh {
+							let src = views.orSlice[2 * inCh + ch]
+							for k in 0..<winLen {
+								ob[ch * period + ((off + k) % period)] += src[k] * normScale * win[k]
+							}
+						}
+					}
+
+					for ch in 0..<outCh {
+						let dst = out.channelPointer(ch)
+						for i in 0..<n {
+							let idx = (cursor + i) % period
+							dst[i] = Element(ob[ch * period + idx])
+							ob[ch * period + idx] = 0.0
+						}
+					}
+				}
+			}
+
+			public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+				_collectStreamAnchors(source, into: &anchors)
+			}
+
+			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+				Self(source: _weakenStreamBackEdges(source, targeting: ids), window: window, stride: stride, margin: margin, count: count, scale: scale, value: value)
+			}
+		}
 	}
-}
-public func fft(_ source: Stream, window: Framewise.Window, stride: Framewise.Stride, output count: Int, margin: Rational64 = 1, factor scale: Float64 = 1, ioproc value: @escaping@Sendable (CMTime, Int) throws -> @Sendable (CMTime, ArraySlice<UnsafeMutableBufferPointer<Float64>>, ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>) -> Void) -> some Stream {
-	Framewise.FFT.Ne(source: source, window: window, stride: stride, margin: margin, count: count, scale: scale, value: value)
-}
-public func fft(_ source: Stream, window: Framewise.Window, stride: Framewise.Stride, output count: Int, margin: Rational64 = 1, factor scale: Float64 = 1, ioproc value: @escaping@Sendable(CMTime, ArraySlice<UnsafeMutableBufferPointer<Float64>>, ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>, inout ArraySlice<UnsafeMutableBufferPointer<Float64>>) -> Void) -> some Stream {
-	Framewise.FFT.Ne(source: source, window: window, stride: stride, margin: margin, count: count, scale: scale) { _, _ in value }
 }
 
+public func fft<S: Stream>(
+	_ source: S,
+	window: Framewise.Window,
+	stride: Framewise.Stride,
+	output count: Int,
+	margin: Rational64 = 1,
+	factor scale: Float64 = 1,
+	ioproc value: @escaping @Sendable (CMTime, Int) throws -> @Sendable (
+		CMTime,
+		ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		inout ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		inout ArraySlice<UnsafeMutableBufferPointer<Float64>>
+	) -> Void
+) -> Framewise.FFT.Ne<S> {
+	Framewise.FFT.Ne(source: source, window: window, stride: stride, margin: margin, count: count, scale: scale, value: value)
+}
+
+public func fft<S: Stream>(
+	_ source: S,
+	window: Framewise.Window,
+	stride: Framewise.Stride,
+	output count: Int,
+	margin: Rational64 = 1,
+	factor scale: Float64 = 1,
+	ioproc value: @escaping @Sendable (
+		CMTime,
+		ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		inout ArraySlice<UnsafeMutableBufferPointer<Float64>>,
+		inout ArraySlice<UnsafeMutableBufferPointer<Float64>>
+	) -> Void
+) -> Framewise.FFT.Ne<S> {
+	Framewise.FFT.Ne(source: source, window: window, stride: stride, margin: margin, count: count, scale: scale) { _, _ in value }
+}

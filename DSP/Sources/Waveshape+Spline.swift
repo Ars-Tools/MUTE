@@ -1,211 +1,174 @@
 //
 //  Waveshape+Spline.swift
-//  MUTE
+//  MUTE.DSP — Piecewise Linear & Monotone Cubic Hermite Spline Waveshaper (`Spline.Kr`)
 //
-//  Created by Kota on 7/14/R7.
-//
-import Accelerate.vecLib
-import struct Synchronization.Mutex
-import typealias KSP.spline_anchor_t
-import func KSP.spline_interpolation
-import func simd.fma
-import func Layout.concat
+
+import Foundation
+import Signal
+import simd
+
 public enum Spline {
 	public enum Interpolation: Sendable {
 		case linear
 		case cubic
 	}
+
 	@usableFromInline
-	struct Kr<Anchor: Signal<(Int, Dictionary<Float64, Float64>)>> {
-		@usableFromInline let phasor: Stream
-		@usableFromInline let anchor: Anchor
-		@usableFromInline let engine: Interpolation
+	struct Knot: BitwiseCopyable, Sendable {
+		var x: Float64
+		var y: Float64
+		var m: Float64
 	}
-}
-extension spline_anchor_t {
-	@inlinable @inline(__always)
-	init(lower: SIMD2<Float64>, upper: SIMD2<Float64>) {
-		let Δ = upper - lower
-		let z = SIMD2<Float64>(1, -lower.x) / Δ.x
-		self.init(x: .init(lower.x, upper.x, z.x, z.y), y: .init(lower.y, upper.y, 0, 0))
-	}
-	@inlinable @inline(__always)
-	init(lower: SIMD2<Float64>, upper: SIMD2<Float64>, cubic: SIMD2<Float64>) {
-		let Δ = upper - lower
-		let z = SIMD2<Float64>(1, -lower.x) / Δ.x
-		let w = fma(cubic, .init(repeating: Δ.x), .init(repeating: -Δ.y))
-		self.init(x: .init(lower.x, upper.x, z.x, z.y), y: .init(lower.y, upper.y, w.x, -w.y))
-	}
-	@inlinable @inline(__always)
-	func translate(Δx: Float64) -> Self {
-		let x = SIMD2<Float64>(x.x, x.y) + Δx
-		let z = SIMD2<Float64>(-1, x.x) / ( x.x - x.y )
-		return .init(x: .init(x.x, x.y, z.x, z.y), y: y)
-	}
-}
-extension Spline.Kr {
-	@inlinable
-	func solveCholesky(colStart: UnsafePointer<Int>,
-					   rowIndex: UnsafePointer<Int32>,
-					   valArray: UnsafePointer<Float64>,
-					   b: UnsafePointer<Float64>,
-					   n: Int) -> Array<Float64> {
-		let factor = SparseFactor(SparseFactorizationCholesky,
-								  .init(structure: .init(rowCount: .init(n), columnCount: .init(n), columnStarts: .init(mutating: colStart), rowIndices: .init(mutating: rowIndex), attributes: .init(transpose: false, triangle: SparseLowerTriangle, kind: SparseSymmetric, _reserved: 0, _allocatedBySparse: false), blockSize: 1),
-										data: .init(mutating: valArray)))
-		defer {
-			SparseCleanup(factor)
+
+	public struct Kr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let phasor: Source
+		public let anchors: Sig
+		public let anchorChannels: Int
+		public let maxKnots: Int
+		public let mode: Interpolation
+		public let extract: @Sendable (Sig.Element) -> (Int, [Float64: Float64])
+
+		public init(
+			phasor: Source,
+			anchors: Sig,
+			anchorChannels: Int,
+			maxKnots: Int = 64,
+			mode: Interpolation = .linear,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, [Float64: Float64])
+		) {
+			self.phasor = phasor
+			self.anchors = anchors
+			self.anchorChannels = anchorChannels
+			self.maxKnots = max(2, maxKnots)
+			self.mode = mode
+			self.extract = extract
 		}
-		return.init(unsafeUninitializedCapacity: n + (factor.solveWorkspaceRequiredStatic + factor.solveWorkspaceRequiredPerRHS - 1) / MemoryLayout<Float64>.stride + 1) {
-			SparseSolve(factor,
-						.init(count: .init(n), data: .init(mutating: b)),
-						.init(count: .init(n), data: $0.baseAddress.unsafelyUnwrapped),
-						$0.baseAddress.unsafelyUnwrapped.advanced(by: n))
-			$1 = n
-		}
-	}
-	@inlinable
-	func solveCG(colStart: UnsafePointer<Int>,
-				 rowIndex: UnsafePointer<Int32>,
-				 valArray: UnsafePointer<Float64>,
-				 b: UnsafePointer<Float64>,
-				 n: Int) -> Array<Float64> {
-		.init(unsafeUninitializedCapacity: n) {
-			let scaling = SparseCreatePreconditioner(SparsePreconditionerDiagScaling, .init(structure: .init(rowCount: .init(n), columnCount: .init(n), columnStarts: .init(mutating: colStart), rowIndices: .init(mutating: rowIndex), attributes: .init(transpose: false, triangle: SparseLowerTriangle, kind: SparseSymmetric, _reserved: 0, _allocatedBySparse: false), blockSize: 1),
-																							data: .init(mutating: valArray)))
-			defer {
-				SparseCleanup(scaling)
-			}
-			switch SparseSolve(.init(method: _SparseMethodCG.rawValue, options: .init(cg: .init())),
-							   .init(structure: .init(rowCount: .init(n), columnCount: .init(n), columnStarts: .init(mutating: colStart), rowIndices: .init(mutating: rowIndex), attributes: .init(transpose: false, triangle: SparseLowerTriangle, kind: SparseSymmetric, _reserved: 0, _allocatedBySparse: false), blockSize: 1),
-									 data: .init(mutating: valArray)),
-							   .init(count: .init(n), data: .init(mutating: b)),
-							   .init(count: .init(n), data: $0.baseAddress.unsafelyUnwrapped),
-							   scaling) {
-			case SparseIterativeConverged:
-				$1 = $0.count
-			default:
-				break
-			}
-		}
-	}
-	@inlinable
-	func solve(A: Array<Dictionary<Int, Float64>>, b: Array<Float64>, n: Int) -> Array<Float64> {
-		let (colStart, rowIndex, valArray) = A.reduce(into: (Array<Int>(arrayLiteral: 0), Array<Int32>(), Array<Float64>())) {
-			for (row, val) in $1 where val.isNormal {
-				$0.2.append(val)
-				$0.1.append(.init(row))
-			}
-			$0.0.append($0.1.count)
-		}
-		return solveCholesky(colStart: colStart, rowIndex: rowIndex, valArray: valArray, b: b, n: n)
-	}
-}
-extension Spline.Kr {
-	@inlinable
-	func organise(anchor: Dictionary<Float64, Float64>) ->  Array<(SIMD2<Float64>, SIMD2<Float64>)> {
-		let sorted = anchor.lazy.map {
-			SIMD2<Float64>(($0.truncatingRemainder(dividingBy: 1) + 1).truncatingRemainder(dividingBy: 1), $1)
-		}.sorted(using: KeyPathComparator(\.x))
-		return zip(sorted, concat(sorted.dropFirst(), sorted.prefix(1).map { $0 + .init(1, 0) })).map(\.self)
-	}
-}
-extension Spline.Kr {
-	@inlinable
-	func solve(linear anchor: Dictionary<Float64, Float64>) ->  Array<spline_anchor_t> {
-		let fragments = organise(anchor: anchor)
-		let anchor = fragments.map(spline_anchor_t.init(lower:upper:))
-		return anchor.suffix(1).map { $0.translate(Δx: -1) } + anchor
-	}
-}
-extension Spline.Kr {
-	@inlinable
-	func solve(cubic anchor: Dictionary<Float64, Float64>) -> Array<spline_anchor_t> {
-		let fragments = organise(anchor: anchor)
-		let n = fragments.count
-		let k = solve(A: fragments.enumerated().reduce(into: Array<Dictionary<Int, Float64>>(repeating: .init(), count: n)) {
-			let (k, ƒ) = $1
-			let Δ = ƒ.1.x - ƒ.0.x
-			let p = ( k + 1 ) % n
-			let ν = SIMD2<Float64>(2, 1) / Δ
-			$0[k].merge([
-				k:ν.x,
-				p:ν.y
-			], uniquingKeysWith: +)
-			$0[p].merge([
-//				k:ν.y, // unnecessary because of lower triangle
-				p:ν.x,
-			], uniquingKeysWith: +)
-		}, b: fragments.enumerated().reduce(into: Array<Float64>(repeating: .zero, count: n)) {
-			let (k, ƒ) = $1
-			let Δ = ƒ.1 - ƒ.0
-			let p = ( k + 1 ) % n
-			let ν = 3 * Δ.y / Δ.x / Δ.x
-			$0[k] += ν
-			$0[p] += ν
-		}, n: n)
-		let anchor = zip(fragments, zip(k, k.roll(head: 1)).lazy.map(SIMD2<Float64>.init(x:y:))).map {
-			spline_anchor_t(lower: $0.0, upper: $0.1, cubic: $1)
-		}
-		return anchor.suffix(1).map { $0.translate(Δx: -1) } + anchor
-	}
-}
-extension Spline.Kr: Stream {
-	@inlinable
-	var count: Int {
-		phasor.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try phasor(interval: interval, capacity: capacity, instance: &instance)
-		let status = Mutex<Array<Array<spline_anchor_t>>>(.init(repeating: .init(), count: phasor.count))
-		let cancel = switch engine {
-		case.linear:
-			anchor.sink { index, value in
-				let answer = solve(linear: value)
-				guard !answer.isEmpty else { return }
-				status.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = answer
-					default:
-						assertionFailure("out of range")
+
+		@inlinable
+		public var count: Int { previewBroadcastCount(phasor.count, anchorChannels) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try phasor(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let ac = anchorChannels
+			let outCh = try strictBroadcast(lhs: xc, rhs: ac)
+			let capKnots = maxKnots
+			let stridePerCh = capKnots + 1 // slot 0 stores `knotCount` in `.x`
+			let box = TripleBufferMailbox<Knot>(count: ac * stridePerCh, repeating: Knot(x: 0, y: 0, m: 0))
+			let bag = SubscriptionBag()
+			let ext = extract
+			let interp = mode
+
+			bag.insert(anchors.subscribe { [box] raw in
+				let (chIdx, dict) = ext(raw)
+				guard chIdx >= 0 && chIdx < ac else { return }
+				let sorted = dict.sorted { $0.key < $1.key }.prefix(capKnots)
+				let kCount = sorted.count
+				let xs = sorted.map(\.key)
+				let ys = sorted.map(\.value)
+				var ms = [Float64](repeating: 0.0, count: kCount)
+				if kCount >= 2 {
+					var deltas = [Float64](repeating: 0.0, count: kCount - 1)
+					for i in 0..<(kCount - 1) {
+						let dx = max(1e-12, xs[i + 1] - xs[i])
+						deltas[i] = (ys[i + 1] - ys[i]) / dx
+					}
+					ms[0] = deltas[0]
+					ms[kCount - 1] = deltas[kCount - 2]
+					for i in 1..<(kCount - 1) {
+						ms[i] = (deltas[i - 1] * deltas[i] <= 0) ? 0.0 : 0.5 * (deltas[i - 1] + deltas[i])
 					}
 				}
-			}
-		case.cubic:
-			anchor.sink { index, value in
-				let answer = solve(cubic: value)
-				guard !answer.isEmpty else { return }
-				status.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = answer
-					default:
-						assertionFailure("out of range")
+				box.writeBatch { staging in
+					let base = chIdx * stridePerCh
+					staging[base] = Knot(x: Float64(kCount), y: 0, m: 0)
+					for i in 0..<kCount {
+						staging[base + 1 + i] = Knot(x: xs[i], y: ys[i], m: ms[i])
+					}
+				}
+			})
+
+			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
+				let n = ctx.frameCount
+				if xc == outCh {
+					xk.render(ctx, out)
+				} else {
+					xk.render(ctx, out.sliceChannels(0..<1))
+					let ch0 = UnsafePointer(out.channelPointer(0))
+					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+				}
+				withExtendedLifetime(bag) {
+					let kBase = box.readPointer()
+					for ch in 0..<outCh {
+						let table = kBase.advanced(by: (ac == 1 ? 0 : ch) * stridePerCh)
+						let kCount = Int(table[0].x)
+						let p = out.channelPointer(ch)
+						guard kCount > 0 else {
+							Element.clear(p, count: n)
+							continue
+						}
+						if kCount == 1 {
+							Element.fill(Element(table[1].y), into: p, count: n)
+							continue
+						}
+						for i in 0..<n {
+							let x = p[i].float64Value
+							if x <= table[1].x {
+								p[i] = Element(table[1].y)
+							} else if x >= table[kCount].x {
+								p[i] = Element(table[kCount].y)
+							} else {
+								var lo = 1
+								var hi = kCount
+								while lo + 1 < hi {
+									let mid = (lo + hi) >> 1
+									if table[mid].x <= x { lo = mid } else { hi = mid }
+								}
+								let k0 = table[lo]
+								let k1 = table[lo + 1]
+								let h = max(1e-12, k1.x - k0.x)
+								let t = (x - k0.x) / h
+								switch interp {
+								case .linear:
+									p[i] = Element(k0.y + t * (k1.y - k0.y))
+								case .cubic:
+									let t2 = t * t
+									let t3 = t2 * t
+									let h00 = 2 * t3 - 3 * t2 + 1
+									let h10 = t3 - 2 * t2 + t
+									let h01 = -2 * t3 + 3 * t2
+									let h11 = t3 - t2
+									p[i] = Element(h00 * k0.y + h10 * h * k0.m + h01 * k1.y + h11 * h * k1.m)
+								}
+							}
+						}
 					}
 				}
 			}
 		}
-		return {
-			kernel($0, $1, $2, $3)
-			let status = withExtendedLifetime(cancel) { status.withLock(\.self) }
-			for (offset, anchor) in status.enumerated() {
-				spline_interpolation($2.advanced(by: offset * $3),
-									 $2.advanced(by: offset * $3),
-									 anchor,
-									 anchor.count,
-									 $1)
-			}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(phasor, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), anchors: anchors, anchorChannels: anchorChannels, maxKnots: maxKnots, mode: mode, extract: extract)
 		}
 	}
 }
-public func spline(_ phasor: Stream, spline anchor: some Signal<(Int, Dictionary<Float64, Float64>)>, mode engine: Spline.Interpolation = .linear) -> some Stream {
-	Spline.Kr(phasor: phasor, anchor: anchor, engine: engine)
+
+public func spline<S: Stream, Sig: Signal>(_ phasor: S, spline anchor: Sig, mode: Spline.Interpolation = .linear) -> Spline.Kr<S, Sig>
+where Sig.Element == (Int, [Float64: Float64]) {
+	Spline.Kr(phasor: phasor, anchors: anchor, anchorChannels: phasor.count, mode: mode) { $0 }
 }
-public func spline(_ phasor: Stream, spline anchor: some Signal<Dictionary<Float64, Float64>>, mode: Spline.Interpolation = .linear) -> some Stream {
-	spline(phasor, spline: anchor.repeat(count: phasor.count), mode: mode)
+
+public func spline<S: Stream, Sig: Signal>(_ phasor: S, spline anchor: Sig, mode: Spline.Interpolation = .linear) -> Spline.Kr<S, Sig>
+where Sig.Element == [Float64: Float64] {
+	Spline.Kr(phasor: phasor, anchors: anchor, anchorChannels: 1, mode: mode) { (0, $0) }
 }
-public func spline(_ phasor: Stream, spline anchor: Dictionary<Float64, Float64>, mode: Spline.Interpolation = .linear) -> some Stream {
-	spline(phasor, spline: `repeat`(anchor, count: phasor.count), mode: mode)
+
+public func spline<S: Stream>(_ phasor: S, spline anchor: [Float64: Float64], mode: Spline.Interpolation = .linear) -> Spline.Kr<S, JustSignal<[Float64: Float64]>> {
+	Spline.Kr(phasor: phasor, anchors: JustSignal(anchor), anchorChannels: 1, mode: mode) { (0, $0) }
 }

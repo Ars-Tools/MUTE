@@ -1,188 +1,211 @@
 //
 //  Generator+Line.swift
-//  MUTE
+//  MUTE.DSP — Multi-Segment Breakpoint Envelope Generator (`Line.Kr`)
 //
-//  Created by Kota on 7/14/R7.
-//
-@preconcurrency import protocol Dispatch.DispatchSourceUserDataReplace
-@preconcurrency import typealias Dispatch.DispatchQueue
-@preconcurrency import typealias Dispatch.DispatchSource
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Accelerate.vDSP
-import func Darwin.fma
+
+@preconcurrency import Dispatch
+import Foundation
+import Signal
+import Synchronization
+
 public enum Line {
 	public enum Anchor: @unchecked Sendable {
-		case ramp(position: Float64, duration: Duration, quantise: Duration)
-		case hold(duration: Duration, quantise: Duration)
+		case ramp(position: Float64, duration: any Duration, quantise: any Duration)
+		case hold(duration: any Duration, quantise: any Duration)
 		case note(DispatchSourceUserDataReplace)
+
+		public init(position: Float64, duration: any Duration = Samples(0), quantise: any Duration = Samples(0)) {
+			self = .ramp(position: position, duration: duration, quantise: quantise)
+		}
+
+		public init(duration: any Duration, quantise: any Duration = Samples(0)) {
+			self = .hold(duration: duration, quantise: quantise)
+		}
+
+		public init(queue: DispatchQueue? = nil, notify: @escaping @Sendable (Int) -> Void) {
+			let source = DispatchSource.makeUserDataReplaceSource(queue: queue)
+			source.setEventHandler { [weak source] in
+				notify(source.map { Int(exactly: $0.data) ?? 0 } ?? 0)
+			}
+			source.resume()
+			self = .note(source)
+		}
 	}
+
 	@usableFromInline
-	struct Kr<Signal: SignalProtocol<(Int, Output)>, Output: Sequence<Anchor> & Sendable> {
-		@usableFromInline let order: Signal
-		@usableFromInline let count: Int
-	}
-}
-extension Line.Kr {
-	@usableFromInline
-	final class Generator: Sendable {
+	final class ChannelEnvelope: @unchecked Sendable {
+		@usableFromInline var value: Float64 = 0.0
+		@usableFromInline var step: Float64 = 0.0
+		@usableFromInline var remaining: Int = 0
+		@usableFromInline var segments: [Anchor] = []
+		@usableFromInline var segIndex: Int = 0
+		@usableFromInline let pendingSegments: Mutex<[Anchor]?> = .init(nil)
+		@usableFromInline let hasPending: Atomic<Bool> = .init(false)
+
+		@usableFromInline init() {}
+
 		@usableFromInline
-		let rawValue: Mutex<(Float64, Float64, Int, Optional<Output.Iterator>)> = .init((0, 0, 0, .none))
-	}
-}
-extension Line.Kr.Generator {
-	func callAsFunction(moment: CMTime, length: Int, target: UnsafeMutableBufferPointer<Float64>, interval: CMTime) {
-		rawValue.withLock {
+		func enqueue(_ next: [Anchor]) {
+			pendingSegments.withLock { $0 = next }
+			hasPending.store(true, ordering: .releasing)
+		}
+
+		@usableFromInline
+		func reset() {
+			value = 0.0
+			step = 0.0
+			remaining = 0
+			segments = []
+			segIndex = 0
+		}
+
+		@usableFromInline
+		func render<Element: DSPScalar>(
+			sampleTime: Int64,
+			frameCount: Int,
+			sampleRate: Float64,
+			into dst: UnsafeMutablePointer<Element>
+		) {
+			if hasPending.load(ordering: .acquiring) {
+				if let fresh = pendingSegments.withLock({ val -> [Anchor]? in defer { val = nil }; return val }) {
+					segments = fresh
+					segIndex = 0
+					remaining = 0
+				}
+				hasPending.store(false, ordering: .releasing)
+			}
+
 			var cursor = 0
-			while target.indices ~= cursor {
-				if 0 < $0.2 {
-					let range = cursor..<min(cursor + $0.2, length)
-					vDSP.formRamp(withInitialValue: $0.0, increment: $0.1, result: &target[range])
-					$0.0 = fma(.init(range.count), $0.1, $0.0)
-					$0.2 = $0.2 - range.count
-					cursor = range.upperBound
-				} else if case.some(let next) = $0.3?.next() {
-					switch next {
-					case.ramp(let position, let duration, let quantise):
-						let q = switch quantise.divide(by: interval) {
-						case let (q, r):
-							q + Int(r.convertScale(1, method: .roundTowardNegativeInfinity).value)
+			while cursor < frameCount {
+				if remaining > 0 {
+					let n = min(remaining, frameCount - cursor)
+					Element.ramp(initial: Element(value), increment: Element(step), into: dst.advanced(by: cursor), count: n)
+					value += Float64(n) * step
+					remaining -= n
+					cursor += n
+				} else if segIndex < segments.count {
+					let seg = segments[segIndex]
+					segIndex += 1
+					switch seg {
+					case .ramp(let pos, let dur, let quant):
+						let q = max(0, quant.samples(sampleRate: sampleRate))
+						let d = max(0, dur.samples(sampleRate: sampleRate))
+						let p: Int
+						if q == 0 {
+							p = d
+						} else {
+							let (quot, rem) = d.quotientAndRemainder(dividingBy: q)
+							p = (quot + (rem > 0 ? 1 : 0)) * q
 						}
-						let d = switch duration.divide(by: interval) {
-						case let (q, r):
-							q + Int(r.convertScale(1, method: .roundTowardPositiveInfinity).value)
+						if p <= 0 {
+							value = pos
+							step = 0.0
+							remaining = 0
+						} else {
+							step = (pos - value) / Float64(p)
+							remaining = p
 						}
-						let p = switch q {
-						case 0:
-							d
-						case let divide:
-							switch d.quotientAndRemainder(dividingBy: divide) {
-							case (let q, let r):
-								(q + r.signum()) * divide
-							}
+					case .hold(let dur, let quant):
+						let q = max(0, quant.samples(sampleRate: sampleRate))
+						let d = max(0, dur.samples(sampleRate: sampleRate))
+						step = 0.0
+						if q == 0 {
+							remaining = d
+						} else {
+							let (quot, rem) = d.quotientAndRemainder(dividingBy: q)
+							remaining = (quot + (rem > 0 ? 1 : 0)) * q
 						}
-						switch p {
-						case 0:
-							$0.0 = position
-							$0.1 = 0
-							$0.2 = p
-						default:
-							$0.1 = (position - $0.0) / .init(p)
-							$0.2 = p
-						}
-					case.hold(let duration, let quantise):
-						let q = switch quantise.divide(by: interval) {
-						case let (q, r):
-							q + Int(r.convertScale(1, method: .roundTowardNegativeInfinity).value)
-						}
-						let d = switch duration.divide(by: interval) {
-						case let (q, r):
-							q + Int(r.convertScale(1, method: .roundTowardPositiveInfinity).value)
-						}
-						$0.1 = 0
-						$0.2 = switch q {
-						case 0:
-							d
-						case let divide:
-							switch d.quotientAndRemainder(dividingBy: divide) {
-							case (let q, let r):
-								(q + r.signum()) * divide
-							}
-						}
-					case.note(let notify):
-						notify.replace(data: .init(moment.samples(for: interval) + cursor))
+					case .note(let notify):
+						notify.replace(data: UInt(max(0, Int(sampleTime) + cursor)))
 					}
 				} else {
-					vDSP.fill(&target[cursor..<length], with: $0.0)
-					cursor = length
+					Element.fill(Element(value), into: dst.advanced(by: cursor), count: frameCount - cursor)
+					cursor = frameCount
 				}
 			}
 		}
 	}
-	func activate(iterator: Output.Iterator) {
-		rawValue.withLock {
-			$0.2 = 0
-			$0.3 = iterator
+
+	public struct Kr<Element: DSPScalar, Sig: Signal>: Stream, _GraphRewrite, Sendable {
+		public let order: Sig
+		public let count: Int
+		public let extract: @Sendable (Sig.Element) -> (Int, [Anchor])
+
+		public init(
+			order: Sig,
+			count: Int,
+			extract: @escaping @Sendable (Sig.Element) -> (Int, [Anchor])
+		) {
+			self.order = order
+			self.count = count
+			self.extract = extract
 		}
-	}
-}
-extension Line.Kr: Stream {
-	@usableFromInline
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		switch count {
-		case ...0:
-			throw Error.invalidChannel
-		case 1:
-			let kernel = Generator()
-			let cancel = order.sink {
-				switch $0 {
-				case 0:
-					kernel.activate(iterator: $1.makeIterator())
-				default:
-					assertionFailure("out of range")
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+			let chCount = count
+			// Allocate distinct `ChannelEnvelope` per channel (fixing legacy `Array(repeating:)` reference aliasing):
+			let channels = (0..<chCount).map { _ in ChannelEnvelope() }
+			let bag = SubscriptionBag()
+			let ext = extract
+			bag.insert(order.subscribe { [channels] raw in
+				let (idx, anchors) = ext(raw)
+				guard idx >= 0 && idx < channels.count else { return }
+				channels[idx].enqueue(anchors)
+			})
+
+			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
+				if ctx.flags.contains(.reset) {
+					for env in channels { env.reset() }
 				}
-			}
-			return { moment, length, target, stride in
-				withExtendedLifetime(cancel) {
-					kernel(moment: moment, length: length, target: .init(start: target, count: length), interval: interval)
-				}
-			}
-		default:
-			let kernel = Array<Generator>(repeating: .init(), count: count)
-			let cancel = order.sink {
-				switch $0 {
-				case kernel.indices:
-					kernel[$0].activate(iterator: $1.makeIterator())
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { moment, length, target, stride in
-				withExtendedLifetime(cancel) {
-					each(count: kernel.count) {
-						kernel[$0](moment: moment,
-								   length: length,
-								   target: .init(start: target.advanced(by: $0 * stride), count: length),
-								   interval: interval)
+				let n = ctx.frameCount
+				withExtendedLifetime(bag) {
+					for ch in 0..<chCount {
+						channels[ch].render(
+							sampleTime: ctx.sampleTime,
+							frameCount: n,
+							sampleRate: sampleRate,
+							into: out.channelPointer(ch)
+						)
 					}
 				}
 			}
 		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {}
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self { self }
 	}
 }
-extension Line.Anchor {
-	public init(position: Float64, duration: Duration = 0 as Samples, quantise: Duration = 0 as Samples) {
-		self = .ramp(position: position, duration: duration, quantise: quantise)
-	}
-	public init(duration: Duration, quantise: Duration = 0 as Samples) {
-		self = .hold(duration: duration, quantise: quantise)
-	}
-	public init(queue: Optional<DispatchQueue> = .none, notify: @escaping (Int) -> Void) {
-		let source = DispatchSource.makeUserDataReplaceSource(queue: queue)
-		source.setEventHandler { [weak source] in
-			notify(source.map(\.data).flatMap(Int.init(exactly:)) ?? .zero)
-		}
-		source.resume()
-		self = .note(source)
-	}
+
+public func line<Sig: Signal, Seq: Sequence>(order: Sig, count: Int) -> Line.Kr<Float64, Sig>
+where Sig.Element == (Int, Seq), Seq.Element == Line.Anchor, Seq: Sendable {
+	Line.Kr(order: order, count: count) { ($0.0, Array($0.1)) }
 }
-public func line(order: some Signal<(Int, some Sequence<Line.Anchor> & Sendable)>, count: Int) -> some Stream {
-	Line.Kr(order: order, count: count)
+
+public func line<Sig: Signal, Seq: Sequence>(order: Sig, count: Int = 1) -> Line.Kr<Float64, FlatMapSequenceSignal<Sig, IndexedRepeatSequence<Seq>>>
+where Sig.Element == Seq, Seq.Element == Line.Anchor, Seq: Sendable {
+	Line.Kr(order: order.repeat(count: count), count: count) { ($0.0, Array($0.1)) }
 }
-public func line(order: some Signal<some Sequence<Line.Anchor> & Sendable>, count: Int = 1) -> some Stream {
-	Line.Kr(order: order.repeat(count: count), count: count)
+
+public func line<C: Collection>(order: C) -> Line.Kr<Float64, SequenceSignal<Array<(Int, [Line.Anchor])>>>
+where C.Element: Sequence, C.Element.Element == Line.Anchor {
+	let indexed = order.map { Array($0) }.indexedSignal()
+	return Line.Kr(order: indexed, count: order.count) { $0 }
 }
-public func line<Command: Sequence<Line.Anchor>>(order: some Collection<Command>) -> some Stream {
-	Line.Kr(order: order.map(Array.init).prefix(count: order.count), count: order.count)
-}
+
 @_disfavoredOverload
-public func line<Command: Sequence<Line.Anchor>>(order: Command...) -> some Stream {
+public func line<Command: Sequence>(order: Command...) -> Line.Kr<Float64, SequenceSignal<Array<(Int, [Line.Anchor])>>>
+where Command.Element == Line.Anchor {
 	line(order: order)
 }
-public func line(order: some Sequence<Line.Anchor>, count: Int = 1) -> some Stream {
-	Line.Kr(order: `repeat`(Array(order), count: count), count: count)
+
+public func line<Seq: Sequence>(order: Seq, count: Int = 1) -> Line.Kr<Float64, SequenceSignal<IndexedRepeatSequence<[Line.Anchor]>>>
+where Seq.Element == Line.Anchor {
+	Line.Kr(order: IndexedRepeatSequence(element: Array(order), count: count).signal, count: count) { $0 }
 }
+
 @_disfavoredOverload
-public func line(order: Line.Anchor...) -> some Stream {
-	line(order: order)
+public func line(order: Line.Anchor...) -> Line.Kr<Float64, SequenceSignal<IndexedRepeatSequence<[Line.Anchor]>>> {
+	line(order: order, count: 1)
 }

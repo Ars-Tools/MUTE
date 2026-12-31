@@ -1,108 +1,151 @@
 //
 //  Adaptive+FTF.swift
-//  MUTE
+//  MUTE.FSP — Fast Transversal Filter (`FTF.Residual`)
 //
-//  Created by Kota on 8/14/R7.
-//
-import func DSP.`repeat`
-import typealias CoreMedia.CMTime
+
+import Auxiliary
+import CoreMedia
+import DSP
+import KSP
 import Signal
-import protocol DSP.Stream
-import typealias DSP.Instance
-import func KSP.tfo_filter_create
-import func KSP.tfo_filter_destroy
-import func KSP.tfo_filter_error
-import func KSP.tfo_filter_lambda
-import func Layout.broadcast
-import typealias Auxiliary.Autorelease
-@usableFromInline
-enum FTF {
-	@usableFromInline
-	struct Residual<Signal: SignalProtocol<(Int, Float64)>> {
-		@usableFromInline let target: Stream
-		@usableFromInline let source: Stream
-		@usableFromInline let signal: Signal
-		@usableFromInline let order: Int
-	}
-}
-extension FTF.Residual: Stream {
-	@inlinable
-	var count: Int {
-		broadcast(x: source.count, y: target.count)
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let xk = try source(interval: interval, capacity: capacity, instance: &instance)
-		let yk = try target(interval: interval, capacity: capacity, instance: &instance)
-		let xc = source.count
-		let yc = target.count
-		switch broadcast(x: xc, y: yc) {
-		case xc:
-			let filter = repeatElement(order, count: xc).map {
-				Autorelease.Object(object: tfo_filter_create($0)) {
-					tfo_filter_destroy($0)
-				}
+
+public enum FTF {
+	public struct Residual<Target: DSP.Stream, Source: DSP.Stream, Sig: Signal>: DSP.Stream, _GraphRewrite
+	where Target.Element == Source.Element, Sig.Element == (Int, Float64) {
+		public typealias Element = Source.Element
+		public let target: Target
+		public let source: Source
+		public let signal: Sig
+		public let order: Int
+
+		public init(target: Target, source: Source, signal: Sig, order: Int) {
+			self.target = target
+			self.source = source
+			self.signal = signal
+			self.order = order
+		}
+
+		@inlinable
+		public var count: Int { fspPreviewBroadcast(source.count, target.count) }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let xk = try source(sampleRate: sampleRate, capacity: capacity)
+			let yk = try target(sampleRate: sampleRate, capacity: capacity)
+			let xc = xk.count
+			let yc = yk.count
+			let outCh = try strictBroadcast(lhs: xc, rhs: yc)
+
+			let filters = (0..<outCh).map { _ in
+				Autorelease.Object(object: tfo_filter_create(order)) { tfo_filter_destroy($0) }
 			}
-			let cancel = signal.sink {
-				switch $0 {
-				case filter.indices:
-					tfo_filter_lambda(filter[$0].reference, $1)
-				default:
-					assertionFailure("out of range")
-				}
+			let mailbox = TripleBufferMailbox<Float64>(count: outCh, repeating: 0.99)
+			let bag = SubscriptionBag()
+			bag.insert(signal.subscribe { [mailbox] pair in
+				mailbox.writeElement(at: pair.0, value: pair.1)
+			})
+			let initPtr = mailbox.readPointer()
+			for ch in 0..<outCh {
+				tfo_filter_lambda(filters[ch].reference, initPtr[ch])
 			}
-			return { [cancel] moment, length, target, xs in
-				xk(moment, length, target, xs)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: yc * length) {
-					guard let memory = $0.baseAddress else { return }
-					yk(moment, length, memory, length)
-					let ys = broadcast(target: xc, source: yc, stride: length)
-					for (offset, filter) in filter.enumerated().reversed() {
-						tfo_filter_error(filter.reference,
-										 memory.advanced(by: offset * ys),
-										 target.advanced(by: offset * xs),
-										 target.advanced(by: offset * xs),
-										 length)
+
+			let elemScratchBytes = align64((xc + yc) * capacity * MemoryLayout<Element>.stride)
+			let f64ScratchBytes = align64((xc + yc + outCh) * capacity * MemoryLayout<Float64>.stride)
+			let totalScratch = elemScratchBytes + f64ScratchBytes
+			let childWS = max(xk.workspaceByteCount, yk.workspaceByteCount)
+
+			return DSP.Kernel(
+				count: outCh,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: totalScratch + childWS
+			) { ctx, out in
+				guard let ws = ctx.workspace else { return }
+				let n = ctx.frameCount
+				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+
+				let (lamPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
+				if updated {
+					for ch in 0..<outCh {
+						tfo_filter_lambda(filters[ch].reference, lamPtr[ch])
 					}
 				}
-			}
-		case yc:
-			let filter = repeatElement(order, count: yc).map {
-				Autorelease.Object(object: tfo_filter_create($0)) {
-					tfo_filter_destroy($0)
+
+				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
+				let yBuf = PlanarMutableBuffer<Element>.fromWorkspace(
+					ws,
+					byteOffset: xc * capacity * MemoryLayout<Element>.stride,
+					channelCount: yc,
+					frameCount: n,
+					stride: n
+				)
+				xk.render(subCtx, xBuf)
+				yk.render(subCtx, yBuf)
+
+				let f64Base = ws.advanced(by: elemScratchBytes).assumingMemoryBound(to: Float64.self)
+				let xF64 = f64Base
+				let yF64 = f64Base.advanced(by: xc * n)
+				let eF64 = f64Base.advanced(by: (xc + yc) * n)
+
+				for ch in 0..<xc {
+					let s = xBuf.channelPointer(ch)
+					let d = xF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
+				}
+				for ch in 0..<yc {
+					let s = yBuf.channelPointer(ch)
+					let d = yF64.advanced(by: ch * n)
+					for i in 0..<n { d[i] = s[i].float64Value }
+				}
+
+				let xs = xc == 1 ? 0 : n
+				let ys = yc == 1 ? 0 : n
+				for ch in 0..<outCh {
+					tfo_filter_error(
+						filters[ch].reference,
+						yF64.advanced(by: ch * ys),
+						xF64.advanced(by: ch * xs),
+						eF64.advanced(by: ch * n),
+						n
+					)
+					let dst = out.channelPointer(ch)
+					let src = eF64.advanced(by: ch * n)
+					for i in 0..<n { dst[i] = Element(src[i]) }
 				}
 			}
-			let cancel = signal.sink {
-				switch $0 {
-				case filter.indices:
-					tfo_filter_lambda(filter[$0].reference, $1)
-				default:
-					assertionFailure("out of range")
-				}
-			}
-			return { [cancel] moment, length, target, ys in
-				yk(moment, length, target, ys)
-				withUnsafeTemporaryAllocation(of: Float64.self, capacity: xc * length) {
-					guard let memory = $0.baseAddress else { return }
-					xk(moment, length, memory, length)
-					let xs = broadcast(target: yc, source: xc, stride: length)
-					for (offset, filter) in filter.enumerated().reversed() {
-						tfo_filter_error(filter.reference,
-										 target.advanced(by: offset * ys),
-										 memory.advanced(by: offset * xs),
-										 target.advanced(by: offset * ys),
-										 length)
-					}
-				}
-			}
-		default:
-			throw Error.unmatchChannel
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(target, into: &anchors)
+			_collectStreamAnchors(source, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(
+				target: _weakenStreamBackEdges(target, targeting: ids),
+				source: _weakenStreamBackEdges(source, targeting: ids),
+				signal: signal,
+				order: order
+			)
 		}
 	}
 }
-public func residual(target: Stream, source: Stream, ftf order: Int, λ: some Signal<(Int, Float64)>) -> some Stream {
+
+public func residual<T: DSP.Stream, S: DSP.Stream, Sig: Signal<(Int, Float64)>>(
+	target: T,
+	source: S,
+	ftf order: Int,
+	λ: Sig
+) -> FTF.Residual<T, S, Sig> where T.Element == S.Element {
 	FTF.Residual(target: target, source: source, signal: λ, order: order)
 }
-public func residual(target: Stream, source: Stream, ftf order: Int, λ: Float64) -> some Stream {
-	residual(target: target, source: source, ftf: order, λ: `repeat`(λ, count: broadcast(x: source.count, y: target.count)))
+
+public func residual<T: DSP.Stream, S: DSP.Stream>(
+	target: T,
+	source: S,
+	ftf order: Int,
+	λ: Float64
+) -> FTF.Residual<T, S, SequenceSignal<IndexedRepeatSequence<Float64>>> where T.Element == S.Element {
+	let c = fspPreviewBroadcast(source.count, target.count)
+	return FTF.Residual(target: target, source: source, signal: IndexedRepeatSequence(element: λ, count: c).signal, order: order)
 }

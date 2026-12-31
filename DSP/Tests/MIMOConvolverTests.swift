@@ -467,10 +467,13 @@ struct MIMOConvolverTests {
         let convolved = mimoConvolve(src, outputCount: 3, irs: irSignal, firLength: 64, maxFIRLength: 128, crossfadeSamples: 64)
         #expect(convolved.count == 3)
 
-        var inst: Instance = [:]
-        let render = try convolved(interval: interval, capacity: frames, instance: &inst)
+        let kernel = try convolved(sampleRate: 48_000, capacity: frames)
+        let ws = kernel.makeWorkspace()
         var out = [Float64](repeating: 0.0, count: 3 * frames)
-        render(CMTime(value: 0, timescale: 48_000), frames, &out, frames)
+        out.withUnsafeMutableBufferPointer { p in
+            let dst = PlanarMutableBuffer<Float64>.strided(base: p.baseAddress!, channelCount: 3, frameCount: frames, stride: frames)
+            kernel(RenderContext(sampleTime: 0, frameCount: frames, workspace: ws.baseAddress), into: dst)
+        }
 
         #expect(abs(out[0 * frames + frames - 1] - 2.0) < 1e-12)
         #expect(abs(out[1 * frames + frames - 1] - 3.0) < 1e-12)

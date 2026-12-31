@@ -1,246 +1,130 @@
 //
 //  Operator+Unary.swift
-//  MUTE
+//  MUTE.DSP — Immutable Generic Unary Operators (`He` Static & `Kr` Control-Rate)
 //
-//  Created by Kota on 7/11/R7.
-//
-import protocol Accelerate.AccelerateBuffer
-import protocol Accelerate.AccelerateMutableBuffer
-import typealias Synchronization.Atomic
-import typealias Synchronization.Mutex
-import typealias Synchronization._Atomic64BitStorage
-import protocol Synchronization.AtomicRepresentable
-@usableFromInline
-enum OperatorUnary {
-	@usableFromInline
-	enum Static {
-		@usableFromInline
-		protocol Raw: Stream {
-			@inlinable
-			var operand: Stream { get }
-			@inlinable @inline(__always)
-			func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafeMutablePointer<Float64>, ldy: Int,
-						   stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			func`operator`(x: some AccelerateBuffer<Float64>,
-						   y: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
-	@usableFromInline
-	enum Signal {
-		@usableFromInline
-		protocol Raw: Stream {
-			associatedtype Parameter: Numeric & Sendable
-			associatedtype Signal: SignalProtocol<(Int, Parameter)>
-			@inlinable
-			var operand: Stream { get }
-			@inlinable
-			var signal: Signal { get }
-			@inlinable
-			var initial: Parameter { get }
-			@inlinable @inline(__always)
-			func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafePointer<Parameter>, incy: Int,
-						   z: UnsafeMutablePointer<Float64>, ldz: Int,
-						   stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			func`operator`(x: some AccelerateBuffer<Float64>,
-						   y: Parameter,
-						   z: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
-	@usableFromInline
-	enum Latest {
-		@usableFromInline
-		protocol Raw: Stream {
-			@inlinable
-			var operand: Stream { get }
-			@inlinable
-			var initial: Float64 { get }
-			@inlinable @inline(__always)
-			func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-						   y: UnsafeMutablePointer<Float64>, incy: Int,
-						   z: UnsafeMutablePointer<Float64>, ldz: Int,
-						   stream: Int, length: Int)
-		}
-		@usableFromInline
-		protocol DSP: Raw {
-			@inlinable @inline(__always)
-			func`operator`(x: some AccelerateBuffer<Float64>,
-						   y: inout Float64,
-						   z: inout some AccelerateMutableBuffer<Float64>)
-		}
-	}
+
+import Foundation
+import Signal
+
+public protocol UnaryKernelOp<Element>: Sendable {
+	associatedtype Element: DSPScalar
+	static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int)
 }
-extension OperatorUnary.Static.Raw {
-	@inlinable
-	var count: Int {
-		operand.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let stream = operand.count
-		let kernel = try operand(interval: interval, capacity: capacity, instance: &instance)
-		return {
-			kernel($0, $1, $2, $3)
-			`operator`(x: $2, ldx: $3, y: $2, ldy: $3, stream: stream, length: $1)
+
+public protocol UnaryParamKernelOp<Element, Parameter>: Sendable {
+	associatedtype Element: DSPScalar
+	associatedtype Parameter: Sendable
+	static func apply(x: UnsafePointer<Element>, param: Parameter, into y: UnsafeMutablePointer<Element>, count: Int)
+}
+
+public enum UnaryOp {
+	/// Pure static parameterless unary operator (`He`).
+	public struct He<Op: UnaryKernelOp, Source: Stream>: Stream, _GraphRewrite where Op.Element == Source.Element {
+		public typealias Element = Source.Element
+		public let operand: Source
+
+		@inlinable
+		public init(operand: Source) {
+			self.operand = operand
 		}
-	}
-}
-extension OperatorUnary.Static.DSP {
-	@inlinable
-	func`operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-		for idx in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: idx * ldx), count: length)
-			var y = UnsafeMutableBufferPointer(start: y.advanced(by: idx * ldy), count: length)
-			`operator`(x: x, y: &y)
-		}
-	}
-}
-extension OperatorUnary.Signal.Raw {
-	@inlinable
-	var count: Int {
-		operand.count
-	}
-}
-extension OperatorUnary.Signal.Raw where Parameter == Float64 {
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try operand(interval: interval, capacity: capacity, instance: &instance)
-		switch operand.count {
-		case ..<1:
-			throw Error.invalidChannel
-		case 1:
-			let factor = Atomic<Parameter>(initial)
-			let cancel = signal.sink {
-				switch $0 {
-				case 0:
-					factor.store($1, ordering: .releasing)
-				default:
-					assertionFailure("out of range")
+
+		@inlinable
+		public var count: Int { operand.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try operand(sampleRate: sampleRate, capacity: capacity)
+			let chCount = upstream.count
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: upstream.workspaceByteCount
+			) { ctx, out in
+				upstream.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let p = out.channelPointer(ch)
+					Op.apply(x: UnsafePointer(p), into: p, count: n)
 				}
 			}
-			return {
-				var y = withExtendedLifetime(cancel) { factor.load(ordering: .acquiring) }
-				kernel($0, $1, $2, $3)
-				`operator`(x: $2, ldx: $3,
-						   y: &y, incy: 0,
-						   z: $2, ldz: $3,
-						   stream: 1, length: $1)
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(operand, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(operand: _weakenStreamBackEdges(operand, targeting: ids))
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(operand, targeting: ids) {
+				return He<Op, AnyStream<Element>>(operand: _weakenChildErased(operand, targeting: ids))
 			}
-		case let stream: assert(2<=stream)
-			let factor = Mutex<Array<Parameter>>(.init(repeating: initial, count: stream))
-			let cancel = signal.sink { index, value in
-				factor.withLock {
-					switch index {
-					case $0.indices:
-						$0[index] = value
-					default:
-						assertionFailure("out of range")
-					}
+			return _weakeningBackEdges(targeting: ids)
+		}
+	}
+
+	/// Closure-backed static unary operator (`apply(_:closure:)`).
+	public struct ClosureHe<Source: Stream>: Stream, _GraphRewrite {
+		public typealias Element = Source.Element
+		public let operand: Source
+		public let closure: @Sendable (UnsafeBufferPointer<Element>, inout UnsafeMutableBufferPointer<Element>) -> Void
+
+		public init(
+			operand: Source,
+			closure: @escaping @Sendable (UnsafeBufferPointer<Element>, inout UnsafeMutableBufferPointer<Element>) -> Void
+		) {
+			self.operand = operand
+			self.closure = closure
+		}
+
+		@inlinable
+		public var count: Int { operand.count }
+
+		public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
+			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
+			let upstream = try operand(sampleRate: sampleRate, capacity: capacity)
+			let chCount = upstream.count
+			let fn = closure
+			return Kernel(
+				count: chCount,
+				sampleRate: sampleRate,
+				capacity: capacity,
+				workspaceByteCount: upstream.workspaceByteCount
+			) { ctx, out in
+				upstream.render(ctx, out)
+				let n = ctx.frameCount
+				for ch in 0..<chCount {
+					let ptr = out.channelPointer(ch)
+					let x = UnsafeBufferPointer(start: UnsafePointer(ptr), count: n)
+					var y = UnsafeMutableBufferPointer(start: ptr, count: n)
+					fn(x, &y)
 				}
 			}
-			return {
-				let y = withExtendedLifetime(cancel) { factor.withLock(\.self) }
-				kernel($0, $1, $2, $3)
-				`operator`(x: $2, ldx: $3,
-						   y: y, incy: 1,
-						   z: $2, ldz: $3,
-						   stream: 1, length: $1)
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			_collectStreamAnchors(operand, into: &anchors)
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(operand: _weakenStreamBackEdges(operand, targeting: ids), closure: closure)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(operand, targeting: ids) {
+				return ClosureHe<AnyStream<Element>>(operand: _weakenChildErased(operand, targeting: ids), closure: closure)
 			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }
-extension OperatorUnary.Signal.DSP where Parameter == Float64 {
-	@inlinable @inline(__always)
-	func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-				   y: UnsafePointer<Parameter>, incy: Int,
-				   z: UnsafeMutablePointer<Float64>, ldz: Int,
-				   stream: Int, length: Int) {
-		for idx in 0..<stream {
-			let x = UnsafeBufferPointer(start: x.advanced(by: idx * ldx), count: length)
-			var z = UnsafeMutableBufferPointer(start: z.advanced(by: idx * ldz), count: length)
-			`operator`(x: x, y: y.advanced(by: idx * incy).pointee, z: &z)
-		}
-	}
-}
-extension OperatorUnary.Latest.Raw {
-	@inlinable
-	var count: Int {
-		operand.count
-	}
-	@inlinable
-	func callAsFunction(interval: CMTime, capacity: Int, instance: inout Instance) throws -> @Sendable (CMTime, Int, UnsafeMutablePointer<Float64>, Int) -> Void {
-		let kernel = try operand(interval: interval, capacity: capacity, instance: &instance)
-		switch operand.count {
-		case ..<1:
-			throw Error.invalidChannel
-		case 1:
-			let latest = Atomic<Float64>(initial)
-			return {
-				kernel($0, $1, $2, $3)
-				var r = latest.load(ordering: .acquiring)
-				`operator`(x: $2, ldx: $3,
-						   y: &r, incy: 0,
-						   z: $2, ldz: $3,
-						   stream: 1, length: $1)
-				latest.store(r, ordering: .releasing)
-			}
-		case let stream: assert(2<=stream)
-            let latest = Mutex<Array<Float64>>(.init(repeating: initial, count: stream))
-			return { moment, length, target, stride in
-				kernel(moment, length, target, stride)
-                latest.withLock {
-                    `operator`(x: target, ldx: stride,
-                               y: &$0, incy: 1,
-                               z: target, ldz: stride,
-                               stream: stream, length: length)
-                }
-			}
-		}
-	}
-}
-extension OperatorUnary.Latest.DSP {
-	@inlinable
-	func`operator`(x: UnsafePointer<Float64>, ldx: Int,
-						  y: UnsafeMutablePointer<Float64>, incy: Int,
-						  z: UnsafeMutablePointer<Float64>, ldz: Int,
-						  stream: Int, length: Int) {
-		for idx in (0..<stream).reversed() {
-			let x = UnsafeBufferPointer(start: x.advanced(by: idx * ldx), count: length)
-			var z = UnsafeMutableBufferPointer(start: y.advanced(by: idx * ldz), count: length)
-			`operator`(x: x, y: &y[idx * incy], z: &z)
-		}
-	}
-}
-enum ClosureUnary {
-	@usableFromInline
-	struct Static {
-		@usableFromInline let operand: Stream
-		@usableFromInline let closure: @Sendable (UnsafePointer<Float64>, Int,
-												  UnsafeMutablePointer<Float64>, Int,
-												  Int, Int) -> Void
-	}
-}
-extension ClosureUnary.Static: OperatorUnary.Static.Raw {
-	@usableFromInline
-	func `operator`(x: UnsafePointer<Float64>, ldx: Int, y: UnsafeMutablePointer<Float64>, ldy: Int, stream: Int, length: Int) {
-		closure(x, ldx, y, ldy, stream, length)
-	}
-}
-public func apply(_ source: Stream, closure: @escaping @Sendable (UnsafeBufferPointer<Float64>, inout UnsafeMutableBufferPointer<Float64>) -> Void) -> some Stream {
-	ClosureUnary.Static(operand: source) {
-		for offset in (0..<$4).reversed() {
-			let x = UnsafeBufferPointer(start: $0.advanced(by: offset * $1), count: $5)
-			var y = UnsafeMutableBufferPointer(start: $2.advanced(by: offset * $3), count: $5)
-			closure(x, &y)
-		}
-	}
+
+public func apply<S: Stream>(
+	_ source: S,
+	closure: @escaping @Sendable (UnsafeBufferPointer<S.Element>, inout UnsafeMutableBufferPointer<S.Element>) -> Void
+) -> UnaryOp.ClosureHe<S> {
+	UnaryOp.ClosureHe(operand: source, closure: closure)
 }
