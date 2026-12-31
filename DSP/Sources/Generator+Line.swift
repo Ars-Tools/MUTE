@@ -79,7 +79,7 @@ public enum Line {
 			while cursor < frameCount {
 				if remaining > 0 {
 					let n = min(remaining, frameCount - cursor)
-					Element.ramp(initial: Element(value), increment: Element(step), into: dst.advanced(by: cursor), count: n)
+					Element.Ramp(initial: Element(value), increment: Element(step), result: dst.advanced(by: cursor), inc: 1, length: n)
 					value += Float64(n) * step
 					remaining -= n
 					cursor += n
@@ -119,7 +119,7 @@ public enum Line {
 						notify.replace(data: UInt(max(0, Int(sampleTime) + cursor)))
 					}
 				} else {
-					Element.fill(Element(value), into: dst.advanced(by: cursor), count: frameCount - cursor)
+					Element.Fill(x: Element(value), y: dst.advanced(by: cursor), inc: 1, length: frameCount - cursor)
 					cursor = frameCount
 				}
 			}

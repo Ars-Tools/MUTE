@@ -128,13 +128,13 @@ extension DSP.Filter {
 					for ch in 0..<inCh {
 						let s = inBuf.channelPointer(ch)
 						let d = inF64.advanced(by: ch * n)
-						for i in 0..<n { d[i] = s[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 					ssm_filter(obj.reference, inF64, n, outF64, n, n)
 					for ch in 0..<outCh {
 						let s = outF64.advanced(by: ch * n)
 						let d = out.channelPointer(ch)
-						for i in 0..<n { d[i] = Element(s[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 				}
 			}

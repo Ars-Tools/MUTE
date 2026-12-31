@@ -41,7 +41,7 @@ func zero(
 ) {
 	guard rows > 0, cols > 0 else { return }
 	for ch in 0..<rows {
-		vDSP_vclrD(x.advanced(by: ch * ldx), 1, vDSP_Length(cols))
+		Float64.Zero(x: x.advanced(by: ch * ldx), inc: 1, length: cols)
 	}
 }
 

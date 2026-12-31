@@ -95,7 +95,7 @@ public enum Oversample {
 		@inlinable
 		func reset() {
 			if overlap > 0 {
-				Element.clear(history, count: channels * overlap)
+				Element.Zero(x: history, inc: 1, length: channels * overlap)
 			}
 		}
 	}
@@ -148,11 +148,7 @@ public enum Oversample {
 
 				if overlap > 0 {
 					for ch in 0..<chCount {
-						Element.copy(
-							from: UnsafePointer(state.history.advanced(by: ch * overlap)),
-							to: workBase.advanced(by: ch * rowStride),
-							count: overlap
-						)
+						Element.Copy(x: UnsafePointer(state.history.advanced(by: ch * overlap)), inc: 1, y: workBase.advanced(by: ch * rowStride), inc: 1, length: overlap)
 					}
 				}
 
@@ -185,11 +181,7 @@ public enum Oversample {
 							dstRow[i] = acc
 						}
 						if overlap > 0 {
-							Element.copy(
-								from: sigRow.advanced(by: upFrames),
-								to: state.history.advanced(by: ch * overlap),
-								count: overlap
-							)
+							Element.Copy(x: sigRow.advanced(by: upFrames), inc: 1, y: state.history.advanced(by: ch * overlap), inc: 1, length: overlap)
 						}
 					}
 				}

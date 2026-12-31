@@ -221,12 +221,27 @@ struct StrictBroadcastTests {
 		let ch2 = const([10.0, 20.0])
 		let ch3 = const([1.0, 2.0, 3.0])
 
-		// 1 x 3 -> 3 & 3 x 1 -> 3
+		// 1 x 3 -> 3 & 3 x 1 -> 3 (including Sub, Div, pow, atan2, copysign, Matrix GEMM, and Cast)
 		let out1x3 = try renderBlocks(ch1 + ch3, blockSize: 16, blocks: 1)
 		let out3x1 = try renderBlocks(ch3 * ch1, blockSize: 16, blocks: 1)
+		let outSub = try renderBlocks(ch3 - ch1, blockSize: 16, blocks: 1)
+		let outDiv = try renderBlocks(ch3 / ch1, blockSize: 16, blocks: 1)
 		#expect(out1x3.count == 3)
 		#expect(out1x3.map { $0[0] } == [3.0, 4.0, 5.0])
 		#expect(out3x1.map { $0[0] } == [2.0, 4.0, 6.0])
+		#expect(outSub.map { $0[0] } == [-1.0, 0.0, 1.0])
+		#expect(outDiv.map { $0[0] } == [0.5, 1.0, 1.5])
+
+		let powOut = try renderBlocks(DSP.pow(const(2.0), const(3.0)), blockSize: 8, blocks: 1)
+		#expect(abs(powOut[0][0] - 8.0) < 1e-12)
+		let atan2Out = try renderBlocks(DSP.atan2(const(1.0), const(0.0)), blockSize: 8, blocks: 1)
+		#expect(abs(atan2Out[0][0] - (.pi / 2.0)) < 1e-12)
+		let csOut = try renderBlocks(DSP.copysign(magnitudes: const(3.5), signs: const(-1.0)), blockSize: 8, blocks: 1)
+		#expect(csOut[0][0] == -3.5)
+		let matOut = try renderBlocks(DSP.mix(ch3, weight: [[1.0, 2.0, 3.0], [0.0, 1.0, -1.0]]), blockSize: 8, blocks: 1)
+		#expect(matOut.map { $0[0] } == [14.0, -1.0])
+		let castRoundtrip = try renderBlocks(DSP.cast(DSP.cast(ch3, to: Float32.self), to: Float64.self), blockSize: 8, blocks: 1)
+		#expect(castRoundtrip.map { $0[0] } == [1.0, 2.0, 3.0])
 
 		// 2 x 3 -> authoring succeeds (non-throwing), instantiation throws incompatibleChannelBroadcast(lhs: 2, rhs: 3)
 		let badExpr = ch2 + ch3

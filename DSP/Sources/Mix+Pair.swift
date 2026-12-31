@@ -66,6 +66,7 @@ public enum Pair {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let subCtx = ctx.advancingWorkspace(by: totalScratch)
 				let aBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: ac, frameCount: n, stride: n)
 				let bBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: aBytes, channelCount: bc, frameCount: n, stride: n)
@@ -73,7 +74,7 @@ public enum Pair {
 				bk.render(subCtx, bBuf)
 				binding.withValues { rv, rs in
 					for ch in 0..<outCh {
-						let t = min(1.0, max(0.0, rv[ch * rs].float64Value))
+						let t = min(1.0, max(0.0, rv[ch * rs].float64))
 						let wa: Element
 						let wb: Element
 						switch m {
@@ -88,8 +89,8 @@ public enum Pair {
 						let ap = UnsafePointer(aBuf.channelPointer(ac == 1 ? 0 : ch))
 						let bp = UnsafePointer(bBuf.channelPointer(bc == 1 ? 0 : ch))
 						let dst = out.channelPointer(ch)
-						Element.vsMul(ap, wa, into: dst, count: n)
-						Element.vsma(bp, wb, UnsafePointer(dst), into: dst, count: n)
+						Element.Scale(x: ap, inc: 1, y: wa, z: dst, inc: 1, length: n)
+						Element.FMA(x: bp, inc: 1, scalarY: wb, z: UnsafePointer(dst), inc: 1, w: dst, inc: 1, length: n)
 					}
 				}
 			}
@@ -155,6 +156,7 @@ public enum Pair {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let subCtx = ctx.advancingWorkspace(by: totalScratch)
 				let aBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: ac, frameCount: n, stride: n)
 				let bBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: aBytes, channelCount: bc, frameCount: n, stride: n)
@@ -167,20 +169,20 @@ public enum Pair {
 
 				for ch in 0..<outCh {
 					let rp = UnsafePointer(rBuf.channelPointer(rc == 1 ? 0 : ch))
-					Element.vsClip(rp, low: .zero, high: 1, into: wbTmp, count: n)
+					Element.Clip(x: rp, inc: 1, low: .zero, high: 1, z: wbTmp, inc: 1, length: n)
 					switch m {
 					case .linear:
-						Element.svSub(1, UnsafePointer(wbTmp), into: waTmp, count: n)
+						Element.Sub(scalar: 1, y: UnsafePointer(wbTmp), inc: 1, z: waTmp, inc: 1, length: n)
 					case .power:
-						Element.vsMul(UnsafePointer(wbTmp), Element(0.5), into: wbTmp, count: n)
-						Element.vvCosPi(UnsafePointer(wbTmp), into: waTmp, count: n)
-						Element.vvSinPi(UnsafePointer(wbTmp), into: wbTmp, count: n)
+						Element.Scale(x: UnsafePointer(wbTmp), inc: 1, y: Element(0.5), z: wbTmp, inc: 1, length: n)
+						Element.cosπ(UnsafePointer(wbTmp), 1, waTmp, 1, n)
+						Element.sinπ(UnsafePointer(wbTmp), 1, wbTmp, 1, n)
 					}
 					let ap = UnsafePointer(aBuf.channelPointer(ac == 1 ? 0 : ch))
 					let bp = UnsafePointer(bBuf.channelPointer(bc == 1 ? 0 : ch))
 					let dst = out.channelPointer(ch)
-					Element.vMul(ap, UnsafePointer(waTmp), into: dst, count: n)
-					Element.vma(bp, UnsafePointer(wbTmp), UnsafePointer(dst), into: dst, count: n)
+					Element.Mul(x: ap, inc: 1, y: UnsafePointer(waTmp), inc: 1, z: dst, inc: 1, length: n)
+					Element.FMA(x: bp, inc: 1, y: UnsafePointer(wbTmp), inc: 1, z: UnsafePointer(dst), inc: 1, w: dst, inc: 1, length: n)
 				}
 			}
 		}

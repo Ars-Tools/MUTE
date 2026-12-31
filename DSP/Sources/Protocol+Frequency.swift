@@ -168,7 +168,7 @@ public enum FrequencyUnit {
 				let n = ctx.frameCount
 				for ch in 0..<chCount {
 					let ptr = out.channelPointer(ch)
-					Element.vsMul(ptr, scale, into: ptr, count: n)
+					Element.Scale(x: ptr, inc: 1, y: scale, z: ptr, inc: 1, length: n)
 				}
 			}
 		}

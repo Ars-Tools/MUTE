@@ -110,11 +110,7 @@ public struct Playback: DSP.Stream, Sendable {
 			switch converter.convert(to: targetPCM, error: &err, withInputFrom: loader) {
 			case .haveData:
 				for ch in 0..<chCount {
-					Float64.copy(
-						from: UnsafePointer(staging.start.advanced(by: ch * capacity)),
-						to: out.channelPointer(ch),
-						count: n
-					)
+					Float64.Copy(x: UnsafePointer(staging.start.advanced(by: ch * capacity)), inc: 1, y: out.channelPointer(ch), inc: 1, length: n)
 				}
 			case .error, .endOfStream:
 				os_log(.error, log: Playback.subsystem, "no longer load signal")

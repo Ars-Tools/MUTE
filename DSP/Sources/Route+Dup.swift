@@ -47,18 +47,14 @@ public enum Dup {
 				case .cluster:
 					for r in 1..<rep {
 						for ch in 0..<srcCh {
-							Element.copy(
-								from: UnsafePointer(out.channelPointer(ch)),
-								to: out.channelPointer(r * srcCh + ch),
-								count: n
-							)
+							Element.Copy(x: UnsafePointer(out.channelPointer(ch)), inc: 1, y: out.channelPointer(r * srcCh + ch), inc: 1, length: n)
 						}
 					}
 				case .channel:
 					for ch in (0..<srcCh).reversed() {
 						let srcPtr = UnsafePointer(out.channelPointer(ch))
 						for r in (0..<rep).reversed() {
-							Element.copy(from: srcPtr, to: out.channelPointer(ch * rep + r), count: n)
+							Element.Copy(x: srcPtr, inc: 1, y: out.channelPointer(ch * rep + r), inc: 1, length: n)
 						}
 					}
 				}

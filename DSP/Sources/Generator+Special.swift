@@ -48,17 +48,17 @@ public enum Special {
 					out.clear(frames: n)
 				case .channelIndex(let c):
 					for ch in 0..<c {
-						Element.fill(Element(Float64(ch)), into: out.channelPointer(ch), count: n)
+						Element.Fill(x: Element(Float64(ch)), y: out.channelPointer(ch), inc: 1, length: n)
 					}
 				case .elapsedSample:
-					Element.ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, into: out.channelPointer(0), count: n)
+					Element.Ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, result: out.channelPointer(0), inc: 1, length: n)
 				case .elapsedSecond:
 					let t0 = Element(Float64(ctx.sampleTime) / sampleRate)
-					Element.ramp(initial: t0, increment: invSR, into: out.channelPointer(0), count: n)
+					Element.Ramp(initial: t0, increment: invSR, result: out.channelPointer(0), inc: 1, length: n)
 				case .frameIndex:
-					Element.ramp(initial: .zero, increment: 1, into: out.channelPointer(0), count: n)
+					Element.Ramp(initial: .zero, increment: 1, result: out.channelPointer(0), inc: 1, length: n)
 				case .sampleRate:
-					Element.fill(srVal, into: out.channelPointer(0), count: n)
+					Element.Fill(x: srVal, y: out.channelPointer(0), inc: 1, length: n)
 				}
 			}
 		}

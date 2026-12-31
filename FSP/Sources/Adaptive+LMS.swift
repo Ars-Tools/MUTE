@@ -83,12 +83,12 @@ public enum LMS {
 				for ch in 0..<xc {
 					let s = xBuf.channelPointer(ch)
 					let d = xF64.advanced(by: ch * n)
-					for i in 0..<n { d[i] = s[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 				}
 				for ch in 0..<yc {
 					let s = yBuf.channelPointer(ch)
 					let d = yF64.advanced(by: ch * n)
-					for i in 0..<n { d[i] = s[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 				}
 
 				let xs = xc == 1 ? 0 : n
@@ -103,7 +103,7 @@ public enum LMS {
 					)
 					let dst = out.channelPointer(ch)
 					let src = eF64.advanced(by: ch * n)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}

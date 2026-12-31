@@ -22,7 +22,7 @@ extension Buffer: BufferReadable {
 		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 		guard stream > 0 else { throw DSPError.invalidChannelCount(stream) }
 		let ring = try SharedRingStorage<Float64>(channelCount: stream, period: Swift.max(1, period), backing: .heap)
-		Float64.copy(from: UnsafePointer(start), to: ring.base, count: stream * period)
+		Float64.Copy(x: UnsafePointer(start), inc: 1, y: ring.base, inc: 1, length: stream * period)
 		return (stream, ring, { _ in })
 	}
 }
@@ -100,14 +100,16 @@ extension Buffer {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					prepare(ctx)
+					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let posPtr = ws.assumingMemoryBound(to: Element.self)
 					let startPos = Float64(ctx.sampleTime) - exactLag
-					Element.ramp(initial: Element(startPos), increment: 1, into: posPtr, count: ctx.frameCount)
+					Element.Ramp(initial: Element(startPos), increment: 1, result: posPtr, inc: 1, length: n)
 					ring.lookupLinear(
 						samplePositions: UnsafePointer(posPtr),
 						positionChannelStride: 0,
 						into: out,
-						frameCount: ctx.frameCount
+						frameCount: n
 					)
 				}
 			}
@@ -155,6 +157,7 @@ extension Buffer {
 				guard let ws = ctx.workspace else { return }
 				prepare(ctx)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let delayBuf = PlanarMutableBuffer<Element>.fromWorkspace(
 					ws,
 					byteOffset: 0,
@@ -164,11 +167,11 @@ extension Buffer {
 				)
 				let rampPtr = ws.assumingMemoryBound(to: Element.self).advanced(by: delayCh * n)
 				delayKernel.render(ctx.advancingWorkspace(by: scratchBytes), delayBuf)
-				Element.ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, into: rampPtr, count: n)
+				Element.Ramp(initial: Element(Float64(ctx.sampleTime)), increment: 1, result: rampPtr, inc: 1, length: n)
 
 				for ch in 0..<delayCh {
 					let dp = delayBuf.channelPointer(ch)
-					Element.vsma(dp, -srElem, UnsafePointer(rampPtr), into: dp, count: n)
+					Element.FMA(x: UnsafePointer(dp), inc: 1, scalarY: -srElem, z: UnsafePointer(rampPtr), inc: 1, w: dp, inc: 1, length: n)
 				}
 				let posStride = (delayCh == 1 && outCh > 1) ? 0 : n
 				ring.lookupLinear(
@@ -226,11 +229,12 @@ extension Buffer {
 				guard let ws = ctx.workspace else { return }
 				prepare(ctx)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let elBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: elCh, frameCount: n, stride: n)
 				elapseKernel.render(ctx.advancingWorkspace(by: scratchBytes), elBuf)
 				for ch in 0..<elCh {
 					let p = elBuf.channelPointer(ch)
-					Element.vsMul(p, srElem, into: p, count: n)
+					Element.Scale(x: UnsafePointer(p), inc: 1, y: srElem, z: p, inc: 1, length: n)
 				}
 				let posStride = (elCh == 1 && outCh > 1) ? 0 : n
 				ring.lookupLinear(
@@ -288,11 +292,12 @@ extension Buffer {
 				guard let ws = ctx.workspace else { return }
 				prepare(ctx)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let phBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: phCh, frameCount: n, stride: n)
 				phasorKernel.render(ctx.advancingWorkspace(by: scratchBytes), phBuf)
 				for ch in 0..<phCh {
 					let p = phBuf.channelPointer(ch)
-					Element.vsMul(p, periodScale, into: p, count: n)
+					Element.Scale(x: UnsafePointer(p), inc: 1, y: periodScale, z: p, inc: 1, length: n)
 				}
 				let posStride = (phCh == 1 && outCh > 1) ? 0 : n
 				ring.lookupLinear(

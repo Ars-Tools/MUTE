@@ -52,7 +52,7 @@ public enum Echo {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				if ctx.flags.contains(.reset) {
-					Float64.clear(ring.start, count: ring.stream * ring.period)
+					Float64.Zero(x: ring.start, inc: 1, length: ring.stream * ring.period)
 				}
 				let n = ctx.frameCount
 				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
@@ -83,7 +83,7 @@ public enum Echo {
 					for ch in 0..<chCount {
 						let elemPtr = out.channelPointer(ch)
 						let tmp = f64Scratch.advanced(by: ch * n)
-						for i in 0..<n { tmp[i] = elemPtr[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(elemPtr), inc: 1, y: tmp, inc: 1, length: n) }
 						periodic_lookup_with_update(
 							tmp,
 							tmp,
@@ -94,7 +94,7 @@ public enum Echo {
 							ring.period,
 							n
 						)
-						for i in 0..<n { elemPtr[i] = Element(tmp[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(tmp), inc: 1, y: elemPtr, inc: 1, length: n) }
 					}
 				}
 			}

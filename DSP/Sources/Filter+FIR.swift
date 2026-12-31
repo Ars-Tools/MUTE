@@ -63,12 +63,10 @@ extension Filter {
 
 				let bLen = tapCount
 				let overlap = bLen - 1
-				// Store reversed taps per filter channel for direct `vDSP_conv` / `vDSP_convD` causal correlation:
 				let mailbox = TripleBufferMailbox<Element>(count: fc * bLen, repeating: .zero)
-				// Default impulse `[1, 0, ...]` -> reversed `[0, ..., 1]`:
 				mailbox.writeBatch { staging in
 					for c in 0..<fc {
-						staging[c * bLen + (bLen - 1)] = 1
+						staging[c * bLen] = 1
 					}
 				}
 				let bag = SubscriptionBag()
@@ -85,14 +83,11 @@ extension Filter {
 						for k in 0..<bLen { staging[base + k] = .zero }
 						let validCount = min(bLen, taps.count)
 						for k in 0..<validCount {
-							let v = Float64(taps[k])
-							staging[base + (bLen - 1 - k)] = Element(v)
+							staging[base + k] = Element(Float64(taps[k]))
 						}
 					}
 				})
 
-				// `outCh` independent per-channel input histories (even when `fc == 1 && xc == N` or `xc == 1 && fc == N`!):
-				// Wait: if `xc == 1 && fc == N`, all `N` filters share the SAME 1-ch input history, OR keeping `xc` histories is sufficient and optimal!
 				let historyChannels = xc
 				let state = Oversample.OverlapHistory<Element>(channels: historyChannels, overlap: overlap)
 				let rowStride = overlap + capacity
@@ -109,13 +104,14 @@ extension Filter {
 						state.reset()
 					}
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let workBase = ws.assumingMemoryBound(to: Element.self)
 					if overlap > 0 {
 						for ch in 0..<xc {
-							Element.copy(
-								from: UnsafePointer(state.history.advanced(by: ch * overlap)),
-								to: workBase.advanced(by: ch * rowStride),
-								count: overlap
+							Element.Copy(
+								x: UnsafePointer(state.history.advanced(by: ch * overlap)), inc: 1,
+								y: workBase.advanced(by: ch * rowStride), inc: 1,
+								length: overlap
 							)
 						}
 					}
@@ -128,18 +124,17 @@ extension Filter {
 					xk.render(ctx.advancingWorkspace(by: scratchBytes), srcOut)
 
 					withExtendedLifetime(bag) {
-						let revTapsBase = mailbox.readPointer()
+						let tapsBase = mailbox.readPointer()
 						for ch in 0..<outCh {
 							let inCh = (xc == 1) ? 0 : ch
 							let fltCh = (fc == 1) ? 0 : ch
 							let sigRow = UnsafePointer(workBase.advanced(by: inCh * rowStride))
-							let revTaps = revTapsBase.advanced(by: fltCh * bLen)
-							Element.convCausal(
-								signalWithHistory: sigRow,
-								reversedKernel: revTaps,
-								kernelLength: bLen,
-								into: out.channelPointer(ch),
-								frames: n
+							let tapsEnd = tapsBase.advanced(by: fltCh * bLen + (bLen - 1))
+							Element.Convolve(
+								signal: sigRow, inc: 1,
+								filterEnd: tapsEnd, filterInc: -1,
+								result: out.channelPointer(ch), inc: 1,
+								resultLength: n, filterLength: bLen
 							)
 						}
 					}
@@ -147,10 +142,10 @@ extension Filter {
 					if overlap > 0 {
 						for ch in 0..<xc {
 							let sigRow = UnsafePointer(workBase.advanced(by: ch * rowStride))
-							Element.copy(
-								from: sigRow.advanced(by: n),
-								to: state.history.advanced(by: ch * overlap),
-								count: overlap
+							Element.Copy(
+								x: sigRow.advanced(by: n), inc: 1,
+								y: state.history.advanced(by: ch * overlap), inc: 1,
+								length: overlap
 							)
 						}
 					}
@@ -215,14 +210,15 @@ extension Filter {
 						state.reset()
 					}
 					let n = ctx.frameCount
+					guard n > 0 else { return }
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					let xWork = ws.assumingMemoryBound(to: Element.self)
 					if overlap > 0 {
 						for ch in 0..<xc {
-							Element.copy(
-								from: UnsafePointer(state.history.advanced(by: ch * overlap)),
-								to: xWork.advanced(by: ch * rowStride),
-								count: overlap
+							Element.Copy(
+								x: UnsafePointer(state.history.advanced(by: ch * overlap)), inc: 1,
+								y: xWork.advanced(by: ch * rowStride), inc: 1,
+								length: overlap
 							)
 						}
 					}
@@ -248,10 +244,10 @@ extension Filter {
 							dst[i] = acc
 						}
 						if overlap > 0 {
-							Element.copy(
-								from: sigRow.advanced(by: n),
-								to: state.history.advanced(by: ch * overlap),
-								count: overlap
+							Element.Copy(
+								x: sigRow.advanced(by: n), inc: 1,
+								y: state.history.advanced(by: ch * overlap), inc: 1,
+								length: overlap
 							)
 						}
 					}

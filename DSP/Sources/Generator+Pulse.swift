@@ -42,7 +42,7 @@ public enum Pulse {
 					let p = out.channelPointer(ch)
 					var prev = state.phases[ch]
 					for i in 0..<n {
-						let cur = p[i].float64Value
+						let cur = p[i].float64
 						p[i] = (cur < prev) ? 1 : .zero
 						prev = cur
 					}

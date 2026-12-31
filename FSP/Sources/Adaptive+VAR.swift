@@ -48,9 +48,9 @@ public enum VAR {
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
 					let p = out.channelPointer(0)
-					for i in 0..<n { buf[i] = p[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: buf, inc: 1, length: n) }
 					var1_r(flt.reference, buf, n, buf, n, n)
-					for i in 0..<n { p[i] = Element(buf[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(buf), inc: 1, y: p, inc: 1, length: n) }
 				}
 			case 2:
 				let flt = Autorelease.Object(object: var2_create(stg)) { var2_destroy($0) }
@@ -63,12 +63,12 @@ public enum VAR {
 					let buf = ws.assumingMemoryBound(to: Float64.self)
 					for ch in 0..<2 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: buf.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var2_r(flt.reference, buf, n, buf, n, n)
 					for ch in 0..<2 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(buf.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			case 3:
@@ -82,12 +82,12 @@ public enum VAR {
 					let buf = ws.assumingMemoryBound(to: Float64.self)
 					for ch in 0..<3 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: buf.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var3_r(flt.reference, buf, n, buf, n, n)
 					for ch in 0..<3 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(buf.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			case 4:
@@ -101,12 +101,12 @@ public enum VAR {
 					let buf = ws.assumingMemoryBound(to: Float64.self)
 					for ch in 0..<4 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: buf.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var4_r(flt.reference, buf, n, buf, n, n)
 					for ch in 0..<4 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(buf.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			default:
@@ -120,12 +120,12 @@ public enum VAR {
 					let buf = ws.assumingMemoryBound(to: Float64.self)
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { buf[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: buf.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var_r(flt.reference, buf, n, buf, n, n)
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(buf[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(buf.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			}
@@ -185,13 +185,13 @@ public enum VAR {
 					let f64Out = f64In.advanced(by: yc * n)
 					for ch in 0..<yc {
 						let p = inBuf.channelPointer(ch)
-						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: f64In.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var1_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 1 * stg * n), n, n)
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = f64Out.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			case 2:
@@ -207,13 +207,13 @@ public enum VAR {
 					let f64Out = f64In.advanced(by: yc * n)
 					for ch in 0..<yc {
 						let p = inBuf.channelPointer(ch)
-						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: f64In.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var2_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 4 * stg * n), n, n)
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = f64Out.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			case 3:
@@ -229,13 +229,13 @@ public enum VAR {
 					let f64Out = f64In.advanced(by: yc * n)
 					for ch in 0..<yc {
 						let p = inBuf.channelPointer(ch)
-						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: f64In.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var3_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 9 * stg * n), n, n)
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = f64Out.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			case 4:
@@ -251,13 +251,13 @@ public enum VAR {
 					let f64Out = f64In.advanced(by: yc * n)
 					for ch in 0..<yc {
 						let p = inBuf.channelPointer(ch)
-						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: f64In.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var4_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: 16 * stg * n), n, n)
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = f64Out.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			default:
@@ -273,13 +273,13 @@ public enum VAR {
 					let f64Out = f64In.advanced(by: yc * n)
 					for ch in 0..<yc {
 						let p = inBuf.channelPointer(ch)
-						for i in 0..<n { f64In[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: f64In.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var_p(flt.reference, f64In, n, f64Out, n, f64Out.advanced(by: yc * yc * stg * n), n, n)
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = f64Out.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			}
@@ -340,13 +340,13 @@ public enum VAR {
 					let xF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
 					let kF64 = xF64.advanced(by: n)
 					let p0 = out.channelPointer(0)
-					for i in 0..<n { xF64[i] = p0[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(p0), inc: 1, y: xF64, inc: 1, length: n) }
 					for ch in 0..<yc {
 						let kp = kBuf.channelPointer(ch)
-						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(kp), inc: 1, y: kF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var1(xF64, n, xF64, n, kF64, n, kF64.advanced(by: stg * n), n, state.start.assumingMemoryBound(to: Float64.self), stg, n)
-					for i in 0..<n { p0[i] = Element(xF64[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(xF64), inc: 1, y: p0, inc: 1, length: n) }
 				}
 			case 2:
 				let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: stg)
@@ -361,16 +361,16 @@ public enum VAR {
 					let kF64 = xF64.advanced(by: 2 * n)
 					for ch in 0..<2 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: xF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					for ch in 0..<yc {
 						let kp = kBuf.channelPointer(ch)
-						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(kp), inc: 1, y: kF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var2(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 4 * stg * n), n, state.start.assumingMemoryBound(to: SIMD2<Float64>.self), stg, n)
 					for ch in 0..<2 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(xF64.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			case 3:
@@ -386,16 +386,16 @@ public enum VAR {
 					let kF64 = xF64.advanced(by: 3 * n)
 					for ch in 0..<3 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: xF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					for ch in 0..<yc {
 						let kp = kBuf.channelPointer(ch)
-						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(kp), inc: 1, y: kF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var3(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 9 * stg * n), n, state.start.assumingMemoryBound(to: SIMD3<Float64>.self), stg, n)
 					for ch in 0..<3 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(xF64.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			case 4:
@@ -411,16 +411,16 @@ public enum VAR {
 					let kF64 = xF64.advanced(by: 4 * n)
 					for ch in 0..<4 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: xF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					for ch in 0..<yc {
 						let kp = kBuf.channelPointer(ch)
-						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(kp), inc: 1, y: kF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					var4(xF64, n, xF64, n, kF64, n, kF64.advanced(by: 16 * stg * n), n, state.start.assumingMemoryBound(to: SIMD4<Float64>.self), stg, n)
 					for ch in 0..<4 {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(xF64.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			default:
@@ -437,16 +437,16 @@ public enum VAR {
 					let matWork = kF64.advanced(by: 2 * space * n)
 					for ch in 0..<xc {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { xF64[ch * n + i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: xF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					for ch in 0..<yc {
 						let kp = kBuf.channelPointer(ch)
-						for i in 0..<n { kF64[ch * n + i] = kp[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(kp), inc: 1, y: kF64.advanced(by: ch * n), inc: 1, length: n) }
 					}
 					`var`(xF64, n, xF64, n, kF64, n, kF64.advanced(by: space * n), n, state.start.assumingMemoryBound(to: Float64.self), matWork, xc, stg, n)
 					for ch in 0..<xc {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { p[i] = Element(xF64[ch * n + i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(xF64.advanced(by: ch * n)), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			}

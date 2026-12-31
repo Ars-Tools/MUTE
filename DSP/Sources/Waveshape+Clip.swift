@@ -19,9 +19,13 @@ public enum ClipOps {
 
 	public enum MaxOp<Element: DSPScalar>: BinaryKernelOp {
 		@inlinable public static var defaultScalar: Element { .zero }
-		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMax(lhs, rhs, into: out, count: count) }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			guard count > 0 else { return }
+			Element.Max(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count)
+		}
 		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vsClip(lhs, low: rhs, high: Element.greatestFiniteMagnitude, into: out, count: count)
+			guard count > 0 else { return }
+			Element.Clip(x: lhs, inc: 1, low: rhs, high: Element.greatestFiniteMagnitude, z: out, inc: 1, length: count)
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 			applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
@@ -30,9 +34,13 @@ public enum ClipOps {
 
 	public enum MinOp<Element: DSPScalar>: BinaryKernelOp {
 		@inlinable public static var defaultScalar: Element { .zero }
-		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMin(lhs, rhs, into: out, count: count) }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			guard count > 0 else { return }
+			Element.Min(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count)
+		}
 		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vsClip(lhs, low: -Element.greatestFiniteMagnitude, high: rhs, into: out, count: count)
+			guard count > 0 else { return }
+			Element.Clip(x: lhs, inc: 1, low: -Element.greatestFiniteMagnitude, high: rhs, z: out, inc: 1, length: count)
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 			applyVS(lhs: rhs, rhs: lhs, into: out, count: count)
@@ -64,9 +72,10 @@ public enum ClipOps {
 			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
 				xk.render(ctx, out)
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				for ch in 0..<chCount {
 					let p = out.channelPointer(ch)
-					Element.vsClip(UnsafePointer(p), low: lo, high: hi, into: p, count: n)
+					Element.Clip(x: UnsafePointer(p), inc: 1, low: lo, high: hi, z: p, inc: 1, length: n)
 				}
 			}
 		}
@@ -122,12 +131,13 @@ public enum ClipOps {
 
 			return Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: xk.workspaceByteCount) { ctx, out in
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				if xc == outCh {
 					xk.render(ctx, out)
 				} else {
 					xk.render(ctx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
 				withExtendedLifetime(bag) {
 					let bPtr = box.readPointer()
@@ -143,7 +153,7 @@ public enum ClipOps {
 								if v > lo && v < hi { p[i] = (v < mid) ? lo : hi }
 							}
 						} else {
-							Element.vsClip(UnsafePointer(p), low: lo, high: hi, into: p, count: n)
+							Element.Clip(x: UnsafePointer(p), inc: 1, low: lo, high: hi, z: p, inc: 1, length: n)
 						}
 					}
 				}

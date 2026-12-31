@@ -120,7 +120,7 @@ public enum Phasor {
 					let p = out.channelPointer(ch)
 					var ph = state.phases[ch]
 					for i in 0..<n {
-						let f = p[i].float64Value
+						let f = p[i].float64
 						var w = ph - ph.rounded(.down)
 						if w < 0 { w += 1.0 }
 						p[i] = Element(w)

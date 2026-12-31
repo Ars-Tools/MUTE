@@ -50,7 +50,7 @@ public enum Poly {
 					for ch in 0..<outCh {
 						let dst = out.channelPointer(ch)
 						let src = UnsafePointer(tmp.channelPointer(k.count == 1 ? 0 : ch))
-						Element.vAdd(UnsafePointer(dst), src, into: dst, count: n)
+						Element.Add(x: UnsafePointer(dst), inc: 1, y: src, inc: 1, z: dst, inc: 1, length: n)
 					}
 				}
 			}

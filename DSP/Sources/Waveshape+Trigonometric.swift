@@ -6,30 +6,33 @@
 import Foundation
 
 public enum WaveshapeTrig {
-	public enum SinOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvSin(x, into: y, count: count) } }
-	public enum CosOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvCos(x, into: y, count: count) } }
-	public enum TanOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvTan(x, into: y, count: count) } }
-	public enum SinPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvSinPi(x, into: y, count: count) } }
-	public enum CosPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvCosPi(x, into: y, count: count) } }
-	public enum TanPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvTanPi(x, into: y, count: count) } }
-	public enum SinhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvSinh(x, into: y, count: count) } }
-	public enum CoshOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvCosh(x, into: y, count: count) } }
-	public enum TanhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvTanh(x, into: y, count: count) } }
-	public enum AsinOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAsin(x, into: y, count: count) } }
-	public enum AcosOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAcos(x, into: y, count: count) } }
-	public enum AtanOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAtan(x, into: y, count: count) } }
-	public enum AsinhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAsinh(x, into: y, count: count) } }
-	public enum AcoshOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAcosh(x, into: y, count: count) } }
-	public enum AtanhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvAtanh(x, into: y, count: count) } }
+	public enum SinOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.sin(x, 1, y, 1, count) } }
+	public enum CosOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.cos(x, 1, y, 1, count) } }
+	public enum TanOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.tan(x, 1, y, 1, count) } }
+	public enum SinPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.sinπ(x, 1, y, 1, count) } }
+	public enum CosPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.cosπ(x, 1, y, 1, count) } }
+	public enum TanPiOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.tanπ(x, 1, y, 1, count) } }
+	public enum SinhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.sinh(x, 1, y, 1, count) } }
+	public enum CoshOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.cosh(x, 1, y, 1, count) } }
+	public enum TanhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.tanh(x, 1, y, 1, count) } }
+	public enum AsinOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.asin(x, 1, y, 1, count) } }
+	public enum AcosOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.acos(x, 1, y, 1, count) } }
+	public enum AtanOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.atan(x, 1, y, 1, count) } }
+	public enum AsinhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.asinh(x, 1, y, 1, count) } }
+	public enum AcoshOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.acosh(x, 1, y, 1, count) } }
+	public enum AtanhOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.atanh(x, 1, y, 1, count) } }
 
 	public enum Atan2Op<Element: DSPScalar>: BinaryKernelOp {
 		@inlinable public static var defaultScalar: Element { 1 }
-		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vvAtan2(y: lhs, x: rhs, into: out, count: count) }
+		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
+			guard count > 0 else { return }
+			Element.atan2(lhs, 1, rhs, 1, out, 1, count)
+		}
 		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs[i].float64Value, rhs.float64Value)) }
+			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs[i].float64, rhs.float64)) }
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs.float64Value, rhs[i].float64Value)) }
+			for i in 0..<count { out[i] = Element(Foundation.atan2(lhs.float64, rhs[i].float64)) }
 		}
 	}
 }

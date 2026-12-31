@@ -74,7 +74,7 @@ extension Model.Cascade {
 					sec.render(subCtx, outBase.advanced(by: 6 * idx * len), len, workBuf)
 				}
 				for ch in 0..<outCh {
-					Float64.copy(from: UnsafePointer(outBase.advanced(by: ch * len)), to: out.channelPointer(ch), count: len)
+					Float64.Copy(x: UnsafePointer(outBase.advanced(by: ch * len)), inc: 1, y: out.channelPointer(ch), inc: 1, length: len)
 				}
 			}
 		}
@@ -161,7 +161,7 @@ extension Model.Cascade.Ar.Section {
 
 	@inlinable
 	static func copy(_ source: UnsafeMutableBufferPointer<Float64>, _ target: UnsafeMutableBufferPointer<Float64>) {
-		Float64.copy(from: UnsafePointer(source.baseAddress!), to: target.baseAddress!, count: source.count)
+		Float64.Copy(x: UnsafePointer(source.baseAddress!), inc: 1, y: target.baseAddress!, inc: 1, length: source.count)
 	}
 
 	@inlinable

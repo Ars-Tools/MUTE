@@ -74,7 +74,7 @@ extension Framewise {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					if ctx.flags.contains(.reset) {
-						Float64.clear(olaBuffer.start, count: olaBuffer.stream * olaBuffer.period)
+						Float64.Zero(x: olaBuffer.start, inc: 1, length: olaBuffer.stream * olaBuffer.period)
 					}
 					let n = ctx.frameCount
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
@@ -88,7 +88,7 @@ extension Framewise {
 						let src = inBuf.channelPointer(ch)
 						let wStart = (cursor + winLen) % period
 						for i in 0..<n {
-							ib[ch * period + ((wStart + i) % period)] = src[i].float64Value
+							ib[ch * period + ((wStart + i) % period)] = src[i].float64
 						}
 					}
 
@@ -102,7 +102,7 @@ extension Framewise {
 							}
 						}
 						for ch in 0..<outCh {
-							Float64.clear(views.outSlices[ch].baseAddress!, count: winLen)
+							Float64.Zero(x: views.outSlices[ch].baseAddress!, inc: 1, length: winLen)
 						}
 						worker(CMTimeMultiply(interval, multiplier: Int32(clamping: off)), views.inSlices, views.outSlices)
 						for ch in 0..<outCh {

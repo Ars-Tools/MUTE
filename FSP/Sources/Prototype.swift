@@ -55,8 +55,8 @@ public enum Prototype {
 					let a0 = Element(as_[0])
 					return DSP.Kernel(count: 2, sampleRate: sampleRate, capacity: capacity) { ctx, out in
 						let len = ctx.frameCount
-						Element.fill(b0, into: out.channelPointer(0), count: len)
-						Element.fill(a0, into: out.channelPointer(1), count: len)
+						Element.Fill(x: b0, y: out.channelPointer(0), inc: 1, length: len)
+						Element.Fill(x: a0, y: out.channelPointer(1), inc: 1, length: len)
 					}
 
 				case 2:
@@ -82,7 +82,7 @@ public enum Prototype {
 						wk.render(ctx.advancingWorkspace(by: totalScratch), wBuf)
 						let wF64 = ws.advanced(by: elemBytes).assumingMemoryBound(to: Float64.self)
 						let wSrc = wBuf.channelPointer(0)
-						for i in 0..<len { wF64[i] = wSrc[i].float64Value * dt }
+						for i in 0..<len { wF64[i] = wSrc[i].float64 * dt }
 						var slice = UnsafeMutableBufferPointer(start: wF64, count: len)
 						vForce.tanPi(slice, result: &slice[0..<len])
 
@@ -126,7 +126,7 @@ public enum Prototype {
 						let outF64 = work.advanced(by: nOrder * len) // [2 * nOrder * len]
 
 						let wSrc = wBuf.channelPointer(0)
-						for i in 0..<len { wIn[i] = wSrc[i].float64Value }
+						if len > 0 { Element.Copy(x: UnsafePointer(wSrc), inc: 1, y: wIn, inc: 1, length: len) }
 
 						let xBuf = UnsafeMutableBufferPointer(start: basis, count: m * len)
 						let zBuf = UnsafeMutableBufferPointer(start: basis.advanced(by: m * len), count: len)
@@ -162,7 +162,7 @@ public enum Prototype {
 						for ch in 0..<(2 * nOrder) {
 							let s = outF64.advanced(by: ch * len)
 							let d = out.channelPointer(ch)
-							for i in 0..<len { d[i] = Element(s[i]) }
+							if len > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: len) }
 						}
 					}
 				}
@@ -237,7 +237,7 @@ public enum Prototype {
 					let outF64 = f64Base.advanced(by: 6 * len)
 
 					let wSrc = wBuf.channelPointer(0)
-					for i in 0..<len { wIn[i] = wSrc[i].float64Value }
+					if len > 0 { Element.Copy(x: UnsafePointer(wSrc), inc: 1, y: wIn, inc: 1, length: len) }
 
 					vDSP.multiply(dt, UnsafeBufferPointer(start: wIn, count: len), result: &work[4 * len ..< 5 * len])
 					vDSP.add(multiplication: (work[4 * len ..< 5 * len], -1), 0.5, result: &work[3 * len ..< 4 * len])
@@ -260,7 +260,7 @@ public enum Prototype {
 					for ch in 0..<(6 * stages) {
 						let s = outF64.advanced(by: ch * len)
 						let d = out.channelPointer(ch)
-						for i in 0..<len { d[i] = Element(s[i]) }
+						if len > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: len) }
 					}
 				}
 			}
@@ -412,7 +412,7 @@ extension Prototype.TransferFunction.Rn: DSP.Stream {
 			let n = ctx.frameCount
 			let ptr = withExtendedLifetime(bag) { mailbox.readPointer() }
 			for ch in 0..<(2 * len) {
-				Float64.fill(ptr[ch], into: out.channelPointer(ch), count: n)
+				Float64.Fill(x: ptr[ch], y: out.channelPointer(ch), inc: 1, length: n)
 			}
 		}
 	}

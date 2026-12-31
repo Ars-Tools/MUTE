@@ -252,7 +252,7 @@ public struct PlanarMutableBuffer<Element: DSPScalar>: @unchecked Sendable {
 		let n = min(frameCount, frames ?? frameCount)
 		guard n > 0, channelCount > 0 else { return }
 		for ch in 0..<channelCount {
-			Element.clear(channelPointer(ch), count: n)
+			Element.Zero(x: channelPointer(ch), inc: 1, length: n)
 		}
 	}
 
@@ -275,12 +275,19 @@ public struct PlanarMutableBuffer<Element: DSPScalar>: @unchecked Sendable {
 			if source.channelCount == 1 && channelCount > 1 {
 				let srcPtr = source.channelPointer(0)
 				for ch in 0..<channelCount {
-					Element.copy(from: srcPtr, to: channelPointer(ch), count: n)
+					let dstPtr = channelPointer(ch)
+					if UnsafePointer(dstPtr) != srcPtr {
+						Element.Copy(x: srcPtr, inc: 1, y: dstPtr, inc: 1, length: n)
+					}
 				}
 			} else {
 				let c = min(channelCount, source.channelCount)
 				for ch in 0..<c {
-					Element.copy(from: source.channelPointer(ch), to: channelPointer(ch), count: n)
+					let srcPtr = source.channelPointer(ch)
+					let dstPtr = channelPointer(ch)
+					if UnsafePointer(dstPtr) != srcPtr {
+						Element.Copy(x: srcPtr, inc: 1, y: dstPtr, inc: 1, length: n)
+					}
 				}
 			}
 		}

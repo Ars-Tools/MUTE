@@ -156,7 +156,7 @@ extension Filter {
 							let src = monoSrc ?? UnsafePointer(dst)
 
 							for i in 0..<n {
-								var sample = src[i].float64Value
+								var sample = src[i].float64
 								for s in 0..<numStages {
 									let c = secs[s]
 									var z = zBase[s]
@@ -242,16 +242,16 @@ extension Filter {
 							let p = out.channelPointer(ch)
 							let zBase = state.states.advanced(by: ch * totalStages + stageOffset)
 							for i in 0..<n {
-								var x = p[i].float64Value
+								var x = p[i].float64
 								for s in 0..<stagesInBatch {
 									let baseCh = s * 6
-									let a0 = dBuf.channelPointer(baseCh + 3)[i].float64Value
+									let a0 = dBuf.channelPointer(baseCh + 3)[i].float64
 									let invA0 = (Swift.abs(a0) > 1e-30) ? (1.0 / a0) : 1.0
-									let b0 = dBuf.channelPointer(baseCh + 0)[i].float64Value * invA0
-									let b1 = dBuf.channelPointer(baseCh + 1)[i].float64Value * invA0
-									let b2 = dBuf.channelPointer(baseCh + 2)[i].float64Value * invA0
-									let a1 = dBuf.channelPointer(baseCh + 4)[i].float64Value * invA0
-									let a2 = dBuf.channelPointer(baseCh + 5)[i].float64Value * invA0
+									let b0 = dBuf.channelPointer(baseCh + 0)[i].float64 * invA0
+									let b1 = dBuf.channelPointer(baseCh + 1)[i].float64 * invA0
+									let b2 = dBuf.channelPointer(baseCh + 2)[i].float64 * invA0
+									let a1 = dBuf.channelPointer(baseCh + 4)[i].float64 * invA0
+									let a2 = dBuf.channelPointer(baseCh + 5)[i].float64 * invA0
 									var z = zBase[s]
 									let y = fma(b0, x, z.x)
 									z.x = fma(b1, x, -a1 * y + z.y)

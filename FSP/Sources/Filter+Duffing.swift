@@ -87,7 +87,7 @@ extension DSP.Filter {
 					let tmp = ws.assumingMemoryBound(to: Float64.self)
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
-						for i in 0..<n { tmp[i] = p[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: tmp, inc: 1, length: n) }
 						for s in 0..<stages {
 							let sec = coefPtr[s]
 							duffing_filter_convolve_static(
@@ -100,7 +100,7 @@ extension DSP.Filter {
 								n
 							)
 						}
-						for i in 0..<n { p[i] = Element(tmp[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(tmp), inc: 1, y: p, inc: 1, length: n) }
 					}
 				}
 			}

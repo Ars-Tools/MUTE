@@ -86,13 +86,13 @@ extension DSP.Filter {
 					for ch in 0..<outCh {
 						let src = xBuf.channelPointer(xc == 1 ? 0 : ch)
 						let dst = f64Mem.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = src[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 					lattice_filter_static(obj.reference, pPtr, ord, f64Mem, n, f64Mem, n, n)
 					for ch in 0..<outCh {
 						let src = f64Mem.advanced(by: ch * n)
 						let dst = out.channelPointer(ch)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			}
@@ -152,18 +152,18 @@ extension DSP.Filter {
 					for ch in 0..<xc {
 						let s = out.channelPointer(ch)
 						let d = xF64.advanced(by: ch * n)
-						for i in 0..<n { d[i] = s[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 					for ch in 0..<pc {
 						let s = pBuf.channelPointer(ch)
 						let d = pF64.advanced(by: ch * n)
-						for i in 0..<n { d[i] = s[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 					lattice_filter_active(obj.reference, pF64, n, xF64, n, xF64, n, n)
 					for ch in 0..<xc {
 						let s = xF64.advanced(by: ch * n)
 						let d = out.channelPointer(ch)
-						for i in 0..<n { d[i] = Element(s[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 				}
 			}

@@ -12,21 +12,24 @@ public enum SinPhaseOp<Element: DSPScalar>: BinaryKernelOp {
 
 	@inlinable @inline(__always)
 	public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vSub(lhs, rhs, into: out, count: count)
-		Element.vsMul(UnsafePointer(out), 2, into: out, count: count)
-		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
+		guard count > 0 else { return }
+		Element.Sub(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count)
+		Element.Scale(x: UnsafePointer(out), inc: 1, y: 2, z: out, inc: 1, length: count)
+		Element.sinπ(UnsafePointer(out), 1, out, 1, count)
 	}
 
 	@inlinable @inline(__always)
 	public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vsmsa(lhs, 2, -2 * rhs, into: out, count: count)
-		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: lhs, inc: 1, scalarY: 2, scalarZ: -2 * rhs, w: out, inc: 1, length: count)
+		Element.sinπ(UnsafePointer(out), 1, out, 1, count)
 	}
 
 	@inlinable @inline(__always)
 	public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vsmsa(rhs, -2, 2 * lhs, into: out, count: count)
-		Element.vvSinPi(UnsafePointer(out), into: out, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: rhs, inc: 1, scalarY: -2, scalarZ: 2 * lhs, w: out, inc: 1, length: count)
+		Element.sinπ(UnsafePointer(out), 1, out, 1, count)
 	}
 }
 
@@ -71,6 +74,7 @@ public enum Sin {
 					state.reset()
 				}
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				fBind.withValues { fv, fs in
 					rBind.withValues { rv, rs in
 						for ch in 0..<outCh {
@@ -78,8 +82,8 @@ public enum Sin {
 							let phaseOff = rv[(rc == 1 ? 0 : ch) * rs]
 							let ph0 = state.phases[ch]
 							let dst = out.channelPointer(ch)
-							Element.ramp(initial: Element(2.0 * (ph0 - phaseOff)), increment: Element(2.0 * dt), into: dst, count: n)
-							Element.vvSinPi(UnsafePointer(dst), into: dst, count: n)
+							Element.Ramp(initial: Element(2.0 * (ph0 - phaseOff)), increment: Element(2.0 * dt), result: dst, inc: 1, length: n)
+							Element.sinπ(UnsafePointer(dst), 1, dst, 1, n)
 							var nextPh = ph0 + Float64(n) * dt
 							nextPh -= nextPh.rounded(.down)
 							state.phases[ch] = nextPh

@@ -68,7 +68,7 @@ public enum Slerp {
 					let invSin0 = useLinear ? 1.0 : (1.0 / Darwin.sin(theta0))
 
 					for i in 0..<n {
-						let u = ph[i].float64Value
+						let u = ph[i].float64
 						let v: SIMD4<Float64>
 						if useLinear {
 							v = simd_normalize(q0 + u * (q1 - q0))

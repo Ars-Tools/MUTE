@@ -194,7 +194,7 @@ public final class SharedRingStorage<Element: DSPScalar>: @unchecked Sendable {
 	@inlinable
 	@inline(__always)
 	public func clearAll() {
-		Element.clear(base, count: channelCount * period)
+		Element.Zero(x: base, inc: 1, length: channelCount * period)
 	}
 
 	@inlinable
@@ -217,9 +217,9 @@ public final class SharedRingStorage<Element: DSPScalar>: @unchecked Sendable {
 		let tail = frameCount - head
 		for ch in 0..<channelCount {
 			let chBase = base.advanced(by: ch * period)
-			Element.clear(chBase.advanced(by: idx), count: head)
+			Element.Zero(x: chBase.advanced(by: idx), inc: 1, length: head)
 			if tail > 0 {
-				Element.clear(chBase, count: tail)
+				Element.Zero(x: chBase, inc: 1, length: tail)
 			}
 		}
 	}
@@ -235,9 +235,9 @@ public final class SharedRingStorage<Element: DSPScalar>: @unchecked Sendable {
 		for ch in 0..<channelCount {
 			let srcPtr = src.channelPointer(min(ch, max(0, src.channelCount - 1))).advanced(by: srcOffset)
 			let dstBase = base.advanced(by: ch * period)
-			Element.copy(from: srcPtr, to: dstBase.advanced(by: idx), count: head)
+			Element.Copy(x: srcPtr, inc: 1, y: dstBase.advanced(by: idx), inc: 1, length: head)
 			if tail > 0 {
-				Element.copy(from: srcPtr.advanced(by: head), to: dstBase, count: tail)
+				Element.Copy(x: srcPtr.advanced(by: head), inc: 1, y: dstBase, inc: 1, length: tail)
 			}
 		}
 	}
@@ -254,16 +254,16 @@ public final class SharedRingStorage<Element: DSPScalar>: @unchecked Sendable {
 			let srcBase = UnsafePointer(base.advanced(by: srcCh * period))
 			let dstPtr = dst.channelPointer(ch)
 			if frameCount <= period {
-				Element.copy(from: srcBase.advanced(by: idx), to: dstPtr, count: head)
+				Element.Copy(x: srcBase.advanced(by: idx), inc: 1, y: dstPtr, inc: 1, length: head)
 				if tail > 0 {
-					Element.copy(from: srcBase, to: dstPtr.advanced(by: head), count: tail)
+					Element.Copy(x: srcBase, inc: 1, y: dstPtr.advanced(by: head), inc: 1, length: tail)
 				}
 			} else {
 				var written = 0
 				while written < frameCount {
 					let curIdx = positiveMod(startSample + Int64(written))
 					let chunk = min(frameCount - written, period - curIdx)
-					Element.copy(from: srcBase.advanced(by: curIdx), to: dstPtr.advanced(by: written), count: chunk)
+					Element.Copy(x: srcBase.advanced(by: curIdx), inc: 1, y: dstPtr.advanced(by: written), inc: 1, length: chunk)
 					written += chunk
 				}
 			}
@@ -287,7 +287,7 @@ public final class SharedRingStorage<Element: DSPScalar>: @unchecked Sendable {
 			let posPtr = samplePositions.advanced(by: ch * positionChannelStride)
 			let outPtr = dst.channelPointer(ch)
 			for i in 0..<frameCount {
-				var pos = posPtr[i].float64Value.truncatingRemainder(dividingBy: pf)
+				var pos = posPtr[i].float64.truncatingRemainder(dividingBy: pf)
 				if pos < 0 { pos += pf }
 				let fl = pos.rounded(.down)
 				let frac = Element(pos - fl)

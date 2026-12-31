@@ -94,7 +94,7 @@ extension Framewise {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					if ctx.flags.contains(.reset) {
-						Float64.clear(olaBuffer.start, count: olaBuffer.stream * olaBuffer.period)
+						Float64.Zero(x: olaBuffer.start, inc: 1, length: olaBuffer.stream * olaBuffer.period)
 					}
 					let n = ctx.frameCount
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: inCh, frameCount: n, stride: n)
@@ -107,13 +107,13 @@ extension Framewise {
 					for ch in 0..<inCh {
 						let src = inBuf.channelPointer(ch)
 						let wStart = (cursor + winLen) % period
-						for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64Value }
+						for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64 }
 					}
 
 					let lower = ((cursor - 1) / hop + 1) * hop
 					let upper = ((cursor + n - 1) / hop + 1) * hop
 					for off in Swift.stride(from: lower, to: upper, by: hop) {
-						Float32.clear(views.f32Mem, count: (inCh + outCh) * frame)
+						Float32.Zero(x: views.f32Mem, inc: 1, length: (inCh + outCh) * frame)
 						for ch in 0..<inCh {
 							let dst = views.inFrames[ch]
 							for k in 0..<winLen { dst[k] = Float32(ib[ch * period + ((off + k) % period)] * win[k]) }

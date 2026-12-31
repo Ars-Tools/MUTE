@@ -8,26 +8,29 @@ import Foundation
 public enum RoundingOps {
 	public enum FloorOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vvFloor(x, into: y, count: count)
+			guard count > 0 else { return }
+			Element.floor(x, 1, y, 1, count)
 		}
 	}
 
 	public enum RoundOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vvRound(x, into: y, count: count)
+			guard count > 0 else { return }
+			Element.round(x, 1, y, 1, count)
 		}
 	}
 
 	public enum CeilOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vvCeil(x, into: y, count: count)
+			guard count > 0 else { return }
+			Element.ceil(x, 1, y, 1, count)
 		}
 	}
 
 	public enum WrapOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
 			for i in 0..<count {
-				let v = x[i].float64Value
+				let v = x[i].float64
 				y[i] = Element(v - v.rounded(.down))
 			}
 		}

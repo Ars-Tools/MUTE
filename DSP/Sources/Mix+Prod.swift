@@ -54,11 +54,11 @@ public enum Prod {
 					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 					for (idx, k) in kernels.enumerated() {
 						let dst = out.channelPointer(idx)
-						Element.fill(1, into: dst, count: n)
+						Element.Fill(x: 1, y: dst, inc: 1, length: n)
 						let tmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: k.count, frameCount: n, stride: n)
 						k.render(subCtx, tmp)
 						for ch in 0..<k.count {
-							Element.vMul(UnsafePointer(dst), UnsafePointer(tmp.channelPointer(ch)), into: dst, count: n)
+							Element.Mul(x: UnsafePointer(dst), inc: 1, y: UnsafePointer(tmp.channelPointer(ch)), inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}
@@ -79,7 +79,7 @@ public enum Prod {
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 					for ch in 0..<outCh {
-						Element.fill(1, into: out.channelPointer(ch), count: n)
+						Element.Fill(x: 1, y: out.channelPointer(ch), inc: 1, length: n)
 					}
 					for k in kernels {
 						let tmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: k.count, frameCount: n, stride: n)
@@ -87,7 +87,7 @@ public enum Prod {
 						for ch in 0..<outCh {
 							let dst = out.channelPointer(ch)
 							let src = UnsafePointer(tmp.channelPointer(k.count == 1 ? 0 : ch))
-							Element.vMul(UnsafePointer(dst), src, into: dst, count: n)
+							Element.Mul(x: UnsafePointer(dst), inc: 1, y: src, inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}
@@ -103,12 +103,12 @@ public enum Prod {
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 					let dst = out.channelPointer(0)
-					Element.fill(1, into: dst, count: n)
+					Element.Fill(x: 1, y: dst, inc: 1, length: n)
 					for k in kernels {
 						let tmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: k.count, frameCount: n, stride: n)
 						k.render(subCtx, tmp)
 						for ch in 0..<k.count {
-							Element.vMul(UnsafePointer(dst), UnsafePointer(tmp.channelPointer(ch)), into: dst, count: n)
+							Element.Mul(x: UnsafePointer(dst), inc: 1, y: UnsafePointer(tmp.channelPointer(ch)), inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}

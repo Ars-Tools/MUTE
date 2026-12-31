@@ -8,23 +8,31 @@ import Foundation
 public enum SignOps {
 	public enum AbsOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vAbs(x, into: y, count: count)
+			guard count > 0 else { return }
+			Element.Abs(x: x, inc: 1, y: y, inc: 1, length: count)
 		}
 	}
 
 	public enum NabsOp<Element: DSPScalar>: UnaryKernelOp {
 		@inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vNabs(x, into: y, count: count)
+			guard count > 0 else { return }
+			Element.Nabs(x: x, inc: 1, y: y, inc: 1, length: count)
 		}
 	}
 
 	public enum CopysignOp<Element: DSPScalar>: BinaryKernelOp {
 		@inlinable public static var defaultScalar: Element { 1 }
 		@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-			Element.vvCopysign(mag: lhs, sign: rhs, into: out, count: count)
+			guard count > 0 else { return }
+			Element.copysign(lhs, 1, rhs, 1, out, 1, count)
 		}
 		@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-			if rhs < .zero { Element.vNabs(lhs, into: out, count: count) } else { Element.vAbs(lhs, into: out, count: count) }
+			guard count > 0 else { return }
+			if rhs < .zero {
+				Element.Nabs(x: lhs, inc: 1, y: out, inc: 1, length: count)
+			} else {
+				Element.Abs(x: lhs, inc: 1, y: out, inc: 1, length: count)
+			}
 		}
 		@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
 			let m = Swift.abs(lhs)

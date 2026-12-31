@@ -64,7 +64,7 @@ public enum PolynomialShaper {
 				} else {
 					xk.render(ctx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
 				withExtendedLifetime(bag) {
 					let cBase = box.readPointer()

@@ -128,7 +128,7 @@ extension Input.Direct: DSP.Stream {
 			let tmp = ws.assumingMemoryBound(to: Float64.self)
 			buffer.copy(length: n, target: tmp, stride: n)
 			for ch in 0..<chCount {
-				Float64.copy(from: UnsafePointer(tmp.advanced(by: ch * n)), to: out.channelPointer(ch), count: n)
+				Float64.Copy(x: UnsafePointer(tmp.advanced(by: ch * n)), inc: 1, y: out.channelPointer(ch), inc: 1, length: n)
 			}
 		}
 	}
@@ -238,11 +238,7 @@ extension Input.WithConverter: DSP.Stream {
 			switch resolved {
 			case .haveData:
 				for ch in 0..<chCount {
-					Float64.copy(
-						from: UnsafePointer(targetStorage.start.advanced(by: ch * capacity)),
-						to: out.channelPointer(ch),
-						count: n
-					)
+					Float64.Copy(x: UnsafePointer(targetStorage.start.advanced(by: ch * capacity)), inc: 1, y: out.channelPointer(ch), inc: 1, length: n)
 				}
 			case .inputRanDry:
 				out.clear(frames: n)

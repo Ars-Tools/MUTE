@@ -132,7 +132,7 @@ extension Output.Direct: Output.`Protocol` {
 				compiled(ctx, into: outBuf)
 				for ch in 0..<min(channels, target.count) {
 					if let dst = target[ch].mData?.assumingMemoryBound(to: Float64.self) {
-						Float64.copy(from: UnsafePointer(planarScratch.start.advanced(by: ch * capacity)), to: dst, count: length)
+						Float64.Copy(x: UnsafePointer(planarScratch.start.advanced(by: ch * capacity)), inc: 1, y: dst, inc: 1, length: length)
 					}
 				}
 				return kAudio_NoError

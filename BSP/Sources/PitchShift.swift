@@ -81,8 +81,8 @@ public enum PitchShift {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				if ctx.flags.contains(.reset) {
-					Float64.clear(iRing.start, count: iRing.stream * iRing.period)
-					Float64.clear(oRing.start, count: oRing.stream * oRing.period)
+					Float64.Zero(x: iRing.start, inc: 1, length: iRing.stream * iRing.period)
+					Float64.Zero(x: oRing.start, inc: 1, length: oRing.stream * oRing.period)
 				}
 				let n = ctx.frameCount
 				let factor = withExtendedLifetime(bag) { factorBox.read() }
@@ -95,7 +95,7 @@ public enum PitchShift {
 				for ch in 0..<chCount {
 					let src = out.channelPointer(ch)
 					let dst = f64Block.advanced(by: ch * n)
-					for i in 0..<n { dst[i] = src[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 				iRing.copy(cursor: offset + frame, length: n, source: UnsafePointer(f64Block), stride: n)
 
@@ -156,7 +156,7 @@ public enum PitchShift {
 				for ch in 0..<chCount {
 					let src = f64Block.advanced(by: ch * n)
 					let dst = out.channelPointer(ch)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}

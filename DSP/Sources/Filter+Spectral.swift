@@ -121,13 +121,13 @@ public enum SpectralFilter {
 					for ch in 0..<rr {
 						let inCh = (sr == 1) ? 0 : ch
 						let fltCh = (fr == 1) ? 0 : ch
-						Float64.clear(tr, count: frame)
-						Float64.clear(ti, count: frame)
+						Float64.Zero(x: tr, inc: 1, length: frame)
+						Float64.Zero(x: ti, inc: 1, length: frame)
 						if overlap > 0 {
-							Float64.copy(from: UnsafePointer(history.history.advanced(by: inCh * overlap)), to: tr, count: overlap)
+							Float64.Copy(x: UnsafePointer(history.history.advanced(by: inCh * overlap)), inc: 1, y: tr, inc: 1, length: overlap)
 						}
 						let inPtr = srcBuf.channelPointer(inCh)
-						for i in 0..<n { tr[overlap + i] = inPtr[i].float64Value }
+						for i in 0..<n { tr[overlap + i] = inPtr[i].float64 }
 
 						var timeSplit = DSPDoubleSplitComplex(realp: tr, imagp: ti)
 						var freqSplit = DSPDoubleSplitComplex(realp: frp, imagp: fip)
@@ -150,11 +150,11 @@ public enum SpectralFilter {
 						let histPtr = history.history.advanced(by: inCh * overlap)
 						let srcPtr = srcBuf.channelPointer(inCh)
 						if n >= overlap {
-							for k in 0..<overlap { histPtr[k] = srcPtr[n - overlap + k].float64Value }
+							for k in 0..<overlap { histPtr[k] = srcPtr[n - overlap + k].float64 }
 						} else {
 							let keep = overlap - n
 							Darwin.memmove(histPtr, histPtr.advanced(by: n), keep * MemoryLayout<Float64>.stride)
-							for k in 0..<n { histPtr[keep + k] = srcPtr[k].float64Value }
+							for k in 0..<n { histPtr[keep + k] = srcPtr[k].float64 }
 						}
 					}
 				}

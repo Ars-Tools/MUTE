@@ -26,7 +26,7 @@ public enum Const {
 			return Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { ctx, out in
 				let n = ctx.frameCount
 				for ch in 0..<chCount {
-					Element.fill(vals[ch], into: out.channelPointer(ch), count: n)
+					Element.Fill(x: vals[ch], y: out.channelPointer(ch), inc: 1, length: n)
 				}
 			}
 		}
@@ -60,7 +60,7 @@ public enum Const {
 				let n = ctx.frameCount
 				binding.withValues { vals, stride in
 					for ch in 0..<chCount {
-						Element.fill(vals[ch * stride], into: out.channelPointer(ch), count: n)
+						Element.Fill(x: vals[ch * stride], y: out.channelPointer(ch), inc: 1, length: n)
 					}
 				}
 			}

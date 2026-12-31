@@ -7,25 +7,52 @@ import Darwin
 import Signal
 import Synchronization
 
+@usableFromInline
+@inline(__always)
+func packScalarBits<Element: DSPScalar>(_ value: Element) -> UInt64 {
+	switch MemoryLayout<Element>.size {
+	case 8:
+		return Swift.withUnsafeBytes(of: value) { $0.loadUnaligned(as: UInt64.self) }
+	case 4:
+		return UInt64(Swift.withUnsafeBytes(of: value) { $0.loadUnaligned(as: UInt32.self) })
+	default:
+		return 0
+	}
+}
+
+@usableFromInline
+@inline(__always)
+func unpackScalarBits<Element: DSPScalar>(_ bits: UInt64) -> Element {
+	switch MemoryLayout<Element>.size {
+	case 8:
+		return Swift.withUnsafeBytes(of: bits) { $0.loadUnaligned(as: Element.self) }
+	case 4:
+		let u32 = UInt32(truncatingIfNeeded: bits)
+		return Swift.withUnsafeBytes(of: u32) { $0.loadUnaligned(as: Element.self) }
+	default:
+		return .zero
+	}
+}
+
 /// Lock-free 1-channel scalar mailbox backed by a single `Atomic<UInt64>`.
 /// Zero locks, zero allocations, and zero ARC traffic on the real-time audio render thread.
 public final class ScalarMailbox<Element: DSPScalar>: @unchecked Sendable {
 	@usableFromInline let storage: Atomic<UInt64>
 
 	public init(initial: Element) {
-		self.storage = Atomic<UInt64>(initial.rawBits64)
+		self.storage = Atomic<UInt64>(packScalarBits(initial))
 	}
 
 	@inlinable
 	@inline(__always)
 	public func write(_ value: Element) {
-		storage.store(value.rawBits64, ordering: .releasing)
+		storage.store(packScalarBits(value), ordering: .releasing)
 	}
 
 	@inlinable
 	@inline(__always)
 	public func read() -> Element {
-		Element(rawBits64: storage.load(ordering: .acquiring))
+		unpackScalarBits(storage.load(ordering: .acquiring))
 	}
 }
 

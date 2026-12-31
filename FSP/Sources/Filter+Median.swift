@@ -45,13 +45,13 @@ extension DSP.Filter {
 					for ch in 0..<chCount {
 						let s = out.channelPointer(ch)
 						let d = f64Mem.advanced(by: ch * n)
-						for i in 0..<n { d[i] = s[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 					median_filter(obj.reference, f64Mem, n, f64Mem, n, n)
 					for ch in 0..<chCount {
 						let s = f64Mem.advanced(by: ch * n)
 						let d = out.channelPointer(ch)
-						for i in 0..<n { d[i] = Element(s[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 					}
 				}
 			}

@@ -97,7 +97,7 @@ public enum Spline {
 				} else {
 					xk.render(ctx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
 				withExtendedLifetime(bag) {
 					let kBase = box.readPointer()
@@ -106,15 +106,15 @@ public enum Spline {
 						let kCount = Int(table[0].x)
 						let p = out.channelPointer(ch)
 						guard kCount > 0 else {
-							Element.clear(p, count: n)
+							Element.Zero(x: p, inc: 1, length: n)
 							continue
 						}
 						if kCount == 1 {
-							Element.fill(Element(table[1].y), into: p, count: n)
+							Element.Fill(x: Element(table[1].y), y: p, inc: 1, length: n)
 							continue
 						}
 						for i in 0..<n {
-							let x = p[i].float64Value
+							let x = p[i].float64
 							if x <= table[1].x {
 								p[i] = Element(table[1].y)
 							} else if x >= table[kCount].x {

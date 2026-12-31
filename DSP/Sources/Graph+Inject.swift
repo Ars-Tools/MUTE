@@ -185,7 +185,7 @@ public func inject<S: Stream>(
 	}
 }
 
-// MARK: - Precision Cast Node (`Cast.Ne`, `Float32 <-> Float64` via `vDSP_vspdp` / `vDSP_vdpsp`)
+// MARK: - Precision Cast Node (`Cast.Ne`, `Float32 <-> Float64` via `AltVec` `Float32CompatibleElement` / `Float64CompatibleElement`)
 
 public enum Cast {
 	public struct Ne<Source: Stream, Target: DSPScalar>: Stream, _GraphRewrite {
@@ -203,33 +203,8 @@ public enum Cast {
 			try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 			let upstream = try source(sampleRate: sampleRate, capacity: capacity)
 			let chCount = upstream.count
-
-			if Source.Element.self == Target.self {
-				let srcBytes = align64(chCount * capacity * MemoryLayout<Source.Element>.stride)
-				return Kernel(
-					count: chCount,
-					sampleRate: sampleRate,
-					capacity: capacity,
-					workspaceByteCount: srcBytes + upstream.workspaceByteCount
-				) { ctx, out in
-					guard let ws = ctx.workspace else { return }
-					let n = ctx.frameCount
-					let tmp = PlanarMutableBuffer<Source.Element>.fromWorkspace(ws, byteOffset: 0, channelCount: chCount, frameCount: n, stride: n)
-					let subCtx = RenderContext<Source.Element>(
-						sampleTime: ctx.sampleTime,
-						frameCount: n,
-						flags: ctx.flags,
-						workspace: ws.advanced(by: srcBytes)
-					)
-					upstream.render(subCtx, tmp)
-					for ch in 0..<chCount {
-						let s = UnsafeRawPointer(tmp.channelPointer(ch)).assumingMemoryBound(to: Target.self)
-						Target.copy(from: s, to: out.channelPointer(ch), count: n)
-					}
-				}
-			}
-
 			let srcBytes = align64(chCount * capacity * MemoryLayout<Source.Element>.stride)
+
 			return Kernel(
 				count: chCount,
 				sampleRate: sampleRate,
@@ -238,6 +213,7 @@ public enum Cast {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let tmp = PlanarMutableBuffer<Source.Element>.fromWorkspace(ws, byteOffset: 0, channelCount: chCount, frameCount: n, stride: n)
 				let subCtx = RenderContext<Source.Element>(
 					sampleTime: ctx.sampleTime,
@@ -246,23 +222,23 @@ public enum Cast {
 					workspace: ws.advanced(by: srcBytes)
 				)
 				upstream.render(subCtx, tmp)
-				if Source.Element.self == Float32.self && Target.self == Float64.self {
+				if Target.self == Float64.self {
 					for ch in 0..<chCount {
-						let s = UnsafeRawPointer(tmp.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
+						let s = UnsafePointer(tmp.channelPointer(ch))
 						let d = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
-						vDSP_vspdp(s, 1, d, 1, vDSP_Length(n))
+						Source.Element.Copy(x: s, inc: 1, y: d, inc: 1, length: n)
 					}
-				} else if Source.Element.self == Float64.self && Target.self == Float32.self {
+				} else if Target.self == Float32.self {
 					for ch in 0..<chCount {
-						let s = UnsafeRawPointer(tmp.channelPointer(ch)).assumingMemoryBound(to: Float64.self)
+						let s = UnsafePointer(tmp.channelPointer(ch))
 						let d = UnsafeMutableRawPointer(out.channelPointer(ch)).assumingMemoryBound(to: Float32.self)
-						vDSP_vdpsp(s, 1, d, 1, vDSP_Length(n))
+						Source.Element.Copy(x: s, inc: 1, y: d, inc: 1, length: n)
 					}
 				} else {
 					for ch in 0..<chCount {
 						let s = tmp.channelPointer(ch)
 						let d = out.channelPointer(ch)
-						for i in 0..<n { d[i] = Target(s[i].float64Value) }
+						for i in 0..<n { d[i] = Target(s[i].float64) }
 					}
 				}
 			}

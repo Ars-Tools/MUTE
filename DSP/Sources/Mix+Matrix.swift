@@ -6,6 +6,7 @@
 import Accelerate
 import Foundation
 import Signal
+import typealias BLAS.op_t
 
 public enum Matrix {
 	public enum Format: Sendable {
@@ -63,22 +64,23 @@ public enum Matrix {
 				upstream.render(subCtx, inBuf)
 
 				withExtendedLifetime(bag) {
+					guard n > 0 else { return }
 					let wPtr = mailbox.readPointer()
 					switch out.storage {
 					case .strided(let dstBase, let dstStride):
-						Element.gemmMix(
-							frames: n, outChannels: outCh, inChannels: inCh,
-							weightsColMajor: wPtr,
-							x: UnsafePointer(inBuf.channelPointer(0)), ldx: n,
-							y: dstBase, ldy: dstStride
+						Element.GEMM(
+							m: n, n: outCh, k: inCh,
+							α: 1, a: UnsafePointer(inBuf.channelPointer(0)), ld: n, op: .N,
+							b: wPtr, ld: outCh, op: .T,
+							β: 0, c: dstBase, ld: dstStride
 						)
 					default:
 						let outTmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: inBytes, channelCount: outCh, frameCount: n, stride: n)
-						Element.gemmMix(
-							frames: n, outChannels: outCh, inChannels: inCh,
-							weightsColMajor: wPtr,
-							x: UnsafePointer(inBuf.channelPointer(0)), ldx: n,
-							y: outTmp.channelPointer(0), ldy: n
+						Element.GEMM(
+							m: n, n: outCh, k: inCh,
+							α: 1, a: UnsafePointer(inBuf.channelPointer(0)), ld: n, op: .N,
+							b: wPtr, ld: outCh, op: .T,
+							β: 0, c: outTmp.channelPointer(0), ld: n
 						)
 						out.copy(from: PlanarBuffer(outTmp), frames: n)
 					}

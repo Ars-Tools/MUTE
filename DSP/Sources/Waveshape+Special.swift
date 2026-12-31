@@ -8,14 +8,14 @@ import Foundation
 import Signal
 
 public enum SpecialWaveshapers {
-	public enum J0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j0(x[i].float64Value)) } } }
-	public enum J1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j1(x[i].float64Value)) } } }
-	public enum Y0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y0(x[i].float64Value)) } } }
-	public enum Y1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y1(x[i].float64Value)) } } }
-	public enum ErfOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erf(x[i].float64Value)) } } }
-	public enum ErfcOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erfc(x[i].float64Value)) } } }
-	public enum GammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.tgamma(x[i].float64Value)) } } }
-	public enum LGammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.lgamma(x[i].float64Value)) } } }
+	public enum J0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j0(x[i].float64)) } } }
+	public enum J1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.j1(x[i].float64)) } } }
+	public enum Y0Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y0(x[i].float64)) } } }
+	public enum Y1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.y1(x[i].float64)) } } }
+	public enum ErfOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erf(x[i].float64)) } } }
+	public enum ErfcOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.erfc(x[i].float64)) } } }
+	public enum GammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.tgamma(x[i].float64)) } } }
+	public enum LGammaOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { for i in 0..<count { y[i] = Element(Darwin.lgamma(x[i].float64)) } } }
 
 	public struct BesselOrderKr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
 		public typealias Element = Source.Element
@@ -64,7 +64,7 @@ public enum SpecialWaveshapers {
 				} else {
 					xk.render(ctx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
 				withExtendedLifetime(bag) {
 					let ordPtr = box.readPointer()
@@ -72,7 +72,7 @@ public enum SpecialWaveshapers {
 						let ord = ordPtr[oc == 1 ? 0 : ch]
 						let p = out.channelPointer(ch)
 						for i in 0..<n {
-							let x = p[i].float64Value
+							let x = p[i].float64
 							p[i] = Element(isY ? Darwin.yn(ord, x) : Darwin.jn(ord, x))
 						}
 					}

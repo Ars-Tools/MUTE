@@ -56,13 +56,13 @@ public enum LSL {
 				let f64In = ws.advanced(by: elemInBytes).assumingMemoryBound(to: Float64.self)
 				let f64Out = f64In.advanced(by: n)
 				let s = inBuf.channelPointer(0)
-				for i in 0..<n { f64In[i] = s[i].float64Value }
+				if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: f64In, inc: 1, length: n) }
 
 				lsl_p(obj.reference, f64In, f64Out, n, n)
 				for ch in 0..<order {
 					let dst = out.channelPointer(ch)
 					let src = f64Out.advanced(by: ch * n)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}
@@ -121,9 +121,9 @@ public enum LSL {
 				let tmp = ws.assumingMemoryBound(to: Float64.self)
 				for ch in 0..<chCount {
 					let p = out.channelPointer(ch)
-					for i in 0..<n { tmp[i] = p[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(p), inc: 1, y: tmp, inc: 1, length: n) }
 					lsl_r(objs[ch].reference, tmp, tmp, n)
-					for i in 0..<n { p[i] = Element(tmp[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(tmp), inc: 1, y: p, inc: 1, length: n) }
 				}
 			}
 		}
@@ -210,12 +210,12 @@ public enum LSL {
 				for ch in 0..<dc {
 					let s = dBuf.channelPointer(ch)
 					let d = dF64.advanced(by: ch * n)
-					for i in 0..<n { d[i] = s[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 				}
 				for ch in 0..<yc {
 					let s = yBuf.channelPointer(ch)
 					let d = yF64.advanced(by: ch * n)
-					for i in 0..<n { d[i] = s[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: n) }
 				}
 
 				let ds = dc == 1 ? 0 : n
@@ -230,7 +230,7 @@ public enum LSL {
 					)
 					let dst = out.channelPointer(ch)
 					let src = eF64.advanced(by: ch * n)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}

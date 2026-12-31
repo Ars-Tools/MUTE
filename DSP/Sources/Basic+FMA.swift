@@ -12,22 +12,26 @@ public enum FMAOp<Element: DSPScalar>: TernaryKernelOp {
 
 	@inlinable @inline(__always)
 	public static func applyVVV(x: UnsafePointer<Element>, y: UnsafePointer<Element>, z: UnsafePointer<Element>, into w: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vma(x, y, z, into: w, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: x, inc: 1, y: y, inc: 1, z: z, inc: 1, w: w, inc: 1, length: count)
 	}
 
 	@inlinable @inline(__always)
 	public static func applyVVS(x: UnsafePointer<Element>, y: UnsafePointer<Element>, z: Element, into w: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vmsa(x, y, z, into: w, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: x, inc: 1, y: y, inc: 1, scalarZ: z, w: w, inc: 1, length: count)
 	}
 
 	@inlinable @inline(__always)
 	public static func applyVSV(x: UnsafePointer<Element>, y: Element, z: UnsafePointer<Element>, into w: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vsma(x, y, z, into: w, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: x, inc: 1, scalarY: y, z: z, inc: 1, w: w, inc: 1, length: count)
 	}
 
 	@inlinable @inline(__always)
 	public static func applyVSS(x: UnsafePointer<Element>, y: Element, z: Element, into w: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vsmsa(x, y, z, into: w, count: count)
+		guard count > 0 else { return }
+		Element.FMA(x: x, inc: 1, scalarY: y, scalarZ: z, w: w, inc: 1, length: count)
 	}
 }
 

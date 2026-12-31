@@ -60,11 +60,11 @@ public enum Sum {
 					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 					for (idx, k) in kernels.enumerated() {
 						let dst = out.channelPointer(idx)
-						Element.clear(dst, count: n)
+						Element.Zero(x: dst, inc: 1, length: n)
 						let tmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: k.count, frameCount: n, stride: n)
 						k.render(subCtx, tmp)
 						for ch in 0..<k.count {
-							Element.vAdd(UnsafePointer(dst), UnsafePointer(tmp.channelPointer(ch)), into: dst, count: n)
+							Element.Add(x: UnsafePointer(dst), inc: 1, y: UnsafePointer(tmp.channelPointer(ch)), inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}
@@ -91,7 +91,7 @@ public enum Sum {
 						for ch in 0..<outCh {
 							let dst = out.channelPointer(ch)
 							let src = UnsafePointer(tmp.channelPointer(k.count == 1 ? 0 : ch))
-							Element.vAdd(UnsafePointer(dst), src, into: dst, count: n)
+							Element.Add(x: UnsafePointer(dst), inc: 1, y: src, inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}
@@ -107,12 +107,12 @@ public enum Sum {
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 					let dst = out.channelPointer(0)
-					Element.clear(dst, count: n)
+					Element.Zero(x: dst, inc: 1, length: n)
 					for k in kernels {
 						let tmp = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: k.count, frameCount: n, stride: n)
 						k.render(subCtx, tmp)
 						for ch in 0..<k.count {
-							Element.vAdd(UnsafePointer(dst), UnsafePointer(tmp.channelPointer(ch)), into: dst, count: n)
+							Element.Add(x: UnsafePointer(dst), inc: 1, y: UnsafePointer(tmp.channelPointer(ch)), inc: 1, z: dst, inc: 1, length: n)
 						}
 					}
 				}

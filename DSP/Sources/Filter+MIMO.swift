@@ -80,7 +80,7 @@ extension Filter {
 					for ch in 0..<inCount {
 						let src = inElemBuf.channelPointer(ch)
 						let dst = inF64.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = src[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 
 					withExtendedLifetime(bag) {
@@ -98,7 +98,7 @@ extension Filter {
 					for ch in 0..<outCount {
 						let src = outF64.advanced(by: ch * n)
 						let dst = out.channelPointer(ch)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			}
@@ -163,7 +163,7 @@ extension Filter {
 					for ch in 0..<inCount {
 						let src = inElemBuf.channelPointer(upCh == 1 ? 0 : ch)
 						let dst = inF64.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = src[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 					conv.process(
 						inputPlanar: UnsafePointer(inF64),
@@ -177,7 +177,7 @@ extension Filter {
 					for ch in 0..<outCount {
 						let src = outF64.advanced(by: ch * n)
 						let dst = out.channelPointer(ch)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			}
@@ -236,7 +236,7 @@ extension Filter {
 					for ch in 0..<inCount {
 						let src = inElemBuf.channelPointer(upCh == 1 ? 0 : ch)
 						let dst = inF64.advanced(by: ch * n)
-						for i in 0..<n { dst[i] = src[i].float64Value }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 					conv.process(
 						inputPlanar: UnsafePointer(inF64),
@@ -250,7 +250,7 @@ extension Filter {
 					for ch in 0..<outCount {
 						let src = outF64.advanced(by: ch * n)
 						let dst = out.channelPointer(ch)
-						for i in 0..<n { dst[i] = Element(src[i]) }
+						if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 					}
 				}
 			}

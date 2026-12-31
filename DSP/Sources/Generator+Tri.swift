@@ -19,15 +19,15 @@ public enum TriPhaseOp<Element: DSPScalar>: BinaryKernelOp {
 	}
 
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: rhs[i].float64Value) }
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64, ratio: rhs[i].float64) }
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let r = rhs.float64Value
-		for i in 0..<count { out[i] = sample(phase: lhs[i].float64Value, ratio: r) }
+		let r = rhs.float64
+		for i in 0..<count { out[i] = sample(phase: lhs[i].float64, ratio: r) }
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let p = lhs.float64Value
-		for i in 0..<count { out[i] = sample(phase: p, ratio: rhs[i].float64Value) }
+		let p = lhs.float64
+		for i in 0..<count { out[i] = sample(phase: p, ratio: rhs[i].float64) }
 	}
 }
 

@@ -32,7 +32,7 @@ extension Filter {
 
 			@inlinable
 			func reset() {
-				Float64.clear(z, count: max(1, channels * max(1, stateOrder)))
+				Float64.Zero(x: z, inc: 1, length: max(1, channels * max(1, stateOrder)))
 			}
 		}
 
@@ -148,11 +148,11 @@ extension Filter {
 
 							if stateOrder == 0 {
 								let b0 = Element(bPtr[0])
-								Element.vsMul(src, b0, into: dst, count: n)
+								Element.Scale(x: src, inc: 1, y: b0, z: dst, inc: 1, length: n)
 							} else {
 								let b0 = bPtr[0]
 								for i in 0..<n {
-									let x = src[i].float64Value
+									let x = src[i].float64
 									let y = b0 * x + zCh[0]
 									for k in 0..<(stateOrder - 1) {
 										zCh[k] = bPtr[k + 1] * x - aPtr[k + 1] * y + zCh[k + 1]
@@ -241,21 +241,21 @@ extension Filter {
 						let p = out.channelPointer(ch)
 						let zCh = state.z.advanced(by: ch * max(1, stateOrder))
 						for i in 0..<n {
-							let x = p[i].float64Value
-							let a0Raw = dBuf.channelPointer(bc)[i].float64Value
+							let x = p[i].float64
+							let a0Raw = dBuf.channelPointer(bc)[i].float64
 							let invA0 = (Swift.abs(a0Raw) > 1e-30) ? (1.0 / a0Raw) : 1.0
-							let b0 = dBuf.channelPointer(0)[i].float64Value * invA0
+							let b0 = dBuf.channelPointer(0)[i].float64 * invA0
 							if stateOrder == 0 {
 								p[i] = Element(b0 * x)
 							} else {
 								let y = b0 * x + zCh[0]
 								for k in 0..<(stateOrder - 1) {
-									let bk = (k + 1 < bc) ? (dBuf.channelPointer(k + 1)[i].float64Value * invA0) : 0.0
-									let ak = (k + 1 < ac) ? (dBuf.channelPointer(bc + k + 1)[i].float64Value * invA0) : 0.0
+									let bk = (k + 1 < bc) ? (dBuf.channelPointer(k + 1)[i].float64 * invA0) : 0.0
+									let ak = (k + 1 < ac) ? (dBuf.channelPointer(bc + k + 1)[i].float64 * invA0) : 0.0
 									zCh[k] = bk * x - ak * y + zCh[k + 1]
 								}
-								let bLast = (stateOrder < bc) ? (dBuf.channelPointer(stateOrder)[i].float64Value * invA0) : 0.0
-								let aLast = (stateOrder < ac) ? (dBuf.channelPointer(bc + stateOrder)[i].float64Value * invA0) : 0.0
+								let bLast = (stateOrder < bc) ? (dBuf.channelPointer(stateOrder)[i].float64 * invA0) : 0.0
+								let aLast = (stateOrder < ac) ? (dBuf.channelPointer(bc + stateOrder)[i].float64 * invA0) : 0.0
 								zCh[stateOrder - 1] = bLast * x - aLast * y
 								p[i] = Element(y)
 							}

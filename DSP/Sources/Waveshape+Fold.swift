@@ -20,15 +20,15 @@ public enum FoldOp<Element: DSPScalar>: BinaryKernelOp {
 	}
 
 	@inlinable public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		for i in 0..<count { out[i] = foldSymmetric(lhs[i].float64Value, bound: rhs[i].float64Value) }
+		for i in 0..<count { out[i] = foldSymmetric(lhs[i].float64, bound: rhs[i].float64) }
 	}
 	@inlinable public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let b = rhs.float64Value
-		for i in 0..<count { out[i] = foldSymmetric(lhs[i].float64Value, bound: b) }
+		let b = rhs.float64
+		for i in 0..<count { out[i] = foldSymmetric(lhs[i].float64, bound: b) }
 	}
 	@inlinable public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) {
-		let x = lhs.float64Value
-		for i in 0..<count { out[i] = foldSymmetric(x, bound: rhs[i].float64Value) }
+		let x = lhs.float64
+		for i in 0..<count { out[i] = foldSymmetric(x, bound: rhs[i].float64) }
 	}
 }
 

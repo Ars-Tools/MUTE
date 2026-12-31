@@ -7,15 +7,15 @@ import Foundation
 import Signal
 
 public enum PowerOps {
-	public enum LogOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog(x, into: y, count: count) } }
-	public enum Log2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog2(x, into: y, count: count) } }
-	public enum Log10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog10(x, into: y, count: count) } }
-	public enum Log1pOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvLog1p(x, into: y, count: count) } }
-	public enum ExpOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp(x, into: y, count: count) } }
-	public enum Exp2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp2(x, into: y, count: count) } }
-	public enum Exp10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExp10(x, into: y, count: count) } }
-	public enum Expm1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvExpm1(x, into: y, count: count) } }
-	public enum SqrtOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { Element.vvSqrt(x, into: y, count: count) } }
+	public enum LogOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.log(x, 1, y, 1, count) } }
+	public enum Log2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.log2(x, 1, y, 1, count) } }
+	public enum Log10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.log10(x, 1, y, 1, count) } }
+	public enum Log1pOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.log1p(x, 1, y, 1, count) } }
+	public enum ExpOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.exp(x, 1, y, 1, count) } }
+	public enum Exp2Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.exp2(x, 1, y, 1, count) } }
+	public enum Exp10Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.exp10(x, 1, y, 1, count) } }
+	public enum Expm1Op<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.expm1(x, 1, y, 1, count) } }
+	public enum SqrtOp<Element: DSPScalar>: UnaryKernelOp { @inlinable public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.sqrt(x, 1, y, 1, count) } }
 }
 
 public enum Pow {
@@ -60,13 +60,14 @@ public enum Pow {
 				workspaceByteCount: scratchBytes + xk.workspaceByteCount
 			) { ctx, out in
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let subCtx = ctx.advancingWorkspace(by: scratchBytes)
 				if xc == outCh {
 					xk.render(subCtx, out)
 				} else {
 					xk.render(subCtx, out.sliceChannels(0..<1))
 					let ch0 = UnsafePointer(out.channelPointer(0))
-					for ch in 1..<outCh { Element.copy(from: ch0, to: out.channelPointer(ch), count: n) }
+					for ch in 1..<outCh { Element.Copy(x: ch0, inc: 1, y: out.channelPointer(ch), inc: 1, length: n) }
 				}
 				binding.withValues { ev, es in
 					for ch in 0..<outCh {
@@ -74,11 +75,11 @@ public enum Pow {
 						let p = out.channelPointer(ch)
 						if keepSign, let ws = ctx.workspace {
 							let mag = ws.assumingMemoryBound(to: Element.self)
-							Element.vAbs(UnsafePointer(p), into: mag, count: n)
-							Element.vvPows(base: UnsafePointer(mag), exp: e, into: mag, count: n)
-							Element.vvCopysign(mag: UnsafePointer(mag), sign: UnsafePointer(p), into: p, count: n)
+							Element.Abs(x: UnsafePointer(p), inc: 1, y: mag, inc: 1, length: n)
+							Element.pows(UnsafePointer(mag), 1, e, mag, 1, n)
+							Element.copysign(UnsafePointer(mag), 1, UnsafePointer(p), 1, p, 1, n)
 						} else {
-							Element.vvPows(base: UnsafePointer(p), exp: e, into: p, count: n)
+							Element.pows(UnsafePointer(p), 1, e, p, 1, n)
 						}
 					}
 				}
@@ -137,6 +138,7 @@ public enum Pow {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				guard n > 0 else { return }
 				let subCtx = ctx.advancingWorkspace(by: totalScratch)
 				let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
 				let eBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: xBytes, channelCount: ec + (keepSign ? 1 : 0), frameCount: n, stride: n)
@@ -148,11 +150,11 @@ public enum Pow {
 					let dst = out.channelPointer(ch)
 					if keepSign {
 						let mag = eBuf.channelPointer(ec)
-						Element.vAbs(xp, into: mag, count: n)
-						Element.vvPow(base: UnsafePointer(mag), exp: ep, into: mag, count: n)
-						Element.vvCopysign(mag: UnsafePointer(mag), sign: xp, into: dst, count: n)
+						Element.Abs(x: xp, inc: 1, y: mag, inc: 1, length: n)
+						Element.pow(UnsafePointer(mag), 1, ep, 1, mag, 1, n)
+						Element.copysign(UnsafePointer(mag), 1, xp, 1, dst, 1, n)
 					} else {
-						Element.vvPow(base: xp, exp: ep, into: dst, count: n)
+						Element.pow(xp, 1, ep, 1, dst, 1, n)
 					}
 				}
 			}
@@ -198,12 +200,13 @@ public enum Pow {
 				workspaceByteCount: xk.workspaceByteCount
 			) { ctx, out in
 				let n = ctx.frameCount
-				Element.fill(1, into: out.channelPointer(0), count: n)
+				guard n > 0 else { return }
+				Element.Fill(x: 1, y: out.channelPointer(0), inc: 1, length: n)
 				if deg > 1 {
 					xk.render(ctx, out.sliceChannels(1..<2))
 					let x = UnsafePointer(out.channelPointer(1))
 					for k in 2..<deg {
-						Element.vMul(x, UnsafePointer(out.channelPointer(k - 1)), into: out.channelPointer(k), count: n)
+						Element.Mul(x: x, inc: 1, y: UnsafePointer(out.channelPointer(k - 1)), inc: 1, z: out.channelPointer(k), inc: 1, length: n)
 					}
 				}
 			}

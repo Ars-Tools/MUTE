@@ -48,11 +48,7 @@ public enum Split {
 				var dstCh = 0
 				for r in slices {
 					for ch in r {
-						Element.copy(
-							from: UnsafePointer(srcBuf.channelPointer(ch)),
-							to: out.channelPointer(dstCh),
-							count: n
-						)
+						Element.Copy(x: UnsafePointer(srcBuf.channelPointer(ch)), inc: 1, y: out.channelPointer(dstCh), inc: 1, length: n)
 						dstCh += 1
 					}
 				}

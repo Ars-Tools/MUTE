@@ -92,14 +92,14 @@ extension Framewise {
 
 					ring.withLock { buf in
 						if ctx.flags.contains(.reset) {
-							Float64.clear(buf.start, count: buf.stream * buf.period)
+							Float64.Zero(x: buf.start, inc: 1, length: buf.stream * buf.period)
 						}
 						let ib = buf.start
 						let ob = ib.advanced(by: inCh * period)
 						for ch in 0..<inCh {
 							let src = inBuf.channelPointer(ch)
 							let wStart = (cursor + winLen + capacity) % period
-							for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64Value }
+							for i in 0..<n { ib[ch * period + ((wStart + i) % period)] = src[i].float64 }
 						}
 						for ch in 0..<outCh {
 							let dst = out.channelPointer(ch)

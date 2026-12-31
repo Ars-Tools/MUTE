@@ -11,36 +11,37 @@ import Signal
 public enum NegOp<Element: DSPScalar>: UnaryKernelOp {
 	@inlinable @inline(__always)
 	public static func apply(x: UnsafePointer<Element>, into y: UnsafeMutablePointer<Element>, count: Int) {
-		Element.vNeg(x, into: y, count: count)
+		guard count > 0 else { return }
+		Element.Neg(x: x, inc: 1, y: y, inc: 1, length: count)
 	}
 }
 
 public enum AddOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { .zero }
-	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vAdd(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsAdd(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsAdd(rhs, lhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Add(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Add(x: lhs, inc: 1, scalar: rhs, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Add(x: rhs, inc: 1, scalar: lhs, z: out, inc: 1, length: count) }
 }
 
 public enum SubOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { .zero }
-	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vSub(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsSub(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.svSub(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Sub(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Sub(x: lhs, inc: 1, scalar: rhs, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Sub(scalar: lhs, y: rhs, inc: 1, z: out, inc: 1, length: count) }
 }
 
 public enum MulOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { 1 }
-	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vMul(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsMul(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsMul(rhs, lhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Mul(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Scale(x: lhs, inc: 1, y: rhs, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Scale(x: rhs, inc: 1, y: lhs, z: out, inc: 1, length: count) }
 }
 
 public enum DivOp<Element: DSPScalar>: BinaryKernelOp {
 	@inlinable public static var defaultScalar: Element { 1 }
-	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vDiv(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { Element.vsDiv(lhs, rhs, into: out, count: count) }
-	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { Element.svDiv(lhs, rhs, into: out, count: count) }
+	@inlinable @inline(__always) public static func applyVV(lhs: UnsafePointer<Element>, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Div(x: lhs, inc: 1, y: rhs, inc: 1, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applyVS(lhs: UnsafePointer<Element>, rhs: Element, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Div(x: lhs, inc: 1, scalar: rhs, z: out, inc: 1, length: count) }
+	@inlinable @inline(__always) public static func applySV(lhs: Element, rhs: UnsafePointer<Element>, into out: UnsafeMutablePointer<Element>, count: Int) { guard count > 0 else { return }; Element.Div(scalar: lhs, y: rhs, inc: 1, z: out, inc: 1, length: count) }
 }
 
 // MARK: - Prefix Negation (`He`)

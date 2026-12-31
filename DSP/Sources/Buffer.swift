@@ -95,10 +95,10 @@ extension Buffer: Stream {
 			if !valid.isEmpty {
 				let dstOffset = valid.lowerBound - lower
 				for ch in 0..<captured.stream {
-					Float64.copy(
-						from: UnsafePointer(captured.start.advanced(by: ch * captured.period + valid.lowerBound)),
-						to: out.channelPointer(ch).advanced(by: dstOffset),
-						count: valid.count
+					Float64.Copy(
+						x: UnsafePointer(captured.start.advanced(by: ch * captured.period + valid.lowerBound)), inc: 1,
+						y: out.channelPointer(ch).advanced(by: dstOffset), inc: 1,
+						length: valid.count
 					)
 				}
 			}
@@ -170,9 +170,9 @@ extension Buffer {
 		let tail = Swift.max(0, length - head)
 		for ch in 0..<stream {
 			let p = source.advanced(by: ch * period)
-			vDSP_vclrD(p.advanced(by: base), 1, vDSP_Length(head))
+			Float64.Zero(x: p.advanced(by: base), inc: 1, length: head)
 			if tail > 0 {
-				vDSP_vclrD(p, 1, vDSP_Length(tail))
+				Float64.Zero(x: p, inc: 1, length: tail)
 			}
 		}
 	}
@@ -188,9 +188,9 @@ extension Buffer {
 		for ch in 0..<stream {
 			let s = source.advanced(by: ch * period)
 			let t = target.advanced(by: ch * stride)
-			vDSP_vmulD(window, 1, s.advanced(by: base), 1, t, 1, vDSP_Length(head))
+			Float64.Mul(x: window, inc: 1, y: s.advanced(by: base), inc: 1, z: t, inc: 1, length: head)
 			if tail > 0 {
-				vDSP_vmulD(window.advanced(by: head), 1, s, 1, t.advanced(by: head), 1, vDSP_Length(tail))
+				Float64.Mul(x: window.advanced(by: head), inc: 1, y: s, inc: 1, z: t.advanced(by: head), inc: 1, length: tail)
 			}
 		}
 	}
@@ -206,9 +206,9 @@ extension Buffer {
 		for ch in 0..<stream {
 			let s = source.advanced(by: ch * stride)
 			let t = target.advanced(by: ch * period)
-			vDSP_vmaD(window, 1, s, 1, t.advanced(by: base), 1, t.advanced(by: base), 1, vDSP_Length(head))
+			Float64.FMA(x: window, inc: 1, y: s, inc: 1, z: UnsafePointer(t.advanced(by: base)), inc: 1, w: t.advanced(by: base), inc: 1, length: head)
 			if tail > 0 {
-				vDSP_vmaD(window.advanced(by: head), 1, s.advanced(by: head), 1, t, 1, t, 1, vDSP_Length(tail))
+				Float64.FMA(x: window.advanced(by: head), inc: 1, y: s.advanced(by: head), inc: 1, z: UnsafePointer(t), inc: 1, w: t, inc: 1, length: tail)
 			}
 		}
 	}
@@ -267,7 +267,7 @@ extension Buffer {
 			try self.init(count: chCount, period: p, loop: loop, backing: backing)
 			for (ch, row) in channels.enumerated() where !row.isEmpty {
 				row.withUnsafeBufferPointer { buf in
-					Element.copy(from: buf.baseAddress!, to: storage.base.advanced(by: ch * p), count: row.count)
+					Element.Copy(x: buf.baseAddress!, inc: 1, y: storage.base.advanced(by: ch * p), inc: 1, length: row.count)
 				}
 			}
 		}
@@ -299,10 +299,10 @@ extension Buffer {
 					if !valid.isEmpty {
 						let dstOff = valid.lowerBound - lower
 						for ch in 0..<chCount {
-							Element.copy(
-								from: UnsafePointer(ring.base.advanced(by: ch * p + valid.lowerBound)),
-								to: out.channelPointer(ch).advanced(by: dstOff),
-								count: valid.count
+							Element.Copy(
+								x: UnsafePointer(ring.base.advanced(by: ch * p + valid.lowerBound)), inc: 1,
+								y: out.channelPointer(ch).advanced(by: dstOff), inc: 1,
+								length: valid.count
 							)
 						}
 					}

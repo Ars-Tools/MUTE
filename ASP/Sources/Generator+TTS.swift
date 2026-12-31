@@ -112,12 +112,12 @@ public enum TTS {
 
 			return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity) { ctx, out in
 				let n = ctx.frameCount
-				Float64.clear(staging.start, count: n)
+				Float64.Zero(x: staging.start, inc: 1, length: n)
 				targetPCM.frameLength = AVAudioFrameCount(n)
 				withExtendedLifetime((synthBox, bag)) {
 					handler.withLock { $0.render(to: targetPCM) }
 				}
-				Float64.copy(from: UnsafePointer(staging.start), to: out.channelPointer(0), count: n)
+				Float64.Copy(x: UnsafePointer(staging.start), inc: 1, y: out.channelPointer(0), inc: 1, length: n)
 			}
 		}
 	}

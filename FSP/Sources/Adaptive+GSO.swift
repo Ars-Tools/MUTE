@@ -51,13 +51,13 @@ public enum GSO {
 				for ch in 0..<chCount {
 					let src = out.channelPointer(ch)
 					let dst = f64Mem.advanced(by: ch * n)
-					for i in 0..<n { dst[i] = src[i].float64Value }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 				gso_residual(obj.reference, f64Mem, n, f64Mem, n, n)
 				for ch in 0..<chCount {
 					let src = f64Mem.advanced(by: ch * n)
 					let dst = out.channelPointer(ch)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}

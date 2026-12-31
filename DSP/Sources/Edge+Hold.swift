@@ -28,7 +28,7 @@ public enum Edge {
 
 		@inlinable
 		func reset() {
-			Element.clear(held, count: count)
+			Element.Zero(x: held, inc: 1, length: count)
 		}
 	}
 

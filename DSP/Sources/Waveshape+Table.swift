@@ -55,7 +55,7 @@ public enum Wavetable {
 					for ch in 0..<chCount {
 						let p = out.channelPointer(ch)
 						for i in 0..<n {
-							var pos = (p[i].float64Value * scale).truncatingRemainder(dividingBy: scale)
+							var pos = (p[i].float64 * scale).truncatingRemainder(dividingBy: scale)
 							if pos < 0 { pos += scale }
 							let fl = pos.rounded(.down)
 							let frac = Element(pos - fl)

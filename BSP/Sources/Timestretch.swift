@@ -70,7 +70,7 @@ public enum Timestretch {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				if ctx.flags.contains(.reset) {
-					Float64.clear(target.start, count: target.stream * target.period)
+					Float64.Zero(x: target.start, inc: 1, length: target.stream * target.period)
 				}
 				let n = ctx.frameCount
 				let cursor = Int(ctx.sampleTime)
@@ -112,7 +112,7 @@ public enum Timestretch {
 						for ch in 0..<chCount {
 							let s = elemFrameBuf.channelPointer(ch)
 							let d = z.realp.advanced(by: ch * frame)
-							for k in 0..<frame { d[k] = s[k].float64Value * wp[k] }
+							for k in 0..<frame { d[k] = s[k].float64 * wp[k] }
 						}
 					}
 					vDSP_vclrD(z.imagp, 1, vDSP_Length(chCount * frame))
@@ -149,7 +149,7 @@ public enum Timestretch {
 				for ch in 0..<chCount {
 					let src = f64OutBlock.advanced(by: ch * n)
 					let dst = out.channelPointer(ch)
-					for i in 0..<n { dst[i] = Element(src[i]) }
+					if n > 0 { Element.Copy(x: UnsafePointer(src), inc: 1, y: dst, inc: 1, length: n) }
 				}
 			}
 		}
