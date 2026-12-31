@@ -7,13 +7,15 @@
 import protocol Accelerate.AccelerateMutableBuffer
 import typealias Accelerate.vDSP
 import typealias Accelerate.vForce
+import func Accelerate.vecLib.vDSP_maxvD
+import typealias Accelerate.vDSP_Length
+import AltVec
 import func simd.__exp10
 import func simd.__cospi
 import func simd.cos
 import func simd.cosh
 import func simd.acos
 import func simd.acosh
-import func simd._simd_sinc
 import func KSP.vvi0
 import func KSP.i0
 public enum WindowFunction {
@@ -68,15 +70,27 @@ extension WindowFunction {
             vForce.exp(buffer, result: &buffer)
             vDSP.multiply((σ² / .init(buffer.count)).squareRoot() / .pi, buffer, result: &buffer)
         case.Sinc(let α):
-            vDSP.formRamp(withInitialValue: .init(-buffer.count/2) * α * .pi, increment: α * .pi, result: &buffer)
-            buffer.withUnsafeMutableBufferPointer {
-                let eof = $0.update(fromContentsOf: $0.map(_simd_sinc))
-                assert(eof == $0.endIndex)
+            buffer.withUnsafeMutableBufferPointer { buf in
+                let n = buf.count
+                guard n > 0, let base = buf.baseAddress else { return }
+                let half = n / 2
+                Float64.Ramp(initial: Float64(-half) * α, increment: α, result: base, inc: 1, length: n)
+                withUnsafeTemporaryAllocation(of: Float64.self, capacity: n) { sinBuf in
+                    let sp = sinBuf.baseAddress!
+                    Float64.sinπ(UnsafePointer(base), 1, sp, 1, n)
+                    Float64.Scale(x: UnsafePointer(base), inc: 1, y: .pi, z: base, inc: 1, length: n)
+                    Float64.Div(x: UnsafePointer(sp), inc: 1, y: UnsafePointer(base), inc: 1, z: base, inc: 1, length: n)
+                }
+                if α == 0 {
+                    Float64.Fill(x: 1.0, y: base, inc: 1, length: n)
+                } else if half < n {
+                    base[half] = 1.0
+                }
             }
         case.Chebyshev(let α):
             buffer.withUnsafeMutableBufferPointer { buf in
                 let N = buf.count
-                guard N > 1 else {
+                guard N > 1, let base = buf.baseAddress else {
                     if N == 1 { buf[0] = 1.0 }
                     return
                 }
@@ -90,35 +104,37 @@ extension WindowFunction {
                 let R = __exp10(atten)
                 let x0 = cosh(acosh(R) / M)
                 let halfK = (N - 1) / 2
-                let chebTerms = [Float64](unsafeUninitializedCapacity: halfK) { tk, initialized in
+                let symEnd = (N + 1) / 2
+                let center = 0.5 * M
+                withUnsafeTemporaryAllocation(of: Float64.self, capacity: halfK + 2 * symEnd) { scratch in
+                    let tk = scratch.baseAddress!
+                    let mVec = tk.advanced(by: halfK)
+                    let cosVec = mVec.advanced(by: symEnd)
                     for idx in 0..<halfK {
                         let u = x0 * __cospi(Float64(idx + 1) * invN)
                         if Swift.abs(u) <= 1.0 {
-                            tk[idx] = cos(M * acos(u))
+                            tk[idx] = 2.0 * cos(M * acos(u))
                         } else if u > 1.0 {
-                            tk[idx] = cosh(M * acosh(u))
+                            tk[idx] = 2.0 * cosh(M * acosh(u))
                         } else {
-                            let sign: Float64 = (N - 1).isMultiple(of: 2) ? 1.0 : -1.0
+                            let sign: Float64 = (N - 1).isMultiple(of: 2) ? 2.0 : -2.0
                             tk[idx] = sign * cosh(M * acosh(-u))
                         }
                     }
-                    initialized = halfK
-                }
-                let center = 0.5 * M
-                let symEnd = (N + 1) / 2
-                var maxVal: Float64 = 0.0
-                for n in 0..<symEnd {
-                    let m = Float64(n) - center
-                    var sum = R
+                    Float64.Ramp(initial: -center, increment: 1.0, result: mVec, inc: 1, length: symEnd)
+                    Float64.Fill(x: R, y: base, inc: 1, length: symEnd)
                     for idx in 0..<halfK {
-                        sum += 2.0 * chebTerms[idx] * __cospi(2.0 * Float64(idx + 1) * m * invN)
+                        let freq = 2.0 * Float64(idx + 1) * invN
+                        Float64.Scale(x: UnsafePointer(mVec), inc: 1, y: freq, z: cosVec, inc: 1, length: symEnd)
+                        Float64.cosπ(UnsafePointer(cosVec), 1, cosVec, 1, symEnd)
+                        Float64.FMA(x: UnsafePointer(cosVec), inc: 1, scalarY: tk[idx], z: UnsafePointer(base), inc: 1, w: base, inc: 1, length: symEnd)
                     }
-                    buf[n] = sum
-                    buf[N - 1 - n] = sum
-                    if sum > maxVal { maxVal = sum }
-                }
-                if maxVal > 0 {
-                    vDSP.divide(buf, maxVal, result: &buf)
+                    Float64.Copy(x: UnsafePointer(base), inc: 1, y: base.advanced(by: N - (N / 2)), inc: -1, length: N / 2)
+                    var maxVal: Float64 = 0.0
+                    vDSP_maxvD(base, 1, &maxVal, vDSP_Length(N))
+                    if maxVal > 0 {
+                        Float64.Scale(x: UnsafePointer(base), inc: 1, y: 1.0 / maxVal, z: base, inc: 1, length: N)
+                    }
                 }
             }
         }

@@ -174,16 +174,29 @@ public enum Prototype {
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(ω₀: _weakenStreamBackEdges(ω₀, targeting: ids), Bₛ: Bₛ, Aₛ: Aₛ)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(ω₀, targeting: ids) {
+					return Ar<AnyStream<Element>>(ω₀: _weakenChildErased(ω₀, targeting: ids), Bₛ: Bₛ, Aₛ: Aₛ)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 	}
 
 	public enum BiquadSeries: Sendable {
 		public struct Rn<Cutoff: Signal>: Sendable where Cutoff.Element: DSP.Frequency {
 			public let ω₀: Cutoff
+			public let H₁: [(bₛ: SIMD2<Float64>, aₛ: SIMD2<Float64>)]
 			public let Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]
 
-			public init(ω₀: Cutoff, Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]) {
+			public init(
+				ω₀: Cutoff,
+				H₁: [(bₛ: SIMD2<Float64>, aₛ: SIMD2<Float64>)] = [],
+				Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]
+			) {
 				self.ω₀ = ω₀
+				self.H₁ = H₁
 				self.Hₛ = Hₛ
 			}
 		}
@@ -191,21 +204,29 @@ public enum Prototype {
 		public struct Ar<Cutoff: DSP.Stream>: DSP.Stream, _GraphRewrite {
 			public typealias Element = Cutoff.Element
 			public let ω₀: Cutoff
+			public let H₁: [(bₛ: SIMD2<Float64>, aₛ: SIMD2<Float64>)]
 			public let Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]
 
-			public init(ω₀: Cutoff, Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]) {
+			public init(
+				ω₀: Cutoff,
+				H₁: [(bₛ: SIMD2<Float64>, aₛ: SIMD2<Float64>)] = [],
+				Hₛ: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)]
+			) {
 				self.ω₀ = ω₀
+				self.H₁ = H₁
 				self.Hₛ = Hₛ
 			}
 
 			@inlinable
-			public var count: Int { 6 * Hₛ.count }
+			public var count: Int { 6 * (Hₛ.count + H₁.count) }
 
 			public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> DSP.Kernel<Element> {
 				try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 				guard ω₀.count == 1 else { throw DSPError.invalidChannelCount(ω₀.count) }
 				let wk = try ω₀(sampleRate: sampleRate, capacity: capacity)
-				let stages = Hₛ.count
+				let stages2 = Hₛ.count
+				let stages1 = H₁.count
+				let stages = stages2 + stages1
 				guard stages > 0 else { throw DSPError.invalidChannelCount(0) }
 
 				let ldKs = MemoryLayout<SIMD3<Float64>>.stride / MemoryLayout<Float64>.size
@@ -213,7 +234,8 @@ public enum Prototype {
 					$0.withMemoryRebound(to: Float64.self, Array.init)
 				}
 				let dt = 1.0 / sampleRate
-				let sections = Hₛ
+				let sections2 = Hₛ
+				let sections1 = H₁
 
 				let elemBytes = align64(capacity * MemoryLayout<Element>.stride)
 				let f64Bytes = align64((6 + 6 * stages) * capacity * MemoryLayout<Float64>.stride)
@@ -227,6 +249,7 @@ public enum Prototype {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let len = ctx.frameCount
+					guard len > 0 else { return }
 					let wBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: len, stride: len)
 					wk.render(ctx.advancingWorkspace(by: totalScratch), wBuf)
 
@@ -236,14 +259,14 @@ public enum Prototype {
 					let outF64 = f64Base.advanced(by: 6 * len)
 
 					let wSrc = wBuf.channelPointer(0)
-					if len > 0 { Element.Copy(x: UnsafePointer(wSrc), inc: 1, y: wIn, inc: 1, length: len) }
+					Element.Copy(x: UnsafePointer(wSrc), inc: 1, y: wIn, inc: 1, length: len)
 
 					vDSP.multiply(dt, UnsafeBufferPointer(start: wIn, count: len), result: &work[4 * len ..< 5 * len])
 					vDSP.add(multiplication: (work[4 * len ..< 5 * len], -1), 0.5, result: &work[3 * len ..< 4 * len])
 					vForce.tanPi(work[3 * len ..< 5 * len], result: &work[3 * len ..< 5 * len])
 
 					Ks.withUnsafeBufferPointer { ksPtr in
-						for (k, sec) in sections.enumerated() {
+						for (k, sec) in sections2.enumerated() {
 							vDSP.multiply(sec.bₛ.x, work[3 * len ..< 4 * len], result: &work[0 * len ..< 1 * len])
 							vDSP.fill(&work[1 * len ..< 2 * len], with: sec.bₛ.y)
 							vDSP.multiply(sec.bₛ.z, work[4 * len ..< 5 * len], result: &work[2 * len ..< 3 * len])
@@ -256,10 +279,25 @@ public enum Prototype {
 						}
 					}
 
+					// 1st-order sections via exact 2x2 BLT1 (`tan(pi * dt * f)` in `work[4*len..<5*len]`):
+					// b0 = b_x + b_y * k, b1 = -b_x + b_y * k, b2 = 0
+					// a0 = a_x + a_y * k, a1 = -a_x + a_y * k, a2 = 0 (unused pole safely at z = 0)
+					let kTan = UnsafePointer(work.baseAddress!.advanced(by: 4 * len))
+					for (j, sec1) in sections1.enumerated() {
+						let idx = stages2 + j
+						let dstSec = outF64.advanced(by: 6 * idx * len)
+						Float64.FMA(x: kTan, inc: 1, scalarY: sec1.bₛ.y, scalarZ: sec1.bₛ.x, w: dstSec.advanced(by: 0 * len), inc: 1, length: len)
+						Float64.FMA(x: kTan, inc: 1, scalarY: sec1.bₛ.y, scalarZ: -sec1.bₛ.x, w: dstSec.advanced(by: 1 * len), inc: 1, length: len)
+						Float64.Zero(x: dstSec.advanced(by: 2 * len), inc: 1, length: len)
+						Float64.FMA(x: kTan, inc: 1, scalarY: sec1.aₛ.y, scalarZ: sec1.aₛ.x, w: dstSec.advanced(by: 3 * len), inc: 1, length: len)
+						Float64.FMA(x: kTan, inc: 1, scalarY: sec1.aₛ.y, scalarZ: -sec1.aₛ.x, w: dstSec.advanced(by: 4 * len), inc: 1, length: len)
+						Float64.Zero(x: dstSec.advanced(by: 5 * len), inc: 1, length: len)
+					}
+
 					for ch in 0..<(6 * stages) {
 						let s = outF64.advanced(by: ch * len)
 						let d = out.channelPointer(ch)
-						if len > 0 { Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: len) }
+						Element.Copy(x: UnsafePointer(s), inc: 1, y: d, inc: 1, length: len)
 					}
 				}
 			}
@@ -269,7 +307,14 @@ public enum Prototype {
 			}
 
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
-				Self(ω₀: _weakenStreamBackEdges(ω₀, targeting: ids), Hₛ: Hₛ)
+				Self(ω₀: _weakenStreamBackEdges(ω₀, targeting: ids), H₁: H₁, Hₛ: Hₛ)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(ω₀, targeting: ids) {
+					return Ar<AnyStream<Element>>(ω₀: _weakenChildErased(ω₀, targeting: ids), H₁: H₁, Hₛ: Hₛ)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}
@@ -450,6 +495,35 @@ extension Prototype.BiquadSeries {
 			))
 		}
 	}
+	@usableFromInline
+	static let Krawtchouk1 = matrix_double2x3(columns: (
+		SIMD3<Float64>(1, -1, 0),
+		SIMD3<Float64>(1, 1, 0)
+	))
+
+	@inlinable
+	static func BLT1(prewarping ω: Float64) -> matrix_double2x3 {
+		let θ = ω.remainder(dividingBy: 1)
+		let γ = θ.magnitude
+		switch γ {
+		case 0:
+			return matrix_double2x3(columns: (Krawtchouk1.columns.0, .zero))
+		case 0.5:
+			return matrix_double2x3(columns: (.zero, Krawtchouk1.columns.1))
+		case 0.25...:
+			let k = __tanpi(copysign(0.5 - γ, θ))
+			return matrix_double2x3(columns: (
+				Krawtchouk1.columns.0 * k,
+				Krawtchouk1.columns.1
+			))
+		default:
+			let k = __tanpi(θ)
+			return matrix_double2x3(columns: (
+				Krawtchouk1.columns.0,
+				Krawtchouk1.columns.1 * k
+			))
+		}
+	}
 }
 
 extension Prototype.BiquadSeries.Rn: DSP.Filter.BiquadSeries {
@@ -460,14 +534,26 @@ extension Prototype.BiquadSeries.Rn: DSP.Filter.BiquadSeries {
 	public typealias B = [Float64]
 
 	@inlinable
-	public var count: Int { Hₛ.count }
+	public var count: Int { Hₛ.count + H₁.count }
 
 	@inlinable
 	public func coefficients(for Tₛ: CMTime) -> BiquadSeriesCoefficients {
-		let H = Hₛ.map { simd_double2x3(columns: ($0.bₛ, $0.aₛ)) }
+		let H2 = Hₛ.map { simd_double2x3(columns: ($0.bₛ, $0.aₛ)) }
+		let H1 = H₁.map { simd_double2x2(columns: ($0.bₛ, $0.aₛ)) }
+		let total = H2.count + H1.count
 		return ω₀.map { freq in
-			let Ms = Prototype.BiquadSeries.BLT(prewarping: freq.increment(for: Tₛ))
-			return (0..<H.count, H.map { (Ms * $0).columns })
+			let inc = freq.increment(for: Tₛ)
+			let Ms2 = Prototype.BiquadSeries.BLT(prewarping: inc)
+			let Ms1 = Prototype.BiquadSeries.BLT1(prewarping: inc)
+			var out: BiquadSeriesCollection = []
+			out.reserveCapacity(total)
+			for h2 in H2 {
+				out.append((Ms2 * h2).columns)
+			}
+			for h1 in H1 {
+				out.append((Ms1 * h1).columns)
+			}
+			return (0..<total, out)
 		}
 	}
 }
@@ -548,12 +634,13 @@ func filter<S: DSP.Stream, Freq: DSP.Frequency, Sig: Signal<(Int, Freq)>>(
 	H₁: [(SIMD2<Float64>, SIMD2<Float64>)],
 	H₂: [(SIMD3<Float64>, SIMD3<Float64>)]
 ) -> some DSP.Stream<S.Element> {
-	let Hs: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)] = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
-		+ H₁.map { (bₛ: SIMD3<Float64>($0.0.x, $0.0.y, 0), aₛ: SIMD3<Float64>($0.1.x, $0.1.y, 0)) }
+	let h1 = H₁.map { (bₛ: $0.0, aₛ: $0.1) }
+	let h2 = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
+	let stageCount = max(1, h1.count + h2.count)
 	let chDesign = ω₀.map { (idx, f) in
-		(idx, Prototype.BiquadSeries.Rn(ω₀: JustSignal(f), Hₛ: Hs))
+		(idx, Prototype.BiquadSeries.Rn(ω₀: JustSignal(f), H₁: h1, Hₛ: h2))
 	}
-	return DSP.filter(source, sos: chDesign, count: max(1, Hs.count))
+	return DSP.filter(source, sos: chDesign, count: stageCount)
 }
 
 @inlinable
@@ -563,9 +650,9 @@ func filter<S: DSP.Stream, Freq: DSP.Frequency, Sig: Signal<Freq>>(
 	H₁: [(SIMD2<Float64>, SIMD2<Float64>)],
 	H₂: [(SIMD3<Float64>, SIMD3<Float64>)]
 ) -> some DSP.Stream<S.Element> {
-	let Hs: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)] = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
-		+ H₁.map { (bₛ: SIMD3<Float64>($0.0.x, $0.0.y, 0), aₛ: SIMD3<Float64>($0.1.x, $0.1.y, 0)) }
-	return DSP.filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: ω₀, Hₛ: Hs))
+	let h1 = H₁.map { (bₛ: $0.0, aₛ: $0.1) }
+	let h2 = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
+	return DSP.filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: ω₀, H₁: h1, Hₛ: h2))
 }
 
 @inlinable
@@ -575,10 +662,11 @@ func filter<S: DSP.Stream, Seq: Sequence>(
 	H₁: [(SIMD2<Float64>, SIMD2<Float64>)],
 	H₂: [(SIMD3<Float64>, SIMD3<Float64>)]
 ) -> some DSP.Stream<S.Element> where Seq.Element: DSP.Frequency {
-	let Hs: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)] = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
-		+ H₁.map { (bₛ: SIMD3<Float64>($0.0.x, $0.0.y, 0), aₛ: SIMD3<Float64>($0.1.x, $0.1.y, 0)) }
-	let models = Array(ω₀).map { Prototype.BiquadSeries.Rn(ω₀: JustSignal($0), Hₛ: Hs) }
-	return DSP.filter(source, sos: models, count: Hs.count)
+	let h1 = H₁.map { (bₛ: $0.0, aₛ: $0.1) }
+	let h2 = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
+	let stageCount = h1.count + h2.count
+	let models = Array(ω₀).map { Prototype.BiquadSeries.Rn(ω₀: JustSignal($0), H₁: h1, Hₛ: h2) }
+	return DSP.filter(source, sos: models, count: stageCount)
 }
 
 @inlinable
@@ -589,9 +677,9 @@ func filter<S: DSP.Stream, Freq: DSP.Frequency>(
 	H₁: [(SIMD2<Float64>, SIMD2<Float64>)],
 	H₂: [(SIMD3<Float64>, SIMD3<Float64>)]
 ) -> some DSP.Stream<S.Element> {
-	let Hs: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)] = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
-		+ H₁.map { (bₛ: SIMD3<Float64>($0.0.x, $0.0.y, 0), aₛ: SIMD3<Float64>($0.1.x, $0.1.y, 0)) }
-	return DSP.filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: JustSignal(ω₀), Hₛ: Hs))
+	let h1 = H₁.map { (bₛ: $0.0, aₛ: $0.1) }
+	let h2 = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
+	return DSP.filter(source, sos: Prototype.BiquadSeries.Rn(ω₀: JustSignal(ω₀), H₁: h1, Hₛ: h2))
 }
 
 @inlinable
@@ -612,7 +700,7 @@ func filter<S: DSP.Stream, Cutoff: DSP.Stream>(
 	H₁: [(SIMD2<Float64>, SIMD2<Float64>)],
 	H₂: [(SIMD3<Float64>, SIMD3<Float64>)]
 ) -> some DSP.Stream<S.Element> where S.Element == Cutoff.Element {
-	let Hs: [(bₛ: SIMD3<Float64>, aₛ: SIMD3<Float64>)] = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
-		+ H₁.map { (bₛ: SIMD3<Float64>($0.0.x, $0.0.y, 0), aₛ: SIMD3<Float64>($0.1.x, $0.1.y, 0)) }
-	return DSP.filter(source, sos: Prototype.BiquadSeries.Ar(ω₀: ω₀, Hₛ: Hs))
+	let h1 = H₁.map { (bₛ: $0.0, aₛ: $0.1) }
+	let h2 = H₂.map { (bₛ: $0.0, aₛ: $0.1) }
+	return DSP.filter(source, sos: Prototype.BiquadSeries.Ar(ω₀: ω₀, H₁: h1, Hₛ: h2))
 }

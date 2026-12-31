@@ -9,7 +9,7 @@ import DSP
 import simd
 
 extension Model.Cascade {
-	public struct Ar: DSP.Stream, Sendable {
+	public struct Ar: DSP.Stream, _GraphRewrite, Sendable {
 		public typealias Element = Float64
 
 		@usableFromInline
@@ -36,11 +36,24 @@ extension Model.Cascade {
 			}
 
 			@usableFromInline
-			let compile: @Sendable (Float64, Int) throws -> CompiledSection
+			let inputs: [AnyStream<Float64>]
 
 			@usableFromInline
-			init(compile: @escaping @Sendable (Float64, Int) throws -> CompiledSection) {
-				self.compile = compile
+			let compileWithKernels: @Sendable ([DSP.Kernel<Float64>], Float64, Int) throws -> CompiledSection
+
+			@usableFromInline
+			init(
+				inputs: [AnyStream<Float64>],
+				compileWithKernels: @escaping @Sendable ([DSP.Kernel<Float64>], Float64, Int) throws -> CompiledSection
+			) {
+				self.inputs = inputs
+				self.compileWithKernels = compileWithKernels
+			}
+
+			@usableFromInline
+			func compile(_ sampleRate: Float64, _ capacity: Int) throws -> CompiledSection {
+				let kernels = try inputs.map { try $0(sampleRate: sampleRate, capacity: capacity) }
+				return try compileWithKernels(kernels, sampleRate, capacity)
 			}
 		}
 
@@ -77,6 +90,23 @@ extension Model.Cascade {
 					Float64.Copy(x: UnsafePointer(outBase.advanced(by: ch * len)), inc: 1, y: out.channelPointer(ch), inc: 1, length: len)
 				}
 			}
+		}
+
+		public func _collectAnchors(into anchors: inout [any _GraphAnchorNode]) {
+			for sec in rawValue {
+				for inp in sec.inputs {
+					inp._collectAnchors(into: &anchors)
+				}
+			}
+		}
+
+		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
+			Self(rawValue: rawValue.map { sec in
+				Section(
+					inputs: sec.inputs.map { $0._weakeningBackEdges(targeting: ids) },
+					compileWithKernels: sec.compileWithKernels
+				)
+			})
 		}
 	}
 }
@@ -335,12 +365,12 @@ extension Model.Cascade.Ar.Section {
 		ω₀: any DSP.Stream<Float64>,
 		width: any DSP.Stream<Float64>
 	) -> Self {
-		Self { sampleRate, capacity in
-			guard ω₀.count == 1, width.count == 1 else {
-				throw DSPError.incompatibleChannelBroadcast(lhs: ω₀.count, rhs: width.count)
+		Self(inputs: [AnyStream(erasing: ω₀), AnyStream(erasing: width)]) { kernels, sampleRate, _ in
+			let w0k = kernels[0]
+			let widthk = kernels[1]
+			guard w0k.count == 1, widthk.count == 1 else {
+				throw DSPError.incompatibleChannelBroadcast(lhs: w0k.count, rhs: widthk.count)
 			}
-			let w0k = try ω₀(sampleRate: sampleRate, capacity: capacity)
-			let widthk = try width(sampleRate: sampleRate, capacity: capacity)
 			let factor = .pi / sampleRate
 			let childWS = max(w0k.workspaceByteCount, widthk.workspaceByteCount)
 			return CompiledSection(childWorkspaceBytes: childWS) { ctx, target, stride, workspace in
@@ -363,13 +393,13 @@ extension Model.Cascade.Ar.Section {
 		width: any DSP.Stream<Float64>,
 		dB: any DSP.Stream<Float64>
 	) -> Self {
-		Self { sampleRate, capacity in
-			guard ω₀.count == 1, width.count == 1, dB.count == 1 else {
-				throw DSPError.invalidChannelCount(max(ω₀.count, max(width.count, dB.count)))
+		Self(inputs: [AnyStream(erasing: ω₀), AnyStream(erasing: width), AnyStream(erasing: dB)]) { kernels, sampleRate, _ in
+			let w0k = kernels[0]
+			let widthk = kernels[1]
+			let dBk = kernels[2]
+			guard w0k.count == 1, widthk.count == 1, dBk.count == 1 else {
+				throw DSPError.invalidChannelCount(max(w0k.count, max(widthk.count, dBk.count)))
 			}
-			let w0k = try ω₀(sampleRate: sampleRate, capacity: capacity)
-			let widthk = try width(sampleRate: sampleRate, capacity: capacity)
-			let dBk = try dB(sampleRate: sampleRate, capacity: capacity)
 			let factor = .pi / sampleRate
 			let childWS = max(w0k.workspaceByteCount, max(widthk.workspaceByteCount, dBk.workspaceByteCount))
 			return CompiledSection(childWorkspaceBytes: childWS) { ctx, target, stride, workspace in
@@ -395,13 +425,13 @@ extension Model.Cascade.Ar.Section {
 		width: any DSP.Stream<Float64>,
 		dB: any DSP.Stream<Float64>
 	) -> Self {
-		Self { sampleRate, capacity in
-			guard ω₀.count == 1, width.count == 1, dB.count == 1 else {
-				throw DSPError.invalidChannelCount(max(ω₀.count, max(width.count, dB.count)))
+		Self(inputs: [AnyStream(erasing: ω₀), AnyStream(erasing: width), AnyStream(erasing: dB)]) { kernels, sampleRate, _ in
+			let w0k = kernels[0]
+			let widthk = kernels[1]
+			let dBk = kernels[2]
+			guard w0k.count == 1, widthk.count == 1, dBk.count == 1 else {
+				throw DSPError.invalidChannelCount(max(w0k.count, max(widthk.count, dBk.count)))
 			}
-			let w0k = try ω₀(sampleRate: sampleRate, capacity: capacity)
-			let widthk = try width(sampleRate: sampleRate, capacity: capacity)
-			let dBk = try dB(sampleRate: sampleRate, capacity: capacity)
 			let factor = .pi / sampleRate
 			let childWS = max(w0k.workspaceByteCount, max(widthk.workspaceByteCount, dBk.workspaceByteCount))
 			return CompiledSection(childWorkspaceBytes: childWS) { ctx, target, stride, workspace in

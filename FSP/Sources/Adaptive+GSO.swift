@@ -42,6 +42,7 @@ public enum GSO {
 				workspaceByteCount: f64Bytes + upstream.workspaceByteCount
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) { gso_reset(obj.reference, 1.0) }
 				let n = ctx.frameCount
 				let lam = withExtendedLifetime(bag) { lamBox.read() }
 				gso_lambda(obj.reference, lam)
@@ -68,6 +69,13 @@ public enum GSO {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), signal: signal)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Residual<AnyStream<Element>, Sig>(source: _weakenChildErased(source, targeting: ids), signal: signal)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

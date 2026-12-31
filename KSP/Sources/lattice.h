@@ -10,7 +10,7 @@ __attribute__((always_inline, overloadable))
 intptr_t const wiener(double const * __nonnull const,
                       double const * __nonnull const,
                       double       * __nonnull const,
-                      double       * __nonnull const,
+                      double       * __nullable const,
                       intptr_t const);
 // Forward
 typedef struct {
@@ -21,6 +21,7 @@ typedef struct {
 } lattice_filter_t;
 lattice_filter_t * __nonnull const lattice_filter_create(intptr_t const order, intptr_t const count);
 void lattice_filter_destroy(lattice_filter_t * __nonnull const object);
+void lattice_filter_reset(lattice_filter_t * __nonnull const object);
 void lattice_filter_static(lattice_filter_t * __nonnull const object,
 						   double const * __nonnull const P, intptr_t const ldP,
 						   double const * __nonnull const X, intptr_t const ldX,

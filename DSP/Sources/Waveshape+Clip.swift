@@ -85,6 +85,13 @@ public enum ClipOps {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), low: low, high: high)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return RangeHe<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), low: low, high: high)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	public struct RangeKr<Source: Stream, Sig: Signal>: Stream, _GraphRewrite {
@@ -160,6 +167,13 @@ public enum ClipOps {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), bounds: bounds, boundsCount: boundsCount, inverted: inverted, extract: extract)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return RangeKr<AnyStream<Element>, Sig>(source: _weakenChildErased(source, targeting: ids), bounds: bounds, boundsCount: boundsCount, inverted: inverted, extract: extract)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

@@ -16,12 +16,18 @@ rls_t * __nonnull const rls_create(intptr_t const order) {
 	*(intptr_t*const)&object->n = order;
 	*(double**const)&object->k = (double*const)(p + sizeof(rls_t const) + 0 * order * sizeof(double const));
 	*(double**const)&object->p = (double*const)(p + sizeof(rls_t const) + 1 * order * sizeof(double const));
+	object->lambda = 1.0;
+	__clr__(object->k, 1, order);
 	rls_reset(object, 1);
 	return object;
 }
 __attribute__((overloadable))
 void rls_destroy(rls_t*__nonnull const object) {
 	__free__(object);
+}
+__attribute__((overloadable))
+void rls_lambda(rls_t*__nonnull const object, double const lambda) {
+	object->lambda = lambda;
 }
 __attribute__((overloadable))
 void rls_reset(rls_t*__nonnull const object, double const eta) {
@@ -227,6 +233,9 @@ void rls_filter_reset(rls_filter_t * __nonnull const object, double const eta) {
 }
 void rls_filter_lambda(rls_filter_t * __nonnull const object, double const lambda) {
 	object->core->lambda = lambda;
+}
+double const rls_filter_det(rls_filter_t const * __nonnull const object) {
+	return exp(2.0 * rls_logdet((rls_t * __nonnull)object->core));
 }
 void rls_filter_kernel(rls_filter_t * __nonnull const object,
 					   double const * __nonnull y,

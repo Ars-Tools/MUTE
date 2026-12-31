@@ -39,6 +39,7 @@ extension DSP.Filter {
 					workspaceByteCount: f64Bytes + upstream.workspaceByteCount
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { median_filter_reset(obj.reference) }
 					let n = ctx.frameCount
 					upstream.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let f64Mem = ws.assumingMemoryBound(to: Float64.self)
@@ -62,6 +63,13 @@ extension DSP.Filter {
 
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(source: _weakenStreamBackEdges(source, targeting: ids), length: length)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return He<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), length: length)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

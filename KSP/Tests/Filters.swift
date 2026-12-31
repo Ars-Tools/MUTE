@@ -486,4 +486,83 @@ struct FiltersTestCase {
             }
         }
     }
+
+    @Test("ksp_effects C11 block kernels: soft-knee dynamics, Hermite mod-delay, division-last phaser, & Schroeder reverb")
+    func kspEffectsBlockKernelsFloatAndDouble() {
+        let N = 64
+
+        // 1. Dynamics detector + soft-knee gain computer (attenuates loud step, unity on quiet signal)
+        let loud = [Double](repeating: 1.0, count: N) // 0 dBFS above -12 dB threshold
+        var gain64 = [Double](repeating: 0.0, count: N)
+        var env64: Double = 0.0
+        ksp_dynamics_envelope_gain(loud, &gain64, &env64, N, 0.25, 0.99, -12.0, 4.0, 3.0, 1.0, false)
+        #expect(gain64.allSatisfy { $0 > 0.0 && $0 <= 1.0 })
+        #expect(gain64[N - 1] < 0.40) // Compressed toward -9 dB (~0.355)
+
+        let loud32 = [Float](repeating: 1.0, count: N)
+        var gain32 = [Float](repeating: 0.0, count: N)
+        var env32: Float = 0.0
+        ksp_dynamics_envelope_gain(loud32, &gain32, &env32, N, 0.25, 0.99, -12.0, 4.0, 3.0, 1.0, false)
+        #expect(abs(Double(gain32[N - 1]) - gain64[N - 1]) < 1e-5)
+
+        // 2. 4-point Hermite modulated delay line: integer delay reproduces exact delayed impulse
+        var imp = [Double](repeating: 0.0, count: N)
+        imp[0] = 1.0
+        let dlyConst: Double = 7.0
+        var modOut = [Double](repeating: 0.0, count: N)
+        var ring = [Double](repeating: 0.0, count: 32)
+        var widx: Int = 0
+        withUnsafePointer(to: dlyConst) { dPtr in
+            ksp_mod_delay_hermite(imp, dPtr, 0, &modOut, &ring, ring.count, &widx, N, 0.5, 0.0, 1.0, false)
+        }
+        #expect(abs(modOut[7] - 1.0) < 1e-12)
+        #expect(abs(modOut[14] - 0.5) < 1e-12)
+
+        // 3. N-stage allpass phaser with 1-sample outer feedback & strict `/ a0` division-last (a0 = 2.5 != 1)
+        let a0Val: Double = 2.5
+        let a1Val: Double = -1.25 // pole at z = 0.5
+        var phaserOut = [Double](repeating: 0.0, count: N)
+        var phStates = [SIMD2<Double>](repeating: .zero, count: 2)
+        var fbState: Double = 0.0
+        withUnsafePointer(to: a0Val) { a0P in
+            withUnsafePointer(to: a1Val) { a1P in
+                ksp_phaser_allpass_1fb(imp, a0P, a1P, 0, &phaserOut, &phStates, &fbState, 2, N, 0.4, 0.0, 1.0)
+            }
+        }
+        // Manual division-last reference for 2 stages + 1-sample outer feedback:
+        var refSt = [SIMD2<Double>](repeating: .zero, count: 2)
+        var refFb = 0.0
+        for t in 0..<N {
+            var u = imp[t] + 0.4 * refFb
+            for s in 0..<2 {
+                let y = (a1Val * u + a0Val * refSt[s].x - a1Val * refSt[s].y) / a0Val
+                refSt[s] = SIMD2(u, y)
+                u = y
+            }
+            refFb = u
+            #expect(abs(phaserOut[t] - u) <= 2.0 * Double.ulpOfOne * max(1.0, abs(u)))
+        }
+
+        // 4. Moorer damped-comb + true unitary Schroeder allpass reverb tank:
+        //    With 0 combs? Let's test 2 combs + 2 Schroeder allpasses for bounded passive tail decay:
+        let framesRev = 512
+        var revIn = [Double](repeating: 0.0, count: framesRev)
+        revIn[0] = 1.0
+        var revOut = [Double](repeating: 0.0, count: framesRev)
+        let combLens: [Int] = [29, 37]
+        var combBuf = [Double](repeating: 0.0, count: 2 * 64)
+        var combIdx = [Int](repeating: 0, count: 2)
+        var combLP = [Double](repeating: 0.0, count: 2)
+        let apLens: [Int] = [11, 17]
+        var apBuf = [Double](repeating: 0.0, count: 2 * 32)
+        var apIdx = [Int](repeating: 0, count: 2)
+        ksp_schroeder_reverb_tank_f64(
+            revIn, &revOut,
+            &combBuf, 64, combLens, &combIdx, &combLP, 2, 0.75, 0.25,
+            &apBuf, 32, apLens, &apIdx, 2, 0.5, framesRev
+        )
+        let earlyE = revOut.prefix(128).reduce(0.0) { $0 + $1 * $1 }
+        let lateE  = revOut.suffix(128).reduce(0.0) { $0 + $1 * $1 }
+        #expect(earlyE > 0.05 && lateE < earlyE)
+    }
 }

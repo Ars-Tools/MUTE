@@ -24,6 +24,7 @@ module KSP {
 	header "tfo.h"
 	header "gso.h"
 	header "dft.h"
+	textual header "dft_priv.h"
     header "mix.h"
     header "var.h"
     header "ctf.h"
@@ -31,19 +32,23 @@ module KSP {
     header "resample.h"
     header "ksp_mimo_convolver.h"
     header "ksp_modal_bank.h"
+    header "ksp_effects.h"
 	export *
 }
 module Acoustica {
     header "bem.h"
     header "psp_direct_bem.h"
+    textual header "psp_direct_bem_priv.h"
     header "psp_fem_helmholtz.h"
     header "psp_stiff_string.h"
     textual header "psp_stiff_string_contact.h"
     header "psp_plate_fem.h"
     header "psp_plate_general.h"
+    textual header "psp_plate_general_priv.h"
     header "psp_open_screen_cq.h"
     textual header "psp_open_screen_cq_priv.h"
     header "psp_ga_fdn.h"
+    header "psp_rt_kernels.h"
     export *
 }
 module AUExtension {

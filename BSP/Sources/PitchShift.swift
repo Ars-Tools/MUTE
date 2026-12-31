@@ -165,6 +165,13 @@ public enum PitchShift {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), window: window, span: span, rate: rate)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Kr<AnyStream<Element>, Rate>(source: _weakenChildErased(source, targeting: ids), window: window, span: span, rate: rate)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

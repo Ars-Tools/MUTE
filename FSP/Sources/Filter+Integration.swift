@@ -109,6 +109,17 @@ public enum Integration {
 				reset: _weakenStreamBackEdges(reset, targeting: ids)
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(operand, targeting: ids)
+				|| _streamContainsDirectClassAnchor(reset, targeting: ids) {
+				return Ar<AnyStream<Element>, AnyStream<Element>>(
+					operand: _weakenChildErased(operand, targeting: ids),
+					reset: _weakenChildErased(reset, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

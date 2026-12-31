@@ -88,4 +88,48 @@ struct FSPStreamFilterTests {
 			_ = try badSVF(sampleRate: 48_000, capacity: 32)
 		}
 	}
+
+	@Test("Odd-order analog prototype BLT stability (no z=+1 pole / Nyquist NaN), Butterworth BPF/BSF, & multi-channel Lattice independence")
+	func oddOrderBLTButterworthBandFiltersAndMultiChannelLattice() throws {
+		// 1. Odd-order (3 & 5) Butterworth/Bessel/Papoulis LPF & HPF on step + Nyquist-edge cutoff:
+		let step = const(Float64(1.0))
+		let bwOdd3 = try evalFSP(filter(step, lpf: 1_200.0, butterworth: 3), frames: 512)[0]
+		let besOdd5 = try evalFSP(filter(step, lpf: 1_200.0, bessel: 5), frames: 512)[0]
+		let papOdd3 = try evalFSP(filter(step, lpf: 1_200.0, papoulis: 3), frames: 512)[0]
+		#expect(bwOdd3.allSatisfy { $0.isFinite } && abs(bwOdd3.last! - 1.0) < 1e-3)
+		#expect(besOdd5.allSatisfy { $0.isFinite } && abs(besOdd5.last! - 1.0) < 1e-3)
+		#expect(papOdd3.allSatisfy { $0.isFinite })
+
+		// Near-Nyquist odd-order cutoff must remain finite (zero NaN/Inf):
+		let nyqOdd = try evalFSP(filter(step, lpf: 23_999.0, butterworth: 3), sampleRate: 48_000.0, frames: 64)[0]
+		#expect(nyqOdd.allSatisfy { $0.isFinite })
+
+		// 2. True order-2N Butterworth BPF & BSF around 1,200 Hz (Q = 2.0):
+		let inCenter = DSP.sin(Float64.self, freqs: 1_200.0, ratio: 0.0)
+		let outBand  = DSP.sin(Float64.self, freqs: 12_000.0, ratio: 0.0)
+
+		let bpfCenter = try evalFSP(filter(inCenter, bpf: 1_200.0, butterworth: 3, Q: 2.0), frames: 1_024)[0]
+		let bpfStop   = try evalFSP(filter(outBand,  bpf: 1_200.0, butterworth: 3, Q: 2.0), frames: 1_024)[0]
+		let bpfCenterRMS = sqrt(bpfCenter.suffix(512).reduce(0) { $0 + $1 * $1 } / 512.0)
+		let bpfStopRMS   = sqrt(bpfStop.suffix(512).reduce(0) { $0 + $1 * $1 } / 512.0)
+		#expect(bpfCenterRMS > 0.65)
+		#expect(bpfStopRMS < 0.01)
+
+		let bsfCenter = try evalFSP(filter(inCenter, bsf: 1_200.0, butterworth: 3, Q: 2.0), frames: 2_048)[0]
+		let bsfPass   = try evalFSP(filter(outBand,  bsf: 1_200.0, butterworth: 3, Q: 2.0), frames: 1_024)[0]
+		let bsfCenterRMS = sqrt(bsfCenter.suffix(512).reduce(0) { $0 + $1 * $1 } / 512.0)
+		let bsfPassRMS   = sqrt(bsfPass.suffix(512).reduce(0) { $0 + $1 * $1 } / 512.0)
+		#expect(bsfCenterRMS < 0.05)
+		#expect(bsfPassRMS > 0.68)
+
+		// 3. Multi-channel Lattice filter state independence (ch0 vs ch1 must match separate 1-ch runs bit-for-bit):
+		let sigA = DSP.sin(Float64.self, freqs: 330.0, ratio: 0.1)
+		let sigB = DSP.tri(Float64.self, freqs: 710.0, ratio: 0.3)
+		let parcor: [Float64] = [0.45, -0.28, 0.15]
+		let lat2 = try evalFSP(filter(stack(sigA, sigB), stg: parcor), frames: 128)
+		let latA = try evalFSP(filter(sigA, stg: parcor), frames: 128)[0]
+		let latB = try evalFSP(filter(sigB, stg: parcor), frames: 128)[0]
+		#expect(lat2[0].map(\.bitPattern) == latA.map(\.bitPattern))
+		#expect(lat2[1].map(\.bitPattern) == latB.map(\.bitPattern))
+	}
 }

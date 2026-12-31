@@ -511,6 +511,7 @@ extension GA {
             let fallbackDist = (4.0 * imageSource.volume) / max(imageSource.surfaceArea, 1.0)
             let maxDelaySamples = max(1, Int(psp_ga_mimo_max_delay_samples(roomHandle)))
 
+            var meanG2 = 0.0
             withUnsafeMutableBytes(of: &cFDN.lengths) { lBytes in
                 withUnsafeMutableBytes(of: &cFDN.g_dc) { dcBytes in
                     withUnsafeMutableBytes(of: &cFDN.g_hf) { hfBytes in
@@ -524,14 +525,17 @@ extension GA {
                                 lBuf[i] = Int32(len)
                                 let gDC = pow(10.0, -3.0 * Float64(len) / max(sampleRate * fdnModel.t60Low, 1.0))
                                 let gHF = pow(10.0, -3.0 * Float64(len) / max(sampleRate * fdnModel.t60High, 1.0))
-                                dcBuf[i] = min(max(gDC, 0.0), 0.999999)
-                                hfBuf[i] = min(max(gHF, 0.0), dcBuf[i])
+                                let clampedDC = min(max(gDC, 0.0), 0.999999)
+                                dcBuf[i] = clampedDC
+                                hfBuf[i] = min(max(gHF, 0.0), clampedDC)
                                 pBuf[i] = fdnPole
+                                meanG2 += clampedDC * clampedDC
                             }
                         }
                     }
                 }
             }
+            meanG2 /= Float64(max(1, lineCount))
 
             withUnsafeMutableBytes(of: &cFDN.inject_delay) { idBytes in
                 withUnsafeMutableBytes(of: &cFDN.inject_gain) { igBytes in
@@ -587,11 +591,15 @@ extension GA {
             withUnsafeMutableBytes(of: &cFDN.output_gain) { ogBytes in
                 let ogBuf = ogBytes.bindMemory(to: Double.self)
                 let strideL = Int(PSP_GA_FDN_MAX_LINES)
-                let sabineWallFactor = ((1.0 - alphaMean) / max(imageSource.surfaceArea, 1.0)).squareRoot()
+                // Exact Sabine/Eyring diffuse-field power calibration:
+                // Injection carries `||b||_2^2 = 1 - alphaMean` (`wallRefl^2`), and unitary recirculation multiplies
+                // energy by `(1 / L) * meanG2 / (1 - meanG2)`. Using `fdnModel.outputGain / sqrt(1 - alphaMean)`
+                // (where `fdnModel.outputGain = sqrt(targetLateEnergy / ((meanG2 / L) / (1 - meanG2)))`) makes total
+                // diffuse power strictly invariant to `lineCount` L in {4, 8, 16} AND compensates 100% for `[15 ms, 72 ms]`
+                // mean-free-path clamping so cathedrals obey Eyring steady-state energy `(1 - alpha) / (pi * S * -ln(1 - alpha))`.
+                let invWallRefl = 1.0 / max((1.0 - alphaMean).squareRoot(), 1e-6)
                 for (ch, rx) in receivers.enumerated() {
-                    // Loop recirculation (1 - gamma^2)^(-1/2) already supplies Sabine's 1 / sqrt(alphaMean) buildup;
-                    // normalize diffuse pressure taps by sqrt((1 - alphaMean) / surfaceArea) with per-receiver phase decorrelation.
-                    let diffGain = 0.082 * rho0 * rx.diffuseFieldGain * tailModulation[ch] * sabineWallFactor
+                    let targetNorm = rho0 * rx.diffuseFieldGain * tailModulation[ch] * fdnModel.outputGain * invWallRefl
                     let basePh = 0.71 + simd.dot(rx.position, SIMD3<Float64>(1.7, 2.1, 0.8))
                     var rawWeights = Array<Float64>(repeating: 0.0, count: lineCount)
                     var sumSq = 0.0
@@ -601,8 +609,7 @@ extension GA {
                         rawWeights[k] = w
                         sumSq += w * w
                     }
-                    let norm = sumSq > 1e-12 ? ((0.5 * Float64(lineCount)) / sumSq).squareRoot() : 1.0
-                    let scale = diffGain * norm
+                    let scale = sumSq > 1e-12 ? (targetNorm / sumSq.squareRoot()) : 0.0
                     for k in 0..<lineCount {
                         ogBuf[ch * strideL + k] = scale * rawWeights[k]
                     }

@@ -160,10 +160,18 @@ public enum Timestretch {
 		}
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
-			if let rw = source as? any _GraphRewrite {
-				return Self(source: rw._weakeningBackEdges(targeting: ids) as! Source, factor: factor)
+			if let rw = source as? any _GraphRewrite,
+			   let same = rw._weakeningBackEdges(targeting: ids) as? Source {
+				return Self(source: same, factor: factor)
 			}
 			return self
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if let lazy = source as? Buffer.Lazy<Element>, ids.contains(lazy._anchorID) {
+				return He<Buffer.Tap<Element>, Factor>(source: lazy.tap, factor: factor)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

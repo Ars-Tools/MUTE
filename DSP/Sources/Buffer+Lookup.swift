@@ -55,10 +55,20 @@ func _collectReadableAnchors<R: BufferReadable>(_ source: R, into anchors: inout
 @inlinable
 func _weakenReadableBackEdges<R: BufferReadable>(_ source: R, targeting ids: Set<ObjectIdentifier>) -> R {
 	if ids.isEmpty { return source }
-	if let rw = source as? any _GraphRewrite {
-		return (rw._weakeningBackEdges(targeting: ids) as! R)
+	if let rw = source as? any _GraphRewrite,
+	   let same = rw._weakeningBackEdges(targeting: ids) as? R {
+		return same
 	}
 	return source
+}
+
+@inlinable
+func _readableNeedsTapErasure<R: BufferReadable>(_ source: R, targeting ids: Set<ObjectIdentifier>) -> Buffer.Tap<R.Sample>? {
+	if ids.isEmpty { return nil }
+	if let lazy = source as? Buffer.Lazy<R.Sample>, ids.contains(lazy._anchorID) {
+		return lazy.tap
+	}
+	return nil
 }
 
 // MARK: - Immutable Lookup AST Structs (`Ne` / `Ar` + `_GraphRewrite`)
@@ -126,6 +136,13 @@ extension Buffer {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenReadableBackEdges(source, targeting: ids), delay: delay)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if let tap = _readableNeedsTapErasure(source, targeting: ids) {
+				return FixedDelay<Buffer.Tap<Element>, Lag>(source: tap, delay: delay)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 
@@ -204,6 +221,22 @@ extension Buffer {
 				delay: _weakenStreamBackEdges(delay, targeting: ids)
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if let tap = _readableNeedsTapErasure(source, targeting: ids) {
+				return DynamicDelay<Buffer.Tap<Element>, AnyStream<Element>>(
+					source: tap,
+					delay: _weakenChildErased(delay, targeting: ids)
+				)
+			}
+			if _streamContainsDirectClassAnchor(delay, targeting: ids) {
+				return DynamicDelay<Source, AnyStream<Element>>(
+					source: _weakenReadableBackEdges(source, targeting: ids),
+					delay: _weakenChildErased(delay, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	/// Audio-rate absolute elapsed-time lookup (`buf[t - 0.25]`).
@@ -267,6 +300,22 @@ extension Buffer {
 				elapse: _weakenStreamBackEdges(elapse, targeting: ids)
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if let tap = _readableNeedsTapErasure(source, targeting: ids) {
+				return Elapse<Buffer.Tap<Element>, AnyStream<Element>>(
+					source: tap,
+					elapse: _weakenChildErased(elapse, targeting: ids)
+				)
+			}
+			if _streamContainsDirectClassAnchor(elapse, targeting: ids) {
+				return Elapse<Source, AnyStream<Element>>(
+					source: _weakenReadableBackEdges(source, targeting: ids),
+					elapse: _weakenChildErased(elapse, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	/// Normalized `[0, 1)` periodic wavetable/ring lookup (`buf(phasor: p)`).
@@ -324,6 +373,22 @@ extension Buffer {
 				source: _weakenReadableBackEdges(source, targeting: ids),
 				phasor: _weakenStreamBackEdges(phasor, targeting: ids)
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if let tap = _readableNeedsTapErasure(source, targeting: ids) {
+				return Cursor<Buffer.Tap<Element>, AnyStream<Element>>(
+					source: tap,
+					phasor: _weakenChildErased(phasor, targeting: ids)
+				)
+			}
+			if _streamContainsDirectClassAnchor(phasor, targeting: ids) {
+				return Cursor<Source, AnyStream<Element>>(
+					source: _weakenReadableBackEdges(source, targeting: ids),
+					phasor: _weakenChildErased(phasor, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

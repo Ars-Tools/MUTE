@@ -304,6 +304,13 @@ public enum Spline {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), anchors: anchors, anchorChannels: anchorChannels, maxKnots: maxKnots, mode: mode, extract: extract)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(phasor, targeting: ids) {
+				return Kr<AnyStream<Element>, Sig>(phasor: _weakenChildErased(phasor, targeting: ids), anchors: anchors, anchorChannels: anchorChannels, maxKnots: maxKnots, mode: mode, extract: extract)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

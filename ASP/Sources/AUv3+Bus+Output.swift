@@ -226,7 +226,10 @@ extension Output.Direct: Output.`Protocol` {
 				compiled(ctx, into: outBuf)
 				for ch in 0..<min(channels, target.count) {
 					if let dst = target[ch].mData?.assumingMemoryBound(to: Int32.self) {
-						vDSP_vfixr32D(planarScratch.start.advanced(by: ch * capacity), 1, dst, 1, vDSP_Length(length))
+						let row = planarScratch.start.advanced(by: ch * capacity)
+						Float64.Scale(x: UnsafePointer(row), inc: 1, y: 0x1.0p31, z: row, inc: 1, length: length)
+						Float64.Clip(x: UnsafePointer(row), inc: 1, low: -2_147_483_648.0, high: 2_147_483_647.0, z: row, inc: 1, length: length)
+						vDSP_vfixr32D(row, 1, dst, 1, vDSP_Length(length))
 					}
 				}
 				return kAudio_NoError
@@ -251,7 +254,10 @@ extension Output.Direct: Output.`Protocol` {
 				)
 				compiled(ctx, into: outBuf)
 				for ch in 0..<channels {
-					vDSP_vfix32D(planarScratch.start.advanced(by: ch * capacity), 1, dst.advanced(by: ch), vDSP_Stride(channels), vDSP_Length(length))
+					let row = planarScratch.start.advanced(by: ch * capacity)
+					Float64.Scale(x: UnsafePointer(row), inc: 1, y: 0x1.0p31, z: row, inc: 1, length: length)
+					Float64.Clip(x: UnsafePointer(row), inc: 1, low: -2_147_483_648.0, high: 2_147_483_647.0, z: row, inc: 1, length: length)
+					vDSP_vfixr32D(row, 1, dst.advanced(by: ch), vDSP_Stride(channels), vDSP_Length(length))
 				}
 				return kAudio_NoError
 			}
@@ -273,7 +279,10 @@ extension Output.Direct: Output.`Protocol` {
 				compiled(ctx, into: outBuf)
 				for ch in 0..<min(channels, target.count) {
 					if let dst = target[ch].mData?.assumingMemoryBound(to: Int16.self) {
-						vDSP_vfixr16D(planarScratch.start.advanced(by: ch * capacity), 1, dst, 1, vDSP_Length(length))
+						let row = planarScratch.start.advanced(by: ch * capacity)
+						Float64.Scale(x: UnsafePointer(row), inc: 1, y: 0x1.0p15, z: row, inc: 1, length: length)
+						Float64.Clip(x: UnsafePointer(row), inc: 1, low: -32_768.0, high: 32_767.0, z: row, inc: 1, length: length)
+						vDSP_vfixr16D(row, 1, dst, 1, vDSP_Length(length))
 					}
 				}
 				return kAudio_NoError
@@ -298,7 +307,10 @@ extension Output.Direct: Output.`Protocol` {
 				)
 				compiled(ctx, into: outBuf)
 				for ch in 0..<channels {
-					vDSP_vfix16D(planarScratch.start.advanced(by: ch * capacity), 1, dst.advanced(by: ch), vDSP_Stride(channels), vDSP_Length(length))
+					let row = planarScratch.start.advanced(by: ch * capacity)
+					Float64.Scale(x: UnsafePointer(row), inc: 1, y: 0x1.0p15, z: row, inc: 1, length: length)
+					Float64.Clip(x: UnsafePointer(row), inc: 1, low: -32_768.0, high: 32_767.0, z: row, inc: 1, length: length)
+					vDSP_vfixr16D(row, 1, dst.advanced(by: ch), vDSP_Stride(channels), vDSP_Length(length))
 				}
 				return kAudio_NoError
 			}
@@ -346,23 +358,24 @@ extension Output.WithConverter: Output.`Protocol` {
 		let workspace = compiled.makeWorkspace()
 		let planarStorage = Buffer(stream: channels, period: capacity)
 
+		let maxOutFrames = max(1, Int(ownerAudioUnit.maximumFramesToRender))
+		let bytesPerFrame = Int(converter.outputFormat.streamDescription.pointee.mBytesPerFrame)
 		guard let pcmBuffer = AVAudioPCMBuffer(
 			pcmFormat: converter.inputFormat,
 			length: capacity,
 			target: planarStorage.start,
 			stride: capacity
-		) else {
+		),
+		let outPCM = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: AVAudioFrameCount(maxOutFrames)) else {
 			throw Error.unsupportedFormat
 		}
 
-		kernel = { cursor, _, targetABL in
-			guard let target = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, bufferListNoCopy: targetABL, deallocator: nil) else {
-				os_log(.error, log: type(of: self).subsystem, "Failed to wrap AudioBufferList")
-				return kAudioUnitErr_FormatNotSupported
-			}
+		kernel = { cursor, length, targetABL in
+			guard length <= maxOutFrames else { return kAudioUnitErr_TooManyFramesToProcess }
+			outPCM.frameLength = AVAudioFrameCount(length)
 			var samplePos = Int64((cursor * factor).rounded(.up))
 			var err: NSError? = nil
-			let status = converter.convert(to: target, error: &err) { reqPackets, outStatus in
+			let status = converter.convert(to: outPCM, error: &err) { reqPackets, outStatus in
 				let n = min(capacity, Int(reqPackets))
 				let ctx = RenderContext<Float64>(
 					sampleTime: samplePos,
@@ -384,15 +397,21 @@ extension Output.WithConverter: Output.`Protocol` {
 			let resolved: AVAudioConverterOutputStatus = (err != nil) ? .error : status
 			switch resolved {
 			case .haveData:
+				let srcList = UnsafeMutableAudioBufferListPointer(outPCM.mutableAudioBufferList)
+				let dstList = UnsafeMutableAudioBufferListPointer(targetABL)
+				let copyBytes = length * max(1, bytesPerFrame)
+				for i in 0..<min(srcList.count, dstList.count) {
+					if let s = srcList[i].mData, let d = dstList[i].mData {
+						let nBytes = min(copyBytes, min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize)))
+						Darwin.memcpy(d, s, nBytes)
+					}
+				}
 				return kAudio_NoError
 			case .inputRanDry:
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: DRY")
 				return kAudioUnitErr_TooManyFramesToProcess
 			case .endOfStream:
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: EOF")
 				return kAudioUnitErr_CannotDoInCurrentContext
 			case .error:
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: ERR")
 				return kAudioUnitErr_Unauthorized
 			@unknown default:
 				return kAudioUnitErr_Unauthorized
@@ -407,8 +426,6 @@ extension Output.WithConverter: Output.`Protocol` {
 
 	@inlinable
 	func callAsFunction(at moment: Float64, to length: AVAudioFrameCount, of buffer: UnsafeMutablePointer<AudioBufferList>) -> AUAudioUnitStatus {
-		autoreleasepool {
-			kernel(moment, Int(length), buffer)
-		}
+		kernel(moment, Int(length), buffer)
 	}
 }

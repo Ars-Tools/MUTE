@@ -27,6 +27,8 @@ extension BEM {
             public let speedOfSound: Float64
             public let airDensity: Float64
             public let quadratureTolerance: Float64
+            public let maxNearWavenumber: Float64
+            public let cqBDF2Oversample: Int
 
             public init(patches: Array<OpenScreenPatch3D>,
                         panels: Array<OpenScreenPanel3D> = [],
@@ -37,7 +39,9 @@ extension BEM {
                         maxFrequencyHz: Float64,
                         speedOfSound: Float64,
                         airDensity: Float64,
-                        quadratureTolerance: Float64 = 1e-6) {
+                        quadratureTolerance: Float64 = 1e-6,
+                        maxNearWavenumber: Float64 = 0.0,
+                        cqBDF2Oversample: Int = 32) {
                 self.patches = patches
                 self.panels = panels
                 self.sources = sources
@@ -48,6 +52,8 @@ extension BEM {
                 self.speedOfSound = speedOfSound
                 self.airDensity = airDensity
                 self.quadratureTolerance = quadratureTolerance
+                self.maxNearWavenumber = maxNearWavenumber
+                self.cqBDF2Oversample = cqBDF2Oversample
             }
 
             public init(panels: Array<OpenScreenPanel3D>,
@@ -58,7 +64,9 @@ extension BEM {
                         maxFrequencyHz: Float64,
                         speedOfSound: Float64,
                         airDensity: Float64,
-                        quadratureTolerance: Float64 = 1e-6) {
+                        quadratureTolerance: Float64 = 1e-6,
+                        maxNearWavenumber: Float64 = 0.0,
+                        cqBDF2Oversample: Int = 32) {
                 self.init(
                     patches: panels.map(OpenScreenPatch3D.init(panel:)),
                     panels: panels,
@@ -69,13 +77,17 @@ extension BEM {
                     maxFrequencyHz: maxFrequencyHz,
                     speedOfSound: speedOfSound,
                     airDensity: airDensity,
-                    quadratureTolerance: quadratureTolerance
+                    quadratureTolerance: quadratureTolerance,
+                    maxNearWavenumber: maxNearWavenumber,
+                    cqBDF2Oversample: cqBDF2Oversample
                 )
             }
 
             public static func == (lhs: Self, rhs: Self) -> Bool {
                 lhs.patches == rhs.patches
                     && lhs.quadratureTolerance == rhs.quadratureTolerance
+                    && lhs.maxNearWavenumber == rhs.maxNearWavenumber
+                    && lhs.cqBDF2Oversample == rhs.cqBDF2Oversample
                     && lhs.sources == rhs.sources
                     && lhs.sampleRate == rhs.sampleRate
                     && lhs.firLength == rhs.firLength
@@ -88,6 +100,8 @@ extension BEM {
             public func hash(into hasher: inout Hasher) {
                 hasher.combine(patches)
                 hasher.combine(quadratureTolerance)
+                hasher.combine(maxNearWavenumber)
+                hasher.combine(cqBDF2Oversample)
                 hasher.combine(sources)
                 hasher.combine(sampleRate)
                 hasher.combine(firLength)
@@ -144,7 +158,9 @@ extension BEM {
             maxFrequencyHz: Float64?,
             speedOfSound: Float64,
             airDensity: Float64?,
-            quadratureTolerance: Float64
+            quadratureTolerance: Float64,
+            maxNearWavenumber: Float64? = nil,
+            cqBDF2Oversample: Int = 32
         ) -> Key {
             precondition(!sources.isEmpty)
             let fs = (sampleRate.isFinite && sampleRate > 0.0) ? sampleRate : 48_000.0
@@ -155,12 +171,16 @@ extension BEM {
             let c0 = (speedOfSound.isFinite && speedOfSound > 0.0) ? max(1.0, speedOfSound) : 343.0
             let rawRho = airDensity ?? sources.first?.airDensity ?? 1.204
             let rho0 = (rawRho.isFinite && rawRho > 0.0) ? max(1e-6, rawRho) : 1.204
+            let qTol = (quadratureTolerance.isFinite && quadratureTolerance > 0.0)
+                ? min(max(quadratureTolerance, 1e-12), 1e-1)
+                : 1e-6
             let tFFT = Float64(resolvedFIR) / fs
             let sigma: Float64
             if let laplaceDamping, laplaceDamping.isFinite, laplaceDamping > 0.0 {
                 sigma = laplaceDamping
             } else {
-                sigma = 1.5 / tFFT
+                let epsCQ = min(max(qTol, 1e-15), 1e-2)
+                sigma = -0.5 * log(epsCQ) / tFFT
             }
             let fNyq = 0.5 * fs
             let fMax: Float64
@@ -169,9 +189,13 @@ extension BEM {
             } else {
                 fMax = fNyq
             }
-            let qTol = (quadratureTolerance.isFinite && quadratureTolerance > 0.0)
-                ? min(max(quadratureTolerance, 1e-12), 1e-1)
-                : 1e-6
+            let kNear: Float64
+            if let maxNearWavenumber, maxNearWavenumber.isFinite, maxNearWavenumber > 0.0 {
+                kNear = maxNearWavenumber
+            } else {
+                kNear = 0.0
+            }
+            let bdf2K = max(1, min(64, cqBDF2Oversample))
             return Key(
                 patches: patches,
                 panels: panels,
@@ -182,7 +206,9 @@ extension BEM {
                 maxFrequencyHz: fMax,
                 speedOfSound: c0,
                 airDensity: rho0,
-                quadratureTolerance: qTol
+                quadratureTolerance: qTol,
+                maxNearWavenumber: kNear,
+                cqBDF2Oversample: bdf2K
             )
         }
     }
@@ -270,6 +296,8 @@ extension BEM {
         speedOfSound: Float64 = 343.0,
         airDensity: Float64? = nil,
         quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        cqBDF2Oversample: Int = 32,
         solver: Solver
     ) throws -> OpenScreenSolvedDensities {
         let key = OpenScreenSolvedDensities.makeKey(
@@ -282,7 +310,9 @@ extension BEM {
             maxFrequencyHz: maxFrequencyHz,
             speedOfSound: speedOfSound,
             airDensity: airDensity,
-            quadratureTolerance: quadratureTolerance
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
         )
         return try solveOpenScreenCQDensities(key: key, solver: solver)
     }
@@ -298,6 +328,8 @@ extension BEM {
         speedOfSound: Float64 = 343.0,
         airDensity: Float64? = nil,
         quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        cqBDF2Oversample: Int = 32,
         solver: Solver
     ) throws -> OpenScreenSolvedDensities {
         let key = OpenScreenSolvedDensities.makeKey(
@@ -310,7 +342,9 @@ extension BEM {
             maxFrequencyHz: maxFrequencyHz,
             speedOfSound: speedOfSound,
             airDensity: airDensity,
-            quadratureTolerance: quadratureTolerance
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
         )
         return try solveOpenScreenCQDensities(key: key, solver: solver)
     }
@@ -322,6 +356,7 @@ extension BEM {
         baffleCutoffRadPerSec: Float64?,
         rimDetours: Array<Float64>?,
         enclosure: OpenScreenEnclosureTransfer?,
+        radiationQuadratureOrder: Int = 5,
         solver: Solver,
         cache: OpenScreenCQCache?
     ) throws -> OpenScreenCQResult {
@@ -343,7 +378,8 @@ extension BEM {
             advanceSeconds: advanceSeconds,
             baffleCutoffRadPerSec: baffleCutoffRadPerSec,
             rimDetours: rimDetours,
-            enclosure: enclosure
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder
         )
     }
 
@@ -369,7 +405,10 @@ extension BEM {
             baffle_cutoff_rad_s: 0.0,
             enclosure_closed_weight: 0.0,
             enclosure_cutoff_rad_s: 0.0,
-            enclosure_lp_scale: 0.52
+            enclosure_lp_scale: 0.52,
+            max_near_wavenumber: key.maxNearWavenumber,
+            radiation_quad_order: 5,
+            cq_bdf2_oversample: Int32(key.cqBDF2Oversample)
         )
 
         let planOpt: OpaquePointer? = cSources.withUnsafeBufferPointer { srcBuf in
@@ -461,7 +500,8 @@ extension BEM {
         advanceSeconds: Float64? = nil,
         baffleCutoffRadPerSec: Float64? = nil,
         rimDetours: Array<Float64>? = nil,
-        enclosure: OpenScreenEnclosureTransfer? = nil
+        enclosure: OpenScreenEnclosureTransfer? = nil,
+        radiationQuadratureOrder: Int = 5
     ) throws -> OpenScreenCQResult {
         BEM.installKSPHooks()
         precondition(!receivers.isEmpty && !solved.sources.isEmpty)
@@ -492,7 +532,10 @@ extension BEM {
             baffle_cutoff_rad_s: resolvedBaffleCutoff,
             enclosure_closed_weight: enclosure?.closedWeight ?? 0.0,
             enclosure_cutoff_rad_s: enclosure.map { 2.0 * .pi * $0.cutoffHz } ?? 0.0,
-            enclosure_lp_scale: enclosure?.lowPassScale ?? 0.52
+            enclosure_lp_scale: enclosure?.lowPassScale ?? 0.52,
+            max_near_wavenumber: key.maxNearWavenumber,
+            radiation_quad_order: Int32(max(2, min(16, radiationQuadratureOrder))),
+            cq_bdf2_oversample: Int32(key.cqBDF2Oversample)
         )
 
         let cPatches = key.patches.map(\.cPatch)

@@ -42,13 +42,13 @@ static void oscq_assemble_bin_zone(
     const PSPOpenScreenCQPlan *p,
     int32_t z,
     double k_real,
+    double k_imag_neg,
     OSCQWorkerScratch *wk
 ) {
     int32_t const N = p->panel_count;
     int32_t const N_VEC4 = p->panel_vec4;
     int32_t const N_PAD  = p->panel_pad;
     int32_t const mask_words = p->mask_words;
-    double const k_imag_neg = p->k_imag_neg;
     simd_double4 const kr_v = (simd_double4)k_real;
 
     size_t const z_pad = (size_t)z * (size_t)N_PAD;
@@ -56,9 +56,12 @@ static void oscq_assemble_bin_zone(
     for (int32_t b = 0; b < N_VEC4; ++b) {
         oscq_sincos_d4(kr_v * rpz_v[b], (simd_double4 *)wk->sin_pz + b, (simd_double4 *)wk->cos_pz + b);
     }
+    double const dki = k_imag_neg - p->k_imag_neg;
+    bool const has_dki = (fabs(dki) > 1.0e-15);
     for (int32_t e = 0; e < N; ++e) {
-        wk->epos_pz[e] = p->exp_pos_ki_pz[z_pad + e] * (wk->cos_pz[e] + I * wk->sin_pz[e]);
-        wk->eneg_pz[e] = p->exp_neg_ki_pz[z_pad + e] * (wk->cos_pz[e] - I * wk->sin_pz[e]);
+        double const edki = has_dki ? exp(dki * p->R_pz[z_pad + e]) : 1.0;
+        wk->epos_pz[e] = (p->exp_pos_ki_pz[z_pad + e] * edki) * (wk->cos_pz[e] + I * wk->sin_pz[e]);
+        wk->eneg_pz[e] = (p->exp_neg_ki_pz[z_pad + e] / edki) * (wk->cos_pz[e] - I * wk->sin_pz[e]);
     }
 
     for (int32_t col = 0; col < N; ++col) {
@@ -66,17 +69,9 @@ static void oscq_assemble_bin_zone(
         double const gy_c = p->g_inc_y[z_pad + col];
         double _Complex const eneg_col = wk->eneg_pz[col];
 
-        double _Complex diag = oscq_eval_diag_patch_zone(
-            p, col, k_real, gx_c, gy_c
+        wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = oscq_eval_diag_patch_zone(
+            p, col, k_real, k_imag_neg, gx_c, gy_c
         );
-        if (p->active_bin_count > 0) {
-            double const r_col = p->R_pz[z_pad + col];
-            double const cos_i = sqrt(fmax(0.0, 1.0 - fmin(1.0, gx_c * gx_c + gy_c * gy_c)));
-            double const ka2   = (k_real * k_real) * (p->patches[col].area * (1.0 / M_PI));
-            double const w_fr  = ka2 / (2.0 + ka2);
-            diag -= (0.5 * cos_i / fmax(1.0e-3, r_col)) * w_fr;
-        }
-        wk->A_zone[(size_t)col * (size_t)N + (size_t)col] = diag;
 
         const OSCQPatch3D *pc = &p->patches[col];
         uint32_t const col_word = (uint32_t)col >> 5u;
@@ -185,7 +180,7 @@ bool psp_open_screen_cq_evaluate_patch_system(
         return false;
     }
 
-    oscq_assemble_bin_zone(p, 0, k_real, &wk);
+    oscq_assemble_bin_zone(p, 0, k_real, k_imag_neg, &wk);
 
     memcpy(out_matrix_col_major, wk.A_zone, (size_t)N * (size_t)N * sizeof(DSPDoubleComplex));
     if (out_rhs) {
@@ -214,12 +209,13 @@ bool psp_open_screen_cq_plan_solve_bin_cpu(
     }
 
     double const k_real = p->active_k_real[active_index];
+    double const k_imag_bin = p->active_k_imag_neg ? p->active_k_imag_neg[active_index] : p->k_imag_neg;
 
     bool ok = true;
     __LAPACK_int n_lp = (__LAPACK_int)N;
     __LAPACK_int nrhs = 1;
     for (int32_t z = 0; z < Z; ++z) {
-        oscq_assemble_bin_zone(p, z, k_real, &wk);
+        oscq_assemble_bin_zone(p, z, k_real, k_imag_bin, &wk);
         __LAPACK_int info = 0;
         zgesv_(&n_lp, &nrhs,
                (__LAPACK_double_complex *)wk.A_zone, &n_lp, wk.ipiv,
@@ -252,11 +248,12 @@ double psp_open_screen_cq_plan_verify_bin_residual(
     }
 
     double const k_real = p->active_k_real[active_index];
+    double const k_imag_bin = p->active_k_imag_neg ? p->active_k_imag_neg[active_index] : p->k_imag_neg;
 
     double max_rel = 0.0;
     double _Complex const one = 1.0, neg_one = -1.0;
     for (int32_t z = 0; z < Z; ++z) {
-        oscq_assemble_bin_zone(p, z, k_real, &wk);
+        oscq_assemble_bin_zone(p, z, k_real, k_imag_bin, &wk);
         double const b_norm = cblas_dznrm2(N, wk.rhs, 1);
         if (b_norm <= 1.0e-30) continue;
         const double _Complex *x_z = (const double _Complex *)(mu_tilde + (size_t)z * (size_t)N);
@@ -457,7 +454,10 @@ bool psp_open_screen_cq_solve_assembled_batch(
     size_t const mat_elems = (size_t)N * (size_t)N;
     vDSP_Length const scalar_mat_len = (vDSP_Length)(2u * mat_elems);
 
-    int32_t const workers = (sys_cnt < (int32_t)OSCQ_MAX_WORKERS) ? sys_cnt : (int32_t)OSCQ_MAX_WORKERS;
+    int32_t const max_w = (ws != NULL && ws->worker_count > 0)
+        ? ws->worker_count
+        : oscq_active_worker_count((int32_t)OSCQ_MAX_WORKERS);
+    int32_t const workers = (sys_cnt < max_w) ? sys_cnt : max_w;
     int32_t const chunk_sz = (sys_cnt + workers - 1) / workers;
     __block volatile int32_t any_failed = 0;
 
@@ -469,7 +469,7 @@ bool psp_open_screen_cq_solve_assembled_batch(
         enum BLAS_THREADING const prev_blas = BLASGetThreading();
         (void)BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
 
-        bool const reuse_ws = (ws != NULL && ws->max_gmres_m >= m_val && ws->gmres_workers[w_idx].A != NULL);
+        bool const reuse_ws = (ws != NULL && (int32_t)w_idx < ws->worker_count && ws->max_gmres_m >= m_val && ws->gmres_workers[w_idx].A != NULL);
         OSCQAssembledGMRESSpace sp;
         if (reuse_ws) {
             sp = ws->gmres_workers[w_idx];
@@ -578,10 +578,17 @@ bool psp_open_screen_cq_synthesize_from_densities(
             int32_t const a_idx = (int32_t)a_idx_u;
             int32_t const bin = p->active_bins[a_idx];
             double const k_real = p->active_k_real[a_idx];
-            double const aa_win = p->active_aa_win[a_idx];
+            double const k_imag_bin = p->active_k_imag_neg ? p->active_k_imag_neg[a_idx] : k_imag_neg;
+            double const dki = k_imag_bin - k_imag_neg;
+            bool const has_dki = (fabs(dki) > 1.0e-15);
+            simd_double4 const dki_v = (simd_double4)dki;
+            simd_double4 const neg_dki_v = (simd_double4)(-dki);
+            DSPDoubleComplex const aa_c = p->active_aa_win[a_idx];
+            double _Complex const aa_win = aa_c.real + I * aa_c.imag;
             double const omega = k_real * c0;
-            double _Complex const s_lap = sigma_lap + I * omega;
-            double _Complex const k_c = k_real - I * k_imag_neg;
+            double const sigma_bin = k_imag_bin * c0;
+            double _Complex const s_lap = sigma_bin + I * omega;
+            double _Complex const k_c = k_real - I * k_imag_bin;
             double _Complex const baffle_tf = (p->baffle_cutoff_rad_s > 0.0)
                 ? (s_lap / (s_lap + p->baffle_cutoff_rad_s))
                 : 1.0;
@@ -595,6 +602,7 @@ bool psp_open_screen_cq_synthesize_from_densities(
             simd_double4 const nkr_v = (simd_double4)(-k_real);
 
             for (int32_t z = 0; z < Z; ++z) {
+                size_t const z_pad = (size_t)z * (size_t)p->panel_pad;
                 const double _Complex *mu_z = (N > 0)
                     ? (const double _Complex *)(all_mu_tilde + ((size_t)a_idx * (size_t)Z + (size_t)z) * (size_t)N)
                     : NULL;
@@ -622,10 +630,13 @@ bool psp_open_screen_cq_synthesize_from_densities(
                             simd_double4 acc_re = 0.0, acc_im = 0.0;
                             for (int32_t b = 0; b < v4; ++b) {
                                 simd_double4 const sinc_2d = oscq_sinc2_d4(kr_v * gx_v[b], kr_v * gy_v[b]);
-                                simd_double4 const sc = sinc_2d * bd_v[b];
+                                simd_double4 const bd_b = has_dki
+                                    ? (bd_v[b] * oscq_exp_d4(neg_dki_v * rt_v[b]))
+                                    : bd_v[b];
+                                simd_double4 const sc = sinc_2d * bd_b;
                                 simd_double4 sin_v, cos_v;
                                 oscq_sincos_d4(nkr_v * rt_v[b], &sin_v, &cos_v);
-                                simd_double4 const ikrm_re = re_v[b];
+                                simd_double4 const ikrm_re = has_dki ? fma(dki_v, rm_v[b], re_v[b]) : re_v[b];
                                 simd_double4 const ikrm_im = kr_v * rm_v[b];
                                 acc_re = fma(sc, fma(ikrm_re, cos_v, -ikrm_im * sin_v), acc_re);
                                 acc_im = fma(sc, fma(ikrm_re, sin_v,  ikrm_im * cos_v), acc_im);
@@ -640,16 +651,18 @@ bool psp_open_screen_cq_synthesize_from_densities(
 
                     double const R_dir = p->R_dir_zm[zm_idx];
                     double const detour = p->dR_rim[zm_idx];
+                    double const free_dki = has_dki ? exp(-dki * R_dir) : 1.0;
                     double s_dir, c_dir;
                     sincos(-k_real * R_dir, &s_dir, &c_dir);
                     double _Complex rim_diff = 1.0;
                     if (detour > 1.0e-5) {
                         double s_rim, c_rim;
                         sincos(-k_real * detour, &s_rim, &c_rim);
-                        rim_diff = (p->rim_damp_zm[zm_idx] * (c_rim + I * s_rim))
+                        double const rim_dki = has_dki ? exp(-dki * detour) : 1.0;
+                        rim_diff = ((p->rim_damp_zm[zm_idx] * rim_dki) * (c_rim + I * s_rim))
                                  / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
                     }
-                    double _Complex const p_free = (p->p_free_amp_zm[zm_idx] * (c_dir + I * s_dir)) * rim_diff;
+                    double _Complex const p_free = ((p->p_free_amp_zm[zm_idx] * free_dki) * (c_dir + I * s_dir)) * rim_diff;
 
                     size_t const out_idx = zm_idx * (size_t)N_BINS + (size_t)bin;
                     H_dir[out_idx]  = (p_free + p_scat_dir) * phase_advance;
@@ -669,15 +682,18 @@ bool psp_open_screen_cq_synthesize_from_densities(
         }
     }
 
+    // Exact Lubich CQ radius recovery: divide out `rho^n` via `unweight_buf[n] = rho^{-n} / N_FFT`
     double const inv_nfft = 1.0 / (double)N_FFT;
-    double const step_s = sigma_lap / fs;
+    double const neg_ln_rho = (p->cq_rho > 0.0 && p->cq_rho < 1.0) ? (-log(p->cq_rho)) : (sigma_lap / fs);
     int const n_fft_i = (int)N_FFT;
-    vDSP_vrampD(&(double const){0.0}, &step_s, unweight_buf, 1, (vDSP_Length)N_FFT);
+    vDSP_vrampD(&(double const){0.0}, &neg_ln_rho, unweight_buf, 1, (vDSP_Length)N_FFT);
     vvexp(unweight_buf, unweight_buf, &n_fft_i);
     vDSP_vsmulD(unweight_buf, 1, &inv_nfft, unweight_buf, 1, (vDSP_Length)N_FFT);
 
     vDSP_Length const half_n = (vDSP_Length)(N_FFT / 2);
     DSPDoubleSplitComplex split = {split_buf, split_buf + half_n};
+    int32_t const end_taper_len = (N_FFT >= 64) ? 16 : 4;
+    int32_t const end_taper_start = N_FFT - end_taper_len;
 
     for (int32_t z = 0; z < Z; ++z) {
         for (int32_t ch = 0; ch < M; ++ch) {
@@ -685,13 +701,6 @@ bool psp_open_screen_cq_synthesize_from_densities(
             double const r_first = simd_distance(p->sources[z], p->receivers[ch]) + p->dR_rim[zm_idx];
             double const n_arrival = ((r_first / c0) - t_pre_offset) * fs;
             int32_t const n_guard_end = (int32_t)floor(fmax(0.0, n_arrival - 6.0));
-
-            double const n_last_scat = ((p->max_r_lid[zm_idx] / c0) - t_pre_offset) * fs;
-            int32_t tail_start = (int32_t)ceil(n_last_scat + 0.0045 * fs);
-            int32_t tail_end   = tail_start + (int32_t)ceil(0.0030 * fs);
-            if (tail_end > N_FFT) tail_end = N_FFT;
-            if (tail_start > tail_end - 8) tail_start = (tail_end > 8) ? (tail_end - 8) : 0;
-            if (tail_start < n_guard_end + 8 && n_guard_end + 8 <= N_FFT) tail_start = n_guard_end + 8;
 
             const double _Complex *specs[2] = {
                 H_dir  + zm_idx * (size_t)N_BINS,
@@ -724,20 +733,14 @@ bool psp_open_screen_cq_synthesize_from_densities(
                     }
                 }
 
-                if (tail_start < N_FFT) {
-                    int32_t const fade_out_len = (tail_end - tail_start > 1) ? (tail_end - tail_start) : 1;
-                    for (int32_t n = tail_start; n < tail_end && n < N_FFT; ++n) {
-                        double const u = (double)(n - tail_start) / (double)fade_out_len;
-                        fir_work[n] *= 0.5 * (1.0 + cospi(u));
-                    }
-                    if (tail_end < N_FFT) {
-                        vDSP_vclrD(fir_work + tail_end, 1, (vDSP_Length)(N_FFT - tail_end));
-                    }
+                for (int32_t k = 0; k < end_taper_len; ++k) {
+                    double const u = (double)(k + 1) / (double)end_taper_len;
+                    fir_work[end_taper_start + k] *= 0.5 * (1.0 + cospi(u));
                 }
 
                 double peak_abs = 0.0;
                 vDSP_maxmgvD(fir_work, 1, &peak_abs, (vDSP_Length)N_FFT);
-                double const eps_floor = fmax(1.0e-15, peak_abs * 1.0e-8);
+                double const eps_floor = 1.0e-15 * fmax(1.0, peak_abs);
                 for (int32_t n = 0; n < N_FFT; ++n) {
                     if (fabs(fir_work[n]) < eps_floor) fir_work[n] = 0.0;
                 }
@@ -764,9 +767,7 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
     size_t const mu_elems = (size_t)act_cnt * (size_t)Z * (size_t)N;
     memset(out_all_mu_tilde, 0, mu_elems * sizeof(DSPDoubleComplex));
 
-    long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    long const usable = ncpu - 2L;
-    size_t const workers = (size_t)(usable < 1L ? 1L : (usable > OSCQ_MAX_WORKERS ? OSCQ_MAX_WORKERS : usable));
+    size_t const workers = (size_t)oscq_active_worker_count(act_cnt);
     OSCQWorkerScratch *scratches = (OSCQWorkerScratch *)calloc(workers, sizeof(OSCQWorkerScratch));
     bool scratch_ok = (scratches != NULL);
     for (size_t w = 0; w < workers && scratch_ok; ++w) {
@@ -788,8 +789,9 @@ bool psp_open_screen_cq_plan_solve_all_cpu(
         __LAPACK_int nrhs = 1;
         for (int32_t a_idx = (int32_t)worker; a_idx < act_cnt; a_idx += (int32_t)workers) {
             double const k_real = plan->active_k_real[a_idx];
+            double const k_imag_bin = plan->active_k_imag_neg ? plan->active_k_imag_neg[a_idx] : plan->k_imag_neg;
             for (int32_t z = 0; z < Z; ++z) {
-                oscq_assemble_bin_zone(plan, z, k_real, wk);
+                oscq_assemble_bin_zone(plan, z, k_real, k_imag_bin, wk);
                 __LAPACK_int info = 0;
                 zgesv_(&n_lp, &nrhs,
                        (__LAPACK_double_complex *)wk->A_zone, &n_lp, wk->ipiv,

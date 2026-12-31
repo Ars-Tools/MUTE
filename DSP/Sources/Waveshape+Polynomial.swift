@@ -184,6 +184,20 @@ public enum PolynomialShaper {
 				extract: extract
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Kr<AnyStream<Element>, Sig>(
+					source: _weakenChildErased(source, targeting: ids),
+					coefficients: coefficients,
+					coeffChannelCount: coeffChannelCount,
+					maxDegree: maxDegree,
+					basis: basis,
+					extract: extract
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

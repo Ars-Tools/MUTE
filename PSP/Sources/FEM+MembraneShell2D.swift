@@ -4,6 +4,7 @@
 //         & RT-Safe O(M) Energy-Bounded Berger Nonlinear Tension Resonator (`FEM.NonlinearMembraneShellBank`).
 //
 import Accelerate
+import Acoustica
 import Darwin
 import Foundation
 import simd
@@ -791,11 +792,7 @@ extension FEM {
 		}
 
 		public var energyJoules: Float64 {
-			let M = modeCount, q = slab, v = slab.advanced(by: M), wSq = slab.advanced(by: 3 * M)
-			var sum = 0.0
-			for m in 0..<M { sum = Darwin.fma(0.5, v[m] * v[m] + wSq[m] * q[m] * q[m], sum) }
-			let z = slab[11 * M]
-			return Darwin.fma(0.5, z * z, sum)
+			psp_nonlinear_shell_energy(slab, modeCount)
 		}
 
 		@inlinable
@@ -808,69 +805,25 @@ extension FEM {
 			return effSq.squareRoot() / (2.0 * .pi)
 		}
 
-		private func projectPortForces(_ pf: UnsafePointer<Float64>?) {
-			let M = modeCount, P = portCount, fMod = slab.advanced(by: 9 * M)
-			Darwin.memset(fMod, 0, M * MemoryLayout<Float64>.stride)
-			guard let pf, P > 0 else { return }
-			let phiBase = slab.advanced(by: phiOffset)
-			for p in 0..<P where pf[p] != 0.0 {
-				let fp = pf[p], row = phiBase.advanced(by: p * M)
-				for m in 0..<M { fMod[m] = Darwin.fma(row[m], fp, fMod[m]) }
-			}
-		}
-
 		public func stepSample(
 			portForces: UnsafePointer<Float64>?,
 			portVelocities: UnsafeMutablePointer<Float64>? = nil,
 			zoneVolumeAccelerations: UnsafeMutablePointer<Float64>? = nil
 		) {
-			let M = modeCount, P = portCount, Z = zoneCount
-			let halfDt = 0.5 * dt, twoInvDt = 2.0 * sampleRate, invDt = sampleRate, sAlpha = sqrtBergerAlpha
-			let q = slab, v = slab.advanced(by: M), wSq = slab.advanced(by: 3 * M), invD = slab.advanced(by: 5 * M)
-			let gam = slab.advanced(by: 6 * M), bCurv = slab.advanced(by: 7 * M)
-			let gVec = slab.advanced(by: 8 * M), fMod = slab.advanced(by: 9 * M), aMod = slab.advanced(by: 10 * M)
-			let z0 = slab[11 * M]
-			projectPortForces(portForces)
-
-			var gDotW = 0.0, gDotU = 0.0
-			for m in 0..<M {
-				let qm = q[m], vm = v[m], fm = fMod[m], id = invD[m]
-				let gm = sAlpha * Darwin.fma(gam[m], qm + halfDt * (vm + halfDt * fm), bCurv[m])
-				gVec[m] = gm
-				let wm = Darwin.fma(twoInvDt, vm, Darwin.fma(-wSq[m], qm, Darwin.fma(-gm, z0, fm))) * id
-				fMod[m] = wm
-				gDotW = Darwin.fma(gm, wm, gDotW); gDotU = Darwin.fma(gm, gm * id, gDotU)
-			}
-
-			let eta = (halfDt * gDotW) / (1.0 + halfDt * gDotU)
-			var gDotVBar = 0.0
-			for m in 0..<M {
-				let gm = gVec[m], vBar = Darwin.fma(-eta, gm * invD[m], fMod[m])
-				let vPrev = v[m], vNext = 2.0 * vBar - vPrev
-				q[m] = Darwin.fma(dt, vBar, q[m]); v[m] = vNext
-				fMod[m] = vBar; aMod[m] = (vNext - vPrev) * invDt
-				gDotVBar = Darwin.fma(gm, vBar, gDotVBar)
-			}
-			slab[11 * M] = Darwin.fma(dt, gDotVBar, z0)
-
-			if let outPV = portVelocities, P > 0 {
-				let phiBase = slab.advanced(by: phiOffset)
-				for p in 0..<P {
-					let row = phiBase.advanced(by: p * M)
-					var acc = 0.0
-					for m in 0..<M { acc = Darwin.fma(row[m], fMod[m], acc) }
-					outPV[p] = acc
-				}
-			}
-			if let outZA = zoneVolumeAccelerations, Z > 0 {
-				let zBase = slab.advanced(by: zoneOffset)
-				for z in 0..<Z {
-					let row = zBase.advanced(by: z * M)
-					var acc = 0.0
-					for m in 0..<M { acc = Darwin.fma(row[m], aMod[m], acc) }
-					outZA[z] = acc
-				}
-			}
+			psp_nonlinear_shell_step_sample(
+				slab,
+				modeCount,
+				portCount,
+				zoneCount,
+				phiOffset,
+				zoneOffset,
+				dt,
+				sampleRate,
+				sqrtBergerAlpha,
+				portForces,
+				portVelocities,
+				zoneVolumeAccelerations
+			)
 		}
 
 		public func stepBlock(
@@ -880,14 +833,21 @@ extension FEM {
 			frames: Int
 		) {
 			guard frames > 0 else { return }
-			let P = portCount, Z = zoneCount
-			for n in 0..<frames {
-				stepSample(
-					portForces: (portForces != nil && P > 0) ? portForces!.advanced(by: n * P) : nil,
-					portVelocities: (portVelocities != nil && P > 0) ? portVelocities!.advanced(by: n * P) : nil,
-					zoneVolumeAccelerations: (zoneVolumeAccelerations != nil && Z > 0) ? zoneVolumeAccelerations!.advanced(by: n * Z) : nil
-				)
-			}
+			psp_nonlinear_shell_step_block(
+				slab,
+				modeCount,
+				portCount,
+				zoneCount,
+				phiOffset,
+				zoneOffset,
+				dt,
+				sampleRate,
+				sqrtBergerAlpha,
+				portForces,
+				portVelocities,
+				zoneVolumeAccelerations,
+				frames
+			)
 		}
 
 		@discardableResult
@@ -899,39 +859,27 @@ extension FEM {
 			zoneVolumeAccelerations: UnsafeMutablePointer<Float64>? = nil
 		) -> Float64 {
 			guard port >= 0, port < portCount else { return 0.0 }
-			let M = modeCount, P = portCount, halfDt = 0.5 * dt, twoInvDt = 2.0 * sampleRate, sAlpha = sqrtBergerAlpha
-			let q = slab, v = slab.advanced(by: M), wSq = slab.advanced(by: 3 * M), invD = slab.advanced(by: 5 * M)
-			let gam = slab.advanced(by: 6 * M), bCurv = slab.advanced(by: 7 * M)
-			let gVec = slab.advanced(by: 8 * M), fMod = slab.advanced(by: 9 * M), z0 = slab[11 * M]
-			let fPortBuf = slab.advanced(by: portScratchOffset)
-			if let ext = externalForces {
-				Darwin.memcpy(fPortBuf, ext, P * MemoryLayout<Float64>.stride)
-			} else {
-				Darwin.memset(fPortBuf, 0, P * MemoryLayout<Float64>.stride)
-			}
-			projectPortForces(fPortBuf)
-
-			let phiP = slab.advanced(by: phiOffset + port * M)
-			var gDotW = 0.0, gDotU = 0.0, gDotPhiD = 0.0, phiDPhi = 0.0
-			for m in 0..<M {
-				let qm = q[m], vm = v[m], fm = fMod[m], id = invD[m], ph = phiP[m]
-				let gm = sAlpha * Darwin.fma(gam[m], qm + halfDt * vm, bCurv[m])
-				gVec[m] = gm
-				let wm = Darwin.fma(twoInvDt, vm, Darwin.fma(-wSq[m], qm, Darwin.fma(-gm, z0, fm))) * id
-				fMod[m] = wm
-				gDotW = Darwin.fma(gm, wm, gDotW); gDotU = Darwin.fma(gm, gm * id, gDotU)
-				gDotPhiD = Darwin.fma(gm, ph * id, gDotPhiD); phiDPhi = Darwin.fma(ph, ph * id, phiDPhi)
-			}
-			let invDen = 1.0 / (1.0 + halfDt * gDotU), eta0 = halfDt * gDotW * invDen
-			var vFree = 0.0
-			for m in 0..<M { vFree = Darwin.fma(phiP[m], Darwin.fma(-eta0, gVec[m] * invD[m], fMod[m]), vFree) }
-			let gMobility = max(0.0, phiDPhi - halfDt * (gDotPhiD * gDotPhiD) * invDen)
-
+			var vFree = 0.0, gMobility = 0.0
+			psp_nonlinear_shell_prepare_contact_mobility(
+				slab,
+				modeCount,
+				portCount,
+				phiOffset,
+				portScratchOffset,
+				port,
+				dt,
+				sampleRate,
+				sqrtBergerAlpha,
+				externalForces,
+				&vFree,
+				&gMobility
+			)
 			var fContact = 0.0, vContact = 0.0
 			_ = ModalJunction.solveUnilateralContact(
 				dt: dt, mobilityG: gMobility, freeVelocity: vFree, obstacleVelocity: obstacleVelocity,
 				params: params, penetration: &penetration, outForce: &fContact, outVelocity: &vContact
 			)
+			let fPortBuf = slab.advanced(by: portScratchOffset)
 			fPortBuf[port] += fContact
 			stepSample(portForces: fPortBuf, portVelocities: portVelocities, zoneVolumeAccelerations: zoneVolumeAccelerations)
 			return fContact

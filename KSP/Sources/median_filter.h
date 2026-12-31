@@ -14,6 +14,7 @@ typedef struct {
 } median_filter_t;
 median_filter_t * __nonnull const median_filter_create(intptr_t const m, intptr_t const n);
 void median_filter_destroy(median_filter_t * __nonnull const object);
+void median_filter_reset(median_filter_t * __nonnull const object);
 void median_filter(median_filter_t * __nonnull const object,
 				   double const * const __nonnull x, intptr_t const ldx,
 				   double       * const __nonnull y, intptr_t const ldy,

@@ -116,9 +116,19 @@ extension GA {
             //   At t = 0..L_avg, each of M lines carries u_i^2 = 1/M, output is sum_i v_i u_i (or uncorrelated sum v_i^2 u_i^2 = 1/M).
             //   For uncorrelated phases across M lines, E[y^2] per traversal = sum_i v_i^2 * (1/M) = 1/M (if ||v||=1).
             //   Summing over K traversals: E_total_unit = (1/M) * 1 / (1 - r^2) where r^2 = exp(-6 ln(10) L_avg / (fs T60)).
-            let lAvg = Float64(delays.reduce(0, +)) / Float64(validCount)
-            let decayPerPass = exp(-6.0 * log(10.0) * lAvg / max(sampleRate * t60Lo, 1.0))
-            let unitFDNEnergy = (1.0 / Float64(validCount)) / max(1.0 - decayPerPass, 1e-6)
+            // Exact Parseval impulse energy of unitary FDN across `validCount` mutually prime lines
+            // (`||g_in||_2 = 1`, `||g_out||_2 = 1`, per-line DC gain `g_i = 10^(-3 d_i / (fs * T60))`):
+            //   E_unit = (mean(g_i^2) / L) / (1 - mean(g_i^2)),
+            // which automatically compensates for `[15 ms, 72 ms]` mean-free-path clamping and makes
+            // calibrated diffuse power strictly invariant to `lineCount` (`4` vs `8` vs `16`).
+            var meanG2 = 0.0
+            for len in delays {
+                let g = pow(10.0, -3.0 * Float64(max(4, len)) / max(sampleRate * t60Lo, 1.0))
+                let gc = min(max(g, 0.0), 0.999999)
+                meanG2 += gc * gc
+            }
+            meanG2 /= Float64(validCount)
+            let unitFDNEnergy = (meanG2 / Float64(validCount)) / max(1.0 - meanG2, 1e-6)
 
             // Target late diffuse energy remaining after predelay `t_mix` for unit point source 1/(4*pi*r)
             let alphaMean = min(max((meanAbsorption[2] + meanAbsorption[3] + meanAbsorption[4]) / 3.0, 0.005), 0.995)

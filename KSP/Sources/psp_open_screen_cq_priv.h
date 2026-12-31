@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #pragma clang assume_nonnull begin
 
@@ -18,7 +19,7 @@
 #define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define OSCQ_MAX_WORKERS        8L
+#define OSCQ_MAX_WORKERS        32L
 #define OSCQ_MAX_GL_ORDER       10
 #define OSCQ_GPU_GL_TABLE_LEN   ((OSCQ_MAX_GL_ORDER * (OSCQ_MAX_GL_ORDER + 1)) / 2)
 #define OSCQ_GL_CACHE_MAX_ORDER 16
@@ -27,6 +28,45 @@
 #define OSCQ_MAX_DIAG_ORDER     24
 #define OSCQ_MAX_1D_PTS         64
 #define OSCQ_NEAR_RATIO_GATE    0.55
+#define OSCQ_MIN_FIELD_DIST_M   0.01
+
+static inline int32_t oscq_active_worker_count(int32_t max_tasks) {
+    if (max_tasks <= 1) return 1;
+    long const ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long const hw = (ncpu > 1L) ? ncpu : 1L;
+    long const capped = (hw > OSCQ_MAX_WORKERS) ? OSCQ_MAX_WORKERS : hw;
+    return (max_tasks < (int32_t)capped) ? max_tasks : (int32_t)capped;
+}
+
+/// 4-wide NEON `simd_double4` full-range IEEE-754 `exp(x)` (`[-700, 700]`, `< 1e-14` relative error).
+static SIMD_CFUNC simd_double4 oscq_exp_d4(simd_double4 x) {
+    simd_double4 const xc = simd_clamp(x, (simd_double4)(-700.0), (simd_double4)700.0);
+    const double inv_ln2 = 0x1.71547652b82fep+0;
+    const double ln2_hi  = 0x1.62e42fefa0000p-1;
+    const double ln2_lo  = 0x1.cf79abc9e3b3ap-40;
+
+    simd_double4 const kd = rint(xc * inv_ln2);
+    simd_long4 const ki = simd_long(kd);
+    simd_double4 const r = fma(-kd, ln2_lo, fma(-kd, ln2_hi, xc));
+
+    simd_double4 p = 1.0 / 39916800.0;
+    p = fma(p, r, 1.0 / 3628800.0);
+    p = fma(p, r, 1.0 / 362880.0);
+    p = fma(p, r, 1.0 / 40320.0);
+    p = fma(p, r, 1.0 / 5040.0);
+    p = fma(p, r, 1.0 / 720.0);
+    p = fma(p, r, 1.0 / 120.0);
+    p = fma(p, r, 1.0 / 24.0);
+    p = fma(p, r, 1.0 / 6.0);
+    p = fma(p, r, 0.5);
+    p = fma(p, r, 1.0);
+    p = fma(p, r, 1.0);
+
+    simd_long4 const exp_bits = (ki + 1023L) << 52;
+    simd_double4 scale;
+    memcpy(&scale, &exp_bits, sizeof(scale));
+    return p * scale;
+}
 
 static inline void * _Nullable oscq_aligned_calloc32(size_t count, size_t elem_size) {
     size_t const total = count * elem_size;
@@ -168,8 +208,10 @@ struct PSPOpenScreenCQPlan {
     double c0;
     double rho0;
     double sigma_lap;
+    double cq_rho;
     double k_imag_neg;
     double k_max_real;
+    double k_near_build;
     double quad_tol;
     double neg_ln_tol;
     double advance_sec;
@@ -177,6 +219,8 @@ struct PSPOpenScreenCQPlan {
     double enclosure_closed_w;
     double enclosure_cutoff_rad_s;
     double enclosure_lp_scale;
+    int32_t rad_quad_order;
+    int32_t cq_bdf2_oversample;
 
     int32_t panel_count;
     int32_t panel_vec4;
@@ -188,7 +232,7 @@ struct PSPOpenScreenCQPlan {
     int32_t total_near;
     int32_t far_pair_count;
 
-    /// Cached 1D `[-1, 1]` Gauss-Legendre tables for orders `1 .. OSCQ_MAX_GL_ORDER` (`offset = n*(n-1)/2`).
+    /// Cached 1D `[-1, 1]` Gauss-Legendre tables for orders `1 .. OSCQ_GL_CACHE_MAX_ORDER` (`offset = n*(n-1)/2`).
     double gl_nodes[OSCQ_GL_TABLE_LEN];
     double gl_weights[OSCQ_GL_TABLE_LEN];
 
@@ -198,7 +242,8 @@ struct PSPOpenScreenCQPlan {
 
     int32_t * _Nullable active_bins;
     double * _Nullable active_k_real;
-    double * _Nullable active_aa_win;
+    double * _Nullable active_k_imag_neg;
+    DSPDoubleComplex * _Nullable active_aa_win;
 
     double * _Nullable R_pz;
     double * _Nullable exp_pos_ki_pz;
@@ -279,9 +324,10 @@ struct PSPOpenScreenCQBatchWorkspace {
     int32_t total_near;
     size_t near_cap;
     int32_t max_gmres_m;
+    int32_t worker_count;
     /// Assembled `fp64` scaled near-pair couplings `A_near_hat[sys * total_near + p_idx]`.
     DSPDoubleComplex * _Nullable near_hat_values;
-    /// Per-worker scratch (`OSCQ_MAX_WORKERS * panel_pad`) for zero-allocation batch preparation.
+    /// Per-worker scratch (`worker_count * panel_pad`) for zero-allocation batch preparation.
     double * _Nullable worker_sin_pz;
     double * _Nullable worker_cos_pz;
     /// Pre-allocated per-worker GMRES/LU buffers (`N <= 256`) for zero-allocation assembled solves.
@@ -390,6 +436,7 @@ double _Complex oscq_eval_diag_patch_zone(
     const PSPOpenScreenCQPlan *p,
     int32_t col,
     double k_real,
+    double k_imag_neg,
     double gx,
     double gy
 );

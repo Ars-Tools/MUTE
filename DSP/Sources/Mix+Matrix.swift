@@ -95,6 +95,13 @@ public enum Matrix {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), weight: weight, format: format, output: output)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Kr<AnyStream<Element>, WeightSig>(source: _weakenChildErased(source, targeting: ids), weight: weight, format: format, output: output)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

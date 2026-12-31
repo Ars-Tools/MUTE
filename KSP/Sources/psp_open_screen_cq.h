@@ -52,19 +52,22 @@ typedef struct {
 /// Convert a rectangular `PSPOpenScreenPanel3D` into an exact 4-corner `PSPOpenScreenPatch3D`.
 PSPOpenScreenPatch3D psp_open_screen_patch_from_panel(const PSPOpenScreenPanel3D *panel);
 
-/// Instrument-agnostic configuration for Laplace-shifted 3D open-screen CQ-BEM synthesis.
+/// Instrument-agnostic configuration for Lubich BDF2 3D open-screen CQ-BEM synthesis.
 typedef struct {
     double sample_rate_hz;          ///< Audio sample rate [Hz] (<= 0 -> 48000.0)
     int32_t fir_length;             ///< Power of 2 in [64, 65536]; <= 0 auto-selects 1024/2048/4096
     double speed_of_sound_m_s;      ///< Ambient sound speed c_0 [m/s] (<= 0 -> 343.0)
     double air_density_kg_m3;       ///< Ambient air density rho_0 [kg/m^3] (<= 0 -> 1.204)
     double advance_seconds;         ///< Shared time advance [s] (< 0 -> auto `fmax(0, min_dist/c0 - 8/fs)`)
-    double laplace_damping_s_inv;   ///< Laplace contour shift sigma [1/s] (<= 0 -> `1.5 * sample_rate_hz / fir_length`)
+    double laplace_damping_s_inv;   ///< Base Lubich contour shift sigma_0 [1/s] (<= 0 -> `-ln(eps_cq) / (2 * T_FFT)`)
     double max_frequency_hz;        ///< Upper frequency cutoff [Hz] (<= 0 -> `0.5 * sample_rate_hz`)
     double baffle_cutoff_rad_s;     ///< Open-back finite-baffle dipole roll-off `omega_b` [rad/s] (> 0 -> `s / (s + omega_b)`)
     double enclosure_closed_weight; ///< [0..1] causal enclosure low-pass blend weight (0 = none)
     double enclosure_cutoff_rad_s;  ///< Enclosure cutoff [rad/s] (e.g. `2 * pi * 520.0`)
     double enclosure_lp_scale;      ///< Enclosure low-pass transmission scale (e.g. `0.52`)
+    double max_near_wavenumber;     ///< Near-singular CSR rule build wavenumber [1/m] (<= 0 -> full `k_max`)
+    int32_t radiation_quad_order;   ///< Per-axis 2D JohnstonSinh radiation quadrature order (<= 0 -> 5, in [2, 16])
+    int32_t cq_bdf2_oversample;     ///< Lubich BDF2 contour substep ratio K (<= 0 -> 32; 1 = single-step BDF2)
 } PSPOpenScreenCQConfig;
 
 /// Recommended power-of-two causal FIR length (~21.3 ms window: <=52k -> 1024, <=104k -> 2048, >104k -> 4096).
@@ -236,6 +239,7 @@ double  psp_open_screen_cq_plan_advance_seconds(const PSPOpenScreenCQPlan *plan)
 double  psp_open_screen_cq_plan_laplace_damping(const PSPOpenScreenCQPlan *plan);
 double  psp_open_screen_cq_plan_k_imag_neg(const PSPOpenScreenCQPlan *plan);
 const double *psp_open_screen_cq_plan_active_k_real(const PSPOpenScreenCQPlan *plan);
+const double *psp_open_screen_cq_plan_active_k_imag_neg(const PSPOpenScreenCQPlan *plan);
 
 /// Precomputed per-`(row, col)` geometric metadata (`8` bytes) for GPU matrix assembly (`N <= 256`).
 typedef struct {

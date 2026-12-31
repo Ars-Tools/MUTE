@@ -11,26 +11,35 @@ __attribute__((always_inline, overloadable))
 intptr_t const wiener(double const * __nonnull const A,
                       double const * __nonnull const C,
                       double       * __nonnull const F,
-                      double       * __nonnull const P,
+                      double       * __nullable const P,
                       intptr_t const count) {
     int e = 0;
-    vDSP_wienerD(count, A, C, F, P ? P : alloca(count * sizeof(double const)), 0, &e);
+    double * const scratch = P ? NULL : __malloc__((size_t)(count > 0 ? count : 1) * sizeof(double));
+    vDSP_wienerD((vDSP_Length)count, A, C, F, P ? P : scratch, 0, &e);
+    if (scratch) __free__(scratch);
     return e;
 }
 // MARK: process
 __attribute__((always_inline))
 lattice_filter_t * __nonnull const lattice_filter_create(intptr_t const order, intptr_t const count) {
-	void*__nullable const p = __malloc__(sizeof(lattice_filter_t const) + count * ( order + 1 ) * sizeof(double const));
+	intptr_t const safeCount = count > 0 ? count : 1;
+	intptr_t const safeOrder = order >= 0 ? order : 0;
+	void*__nullable const p = __malloc__(sizeof(lattice_filter_t const) + (size_t)(safeCount * ( safeOrder + 1 )) * sizeof(double const));
 	lattice_filter_t * const object = (lattice_filter_t*const)p;
 	*(double**const)&object->w = (double*const)(p + sizeof(lattice_filter_t const));
 	*(void**const)&object->r = nil;
-	*(intptr_t*const)&object->c = count;
-	*(intptr_t*const)&object->n = order;
+	*(intptr_t*const)&object->c = safeCount;
+	*(intptr_t*const)&object->n = safeOrder;
+	lattice_filter_reset(object);
 	return object;
 }
 __attribute__((always_inline))
 void lattice_filter_destroy(lattice_filter_t * __nonnull const object) {
 	__free__(object);
+}
+__attribute__((always_inline))
+void lattice_filter_reset(lattice_filter_t * __nonnull const object) {
+	__clr__(object->w, 1, object->c * (object->n + 1));
 }
 __attribute__((always_inline))
 void lattice_filter_static(lattice_filter_t * __nonnull const object,
@@ -39,8 +48,8 @@ void lattice_filter_static(lattice_filter_t * __nonnull const object,
 						   double       * __nonnull const Y, intptr_t const ldY,
 						   intptr_t const length) {
 	register intptr_t const N = object->n;
-	register double * __nonnull const r = object->w;
 	for ( register intptr_t c = object->c ; 0 < c -- ;  ) {
+		register double * __nonnull const r = object->w + c * (N + 1);
 		register double const * __nonnull p = P + c * ldP;
 		register double const * __nonnull x = X + c * ldX;
 		register double       * __nonnull y = Y + c * ldY;
@@ -59,8 +68,8 @@ void lattice_filter_active(lattice_filter_t * __nonnull const object,
 						   double       * __nonnull const Y, intptr_t const ldY,
 						   intptr_t const length) {
 	register intptr_t const N = object->n;
-	register double * __nonnull const r = object->w;
 	for ( register intptr_t c = object->c ; 0 < c -- ;  ) {
+		register double * __nonnull const r = object->w + c * (N + 1);
 		register double const * __nonnull p = P;
 		register double const * __nonnull x = X + c * ldX;
 		register double       * __nonnull y = Y + c * ldY;
@@ -80,8 +89,8 @@ void lattice_filter_jp_static(lattice_filter_t * __nonnull const object,
 							  double       * __nonnull const Y, intptr_t const ldY,
 							  intptr_t const length) {
 	register intptr_t const N = object->n;
-	register double * __nonnull const r = object->w;
 	for ( register intptr_t c = object->c ; 0 < c -- ;  ) {
+		register double * __nonnull const r = object->w + c * (N + 1);
 		register double const * __nonnull p = P + c * ldP;
 		register double const * __nonnull k = K + c * ldK;
 		register double const * __nonnull x = X + c * ldX;
@@ -103,8 +112,8 @@ void lattice_filter_jp_active(lattice_filter_t * __nonnull const object,
 							  double       * __nonnull const Y, intptr_t const ldY,
 							  intptr_t const length) {
 	register intptr_t const N = object->n;
-	register double * __nonnull const r = object->w;
 	for ( register intptr_t c = object->c ; 0 < c -- ;  ) {
+		register double * __nonnull const r = object->w + c * (N + 1);
 		register double const * __nonnull p = P;
 		register double const * __nonnull k = K;
 		register double const * __nonnull x = X + c * ldX;
@@ -441,6 +450,7 @@ gal_t * __nonnull const gal_create(intptr_t const order) {
 	*(double**const)&object->c = (double*const)(p + sizeof(gal_t const) + 1 * order * sizeof(double const));
 	*(double**const)&object->h = (double*const)(p + sizeof(gal_t const) + 2 * order * sizeof(double const));
 	*(intptr_t*const)&object->n = order;
+	gal_mu(object, 0.0);
 	gal_reset(object);
 	return object;
 }
@@ -540,6 +550,7 @@ lsl_t * __nonnull const lsl_create(intptr_t const order) {
 	*(double**const)&object->U = (double*const)(p + sizeof(lsl_t const) + 2 * order * sizeof(double const));
 	*(double**const)&object->V = (double*const)(p + sizeof(lsl_t const) + 3 * order * sizeof(double const));
 	*(intptr_t*const)&object->n = order;
+	lsl_lambda(object, 1.0);
 	lsl_reset(object);
 	return object;
 }

@@ -21,6 +21,8 @@ void rls_destroy(rls_t*__nonnull const object);
 __attribute__((overloadable))
 void rls_reset(rls_t*__nonnull const object, double const eta);
 __attribute__((overloadable))
+void rls_lambda(rls_t*__nonnull const object, double const lambda);
+__attribute__((overloadable))
 double const rls_logdet(rls_t*__nonnull const object);
 __attribute__((overloadable))
 double const rls(rls_t * __nonnull const object,
@@ -84,18 +86,6 @@ void rls_filter_error(rls_filter_t * __nonnull const object,
 					  double       * __nonnull e, // residual
 					  intptr_t const length);
 double const rls_filter_det(rls_filter_t const * __nonnull const object);
-// MARK: RLS Complex Filter
-typedef struct {
-    intptr_t t;
-    __complex double * __nonnull const x; // [T] workspace
-    __complex double * __nonnull const w; // [T] conj(kernel)
-    __complex double * __nonnull const h; // [T] ringbuffer for x
-    rls_complex_t rls;
-} rls_filter_complex_t;
-__attribute__((overloadable))
-rls_filter_complex_t * __nonnull const rls_complex_filter_create(intptr_t const order);
-__attribute__((overloadable))
-void rls_filter_destroy(rls_filter_complex_t*__nonnull const);
 // MARK: RLS Complex Filter Bank
 typedef struct {
     intptr_t const count; // channel

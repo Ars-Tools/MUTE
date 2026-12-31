@@ -440,7 +440,7 @@ bool oscq_build_diag_pools(PSPOpenScreenCQPlan *p) {
     if (!p->diag_offset || !p->diag_vec4) return false;
 
     double const diag_neg_ln = fmax(p->neg_ln_tol + 2.3, 13.8);
-    double const k_ang = fmin(p->k_max_real, 80.0);
+    double const k_ang = (p->k_near_build > 0.0) ? fmin(p->k_max_real, p->k_near_build) : p->k_max_real;
 
     // 1D Exact Analytical Radial Boundary Rule: only `nv` boundary rays per edge (zero 2D radial grid!)
     int32_t total_vec4 = 0;
@@ -664,6 +664,7 @@ double _Complex oscq_eval_diag_patch_zone(
     const PSPOpenScreenCQPlan *p,
     int32_t col,
     double k_real,
+    double k_imag_neg,
     double gx,
     double gy
 ) {
@@ -682,7 +683,10 @@ double _Complex oscq_eval_diag_patch_zone(
     const simd_double4 *w_v  = p->diag_w_v  + off4;
     const simd_double4 *ek_v = p->diag_exp_neg_ki_v + off4;
 
-    simd_double4 const ki_v   = (simd_double4)p->k_imag_neg;
+    double const dki = k_imag_neg - p->k_imag_neg;
+    bool const has_dki = (fabs(dki) > 1.0e-15);
+    simd_double4 const neg_dki_v = (simd_double4)(-dki);
+    simd_double4 const ki_v   = (simd_double4)k_imag_neg;
     simd_double4 const kr_v   = (simd_double4)k_real;
     simd_double4 const nkr_gx = (simd_double4)(-k_real * gx);
     simd_double4 const nkr_gy = (simd_double4)(-k_real * gy);
@@ -693,8 +697,9 @@ double _Complex oscq_eval_diag_patch_zone(
         simd_double4 const w_re  = ki_v * ell;
         simd_double4 const alpha = fma(nkr_gx, bx_v[b], nkr_gy * by_v[b]);
         simd_double4 const w_im  = fma(kr_v, ell, -alpha);
+        simd_double4 const ek_b  = has_dki ? (ek_v[b] * oscq_exp_d4(neg_dki_v * ell)) : ek_v[b];
         simd_double4 j_re, j_im;
-        oscq_eval_radial_J_d4(w_re, w_im, ek_v[b], alpha, &j_re, &j_im);
+        oscq_eval_radial_J_d4(w_re, w_im, ek_b, alpha, &j_re, &j_im);
         simd_double4 const wv = w_v[b];
         acc_re = fma(wv, j_re, acc_re);
         acc_im = fma(wv, j_im, acc_im);

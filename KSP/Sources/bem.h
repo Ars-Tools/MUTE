@@ -23,17 +23,20 @@ typedef CF_ENUM(uint8_t const) {
 } bem_layer_t;
 
 typedef struct {
-    double const wavenumber;
-    intptr_t const order;
-    lu_solver_t * __nonnull const solver;
-    double const * __nonnull const nodes01;
-    double const * __nonnull const weights01;
-} bem2_t;
-
-typedef struct {
     simd_double2 const position;
     simd_double2 const gradient;
 } bem2_sample_t;
+
+typedef struct {
+    double const wavenumber;
+    intptr_t const order;
+    intptr_t const elements;
+    lu_solver_t * __nullable const solver;
+    double const * __nonnull const nodes01;
+    double const * __nonnull const weights01;
+    bem2_sample_t const * __nonnull const samples;
+    double const * __nonnull const lengths;
+} bem2_t;
 
 typedef struct {
 } bem3_t;

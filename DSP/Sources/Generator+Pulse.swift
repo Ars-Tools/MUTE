@@ -58,6 +58,13 @@ public enum Pulse {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(phase: _weakenStreamBackEdges(phase, targeting: ids))
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(phase, targeting: ids) {
+				return Ar<AnyStream<Element>>(phase: _weakenChildErased(phase, targeting: ids))
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

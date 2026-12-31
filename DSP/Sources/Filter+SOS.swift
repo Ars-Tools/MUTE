@@ -218,6 +218,19 @@ extension Filter {
 					extract: extract
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Kr<AnyStream<Element>, Sig, Bq>(
+						source: _weakenChildErased(source, targeting: ids),
+						design: design,
+						filterChannels: filterChannels,
+						stages: stages,
+						extract: extract
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		/// Audio-rate time-varying cascaded biquads (`SOS.Ar`) via `KSP`'s 5-stage wavefront DF-I `biquad_filterbank`,
@@ -376,6 +389,16 @@ extension Filter {
 					source: _weakenStreamBackEdges(source, targeting: ids),
 					design: design.map { $0._weakeningBackEdges(targeting: ids) }
 				)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Ar<AnyStream<Element>>(
+						source: _weakenChildErased(source, targeting: ids),
+						design: design.map { $0._weakeningBackEdges(targeting: ids) }
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

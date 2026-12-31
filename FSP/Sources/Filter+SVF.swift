@@ -139,6 +139,19 @@ extension DSP.Filter {
 					factorChannels: factorChannels
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Kr<AnyStream<Element>, Cutoff, Factor>(
+						source: _weakenChildErased(source, targeting: ids),
+						cutoff: cutoff,
+						cutoffChannels: cutoffChannels,
+						factor: factor,
+						factorChannels: factorChannels
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		public struct Ar<Source: DSP.Stream, Cutoff: DSP.Stream, Factor: DSP.Stream>: DSP.Stream, _GraphRewrite
@@ -256,6 +269,19 @@ extension DSP.Filter {
 					cutoff: _weakenStreamBackEdges(cutoff, targeting: ids),
 					factor: _weakenStreamBackEdges(factor, targeting: ids)
 				)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids)
+					|| _streamContainsDirectClassAnchor(cutoff, targeting: ids)
+					|| _streamContainsDirectClassAnchor(factor, targeting: ids) {
+					return Ar<AnyStream<Element>, AnyStream<Element>, AnyStream<Element>>(
+						source: _weakenChildErased(source, targeting: ids),
+						cutoff: _weakenChildErased(cutoff, targeting: ids),
+						factor: _weakenChildErased(factor, targeting: ids)
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

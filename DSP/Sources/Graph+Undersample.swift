@@ -149,6 +149,13 @@ public enum Undersample {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), factor: factor, smooth: smooth)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Ne<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), factor: factor, smooth: smooth)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

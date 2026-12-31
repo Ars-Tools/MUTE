@@ -102,6 +102,9 @@ extension DSP.Filter {
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) {
+						ssm_filter_z_clear(obj.reference)
+					}
 
 					let (ap, au) = withExtendedLifetime(bag) { aBox.acquireReadPointer() }
 					if au {
@@ -146,6 +149,18 @@ extension DSP.Filter {
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(input: _weakenStreamBackEdges(input, targeting: ids), state: state, count: count, a: a, b: b, c: c, d: d)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(input, targeting: ids) {
+					return Kr<AnyStream<Element>, ASig, BSig, CSig, DSig>(
+						input: _weakenChildErased(input, targeting: ids),
+						state: state,
+						count: count,
+						a: a, b: b, c: c, d: d
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 	}
 }
@@ -175,28 +190,52 @@ public func filter<In: DSP.Stream>(
 	C: some Dense.Matrix<Float64>,
 	D: some Dense.Matrix<Float64>
 ) throws -> some DSP.Stream<In.Element> {
-	let (_, Ak) = try A.evaluation(for: .rowMajor)
-	let (_, Bk) = try B.evaluation(for: .rowMajor)
-	let (_, Ck) = try C.evaluation(for: .rowMajor)
-	let (_, Dk) = try D.evaluation(for: .rowMajor)
+	let aRows = A.rows, aCols = A.cols
+	let bRows = B.rows, bCols = B.cols
+	let cRows = C.rows, cCols = C.cols
+	let dRows = D.rows, dCols = D.cols
+	let (sA, Ak) = try A.evaluation(for: .rowMajor)
+	let (sB, Bk) = try B.evaluation(for: .rowMajor)
+	let (sC, Ck) = try C.evaluation(for: .rowMajor)
+	let (sD, Dk) = try D.evaluation(for: .rowMajor)
+
+	@Sendable func emitMatrix(
+		rows: Int,
+		cols: Int,
+		strides: [Int],
+		arr: [Float64],
+		to yield: @Sendable (((Int, Int), Float64)) -> Void
+	) {
+		let rStride = strides.count > 0 ? strides[0] : cols
+		let cStride = strides.count > 1 ? strides[1] : 1
+		for r in 0..<rows {
+			for col in 0..<cols {
+				let idx = r * rStride + col * cStride
+				if idx >= 0 && idx < arr.count {
+					yield(((r, col), arr[idx]))
+				}
+			}
+		}
+	}
+
 	return filter(
 		input,
-		state: broadcast(x: A.rows, y: B.rows),
-		count: broadcast(x: C.rows, y: D.rows),
-		A: AnySignal<((Int, Int), Float64)> { _ in
-			let task = Task { _ = await Ak() }
+		state: broadcast(x: aRows, y: bRows),
+		count: broadcast(x: cRows, y: dRows),
+		A: AnySignal<((Int, Int), Float64)> { yield in
+			let task = Task { emitMatrix(rows: aRows, cols: aCols, strides: sA, arr: Array(await Ak()), to: yield) }
 			return SubscriptionToken { task.cancel() }
 		},
-		B: AnySignal<((Int, Int), Float64)> { _ in
-			let task = Task { _ = await Bk() }
+		B: AnySignal<((Int, Int), Float64)> { yield in
+			let task = Task { emitMatrix(rows: bRows, cols: bCols, strides: sB, arr: Array(await Bk()), to: yield) }
 			return SubscriptionToken { task.cancel() }
 		},
-		C: AnySignal<((Int, Int), Float64)> { _ in
-			let task = Task { _ = await Ck() }
+		C: AnySignal<((Int, Int), Float64)> { yield in
+			let task = Task { emitMatrix(rows: cRows, cols: cCols, strides: sC, arr: Array(await Ck()), to: yield) }
 			return SubscriptionToken { task.cancel() }
 		},
-		D: AnySignal<((Int, Int), Float64)> { _ in
-			let task = Task { _ = await Dk() }
+		D: AnySignal<((Int, Int), Float64)> { yield in
+			let task = Task { emitMatrix(rows: dRows, cols: dCols, strides: sD, arr: Array(await Dk()), to: yield) }
 			return SubscriptionToken { task.cancel() }
 		}
 	)

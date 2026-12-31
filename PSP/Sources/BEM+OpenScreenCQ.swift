@@ -635,6 +635,9 @@ extension BEM {
         laplaceDamping: Float64? = nil,
         maxFrequencyHz: Float64? = nil,
         quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
         baffleCutoffRadPerSec: Float64? = nil,
         rimDetours: Array<Float64>? = nil,
         enclosure: OpenScreenEnclosureTransfer? = nil,
@@ -652,7 +655,9 @@ extension BEM {
             maxFrequencyHz: maxFrequencyHz,
             speedOfSound: speedOfSound,
             airDensity: airDensity,
-            quadratureTolerance: quadratureTolerance
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
         )
         return try synthesizeWithKey(
             key: key,
@@ -661,6 +666,7 @@ extension BEM {
             baffleCutoffRadPerSec: baffleCutoffRadPerSec,
             rimDetours: rimDetours,
             enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder,
             solver: solver,
             cache: cache
         )
@@ -679,6 +685,9 @@ extension BEM {
         laplaceDamping: Float64? = nil,
         maxFrequencyHz: Float64? = nil,
         quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
         baffleCutoffRadPerSec: Float64? = nil,
         rimDetours: Array<Float64>? = nil,
         enclosure: OpenScreenEnclosureTransfer? = nil,
@@ -696,7 +705,9 @@ extension BEM {
             maxFrequencyHz: maxFrequencyHz,
             speedOfSound: speedOfSound,
             airDensity: airDensity,
-            quadratureTolerance: quadratureTolerance
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
         )
         return try synthesizeWithKey(
             key: key,
@@ -705,6 +716,7 @@ extension BEM {
             baffleCutoffRadPerSec: baffleCutoffRadPerSec,
             rimDetours: rimDetours,
             enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder,
             solver: solver,
             cache: cache
         )

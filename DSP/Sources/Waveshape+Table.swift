@@ -86,6 +86,13 @@ public enum Wavetable {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), table: table, tableSize: tableSize, extract: extract)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Kr<AnyStream<Element>, Sig>(source: _weakenChildErased(source, targeting: ids), table: table, tableSize: tableSize, extract: extract)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

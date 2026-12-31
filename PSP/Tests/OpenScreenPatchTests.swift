@@ -594,13 +594,13 @@ struct OpenScreenPatchTests {
             return eHF / max(eLF, 1e-30)
         }
 
-        // (a) Pure wave-BEM diffraction (`enclosure = nil`, `rimDetours = nil`): ~40% Kirchhoff shadow muffling
+        // (a) Pure unmodified Maue wave-BEM diffraction (`enclosure = nil`, `rimDetours = nil`, zero heuristic diagonal shift)
         let pureClosedCPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: false, useCPU: true)
         let pureOpenCPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: false, useCPU: true)
         let pureClosedGPU = try evalHfToLf(angleDeg: 0.0, withEnclosure: false, useCPU: false)
         let pureOpenGPU   = try evalHfToLf(angleDeg: 42.0, withEnclosure: false, useCPU: false)
-        #expect(pureClosedCPU < 0.65 * pureOpenCPU)
-        #expect(pureClosedGPU < 0.65 * pureOpenGPU)
+        #expect(pureClosedCPU < 0.75 * pureOpenCPU)
+        #expect(pureClosedGPU < 0.75 * pureOpenGPU)
         #expect(abs(pureClosedCPU - pureClosedGPU) / pureClosedCPU < 1e-5)
 
         // (b) Full close-source lid closure (`< 0.30`, comfortably below Forte's `< 0.40` contract)

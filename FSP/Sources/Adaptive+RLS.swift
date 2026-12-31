@@ -57,6 +57,9 @@ public enum RLS {
 				workspaceByteCount: totalScratch + childWS
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
+				if ctx.flags.contains(.reset) {
+					for ch in 0..<outCh { rls_filter_reset(filters[ch].reference, 1.0) }
+				}
 				let n = ctx.frameCount
 				let subCtx = ctx.advancingWorkspace(by: totalScratch)
 				let (lamPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
@@ -120,6 +123,19 @@ public enum RLS {
 				signal: signal,
 				order: order
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(target, targeting: ids)
+				|| _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Residual<AnyStream<Element>, AnyStream<Element>, Sig>(
+					target: _weakenChildErased(target, targeting: ids),
+					source: _weakenChildErased(source, targeting: ids),
+					signal: signal,
+					order: order
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

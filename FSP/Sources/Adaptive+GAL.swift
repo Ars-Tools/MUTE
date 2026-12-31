@@ -48,6 +48,7 @@ public enum GAL {
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
 				let muVal = withExtendedLifetime(bag) { muBox.read() }
+				if ctx.flags.contains(.reset) { gal_reset(obj.reference) }
 				gal_mu(obj.reference, muVal)
 
 				let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: 1, frameCount: n, stride: n)
@@ -73,6 +74,13 @@ public enum GAL {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(y₀: _weakenStreamBackEdges(y₀, targeting: ids), μ: μ, count: count)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(y₀, targeting: ids) {
+				return PARCOR<AnyStream<Element>, Sig>(y₀: _weakenChildErased(y₀, targeting: ids), μ: μ, count: count)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 
@@ -113,6 +121,9 @@ public enum GAL {
 			) { ctx, out in
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
+				if ctx.flags.contains(.reset) {
+					for ch in 0..<chCount { gal_reset(objs[ch].reference) }
+				}
 				let (muPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
 				if updated {
 					for ch in 0..<chCount { gal_mu(objs[ch].reference, muPtr[ch]) }
@@ -134,6 +145,13 @@ public enum GAL {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(y₀: _weakenStreamBackEdges(y₀, targeting: ids), μ: μ, order: order)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(y₀, targeting: ids) {
+				return Residual<AnyStream<Element>, Sig>(y₀: _weakenChildErased(y₀, targeting: ids), μ: μ, order: order)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 
@@ -186,6 +204,9 @@ public enum GAL {
 				guard let ws = ctx.workspace else { return }
 				let n = ctx.frameCount
 				let subCtx = ctx.advancingWorkspace(by: totalScratch)
+				if ctx.flags.contains(.reset) {
+					for ch in 0..<outCh { gal_reset(objs[ch].reference) }
+				}
 				let (muPtr, updated) = withExtendedLifetime(bag) { mailbox.acquireReadPointer() }
 				if updated {
 					for ch in 0..<outCh { gal_mu(objs[ch].reference, muPtr[ch]) }
@@ -247,6 +268,19 @@ public enum GAL {
 				μ: μ,
 				order: order
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(d₀, targeting: ids)
+				|| _streamContainsDirectClassAnchor(y₀, targeting: ids) {
+				return Error<AnyStream<Element>, AnyStream<Element>, Sig>(
+					d₀: _weakenChildErased(d₀, targeting: ids),
+					y₀: _weakenChildErased(y₀, targeting: ids),
+					μ: μ,
+					order: order
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

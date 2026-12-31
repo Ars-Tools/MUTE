@@ -36,31 +36,22 @@ private func clampPowerOfTwoFIR(_ n: Int) -> Int {
     return min(v + 1, MIMOConvolver.maxSupportedFIRLength)
 }
 
-/// Exact 2nd-order Butterworth lowpass & highpass biquad coefficients (`Q = 1 / √2`).
+/// Exact 2nd-order Butterworth lowpass & highpass raw biquad coefficients (`Q = 1 / √2`, **unnormalized `a0`** for division-last precision).
 /// Cascading two identical stages yields a 4th-order Linkwitz-Riley (`LR4`, -6 dB at `fc`, 24 dB/oct, exact allpass sum).
 @inline(__always)
 private func butterworth2Biquads(cutoffHz: Float64, sampleRate: Float64) -> (
-    lp: (b0: Float64, b1: Float64, b2: Float64, a1: Float64, a2: Float64),
-    hp: (b0: Float64, b1: Float64, b2: Float64, a1: Float64, a2: Float64)
+    lp: (b0: Float64, b1: Float64, b2: Float64, a0: Float64, a1: Float64, a2: Float64),
+    hp: (b0: Float64, b1: Float64, b2: Float64, a0: Float64, a1: Float64, a2: Float64)
 ) {
     let fc = min(max(cutoffHz, 5.0), 0.45 * sampleRate)
-    let k = Darwin.tan(.pi * fc / sampleRate)
+    let k = Darwin.__tanpi(fc / sampleRate)
     let k2 = k * k
     let root2K = 2.0.squareRoot() * k
-    let norm = 1.0 / (1.0 + root2K + k2)
+    let a0 = 1.0 + root2K + k2
+    let a1 = 2.0 * (k2 - 1.0)
+    let a2 = 1.0 - root2K + k2
 
-    let a1 = 2.0 * (k2 - 1.0) * norm
-    let a2 = (1.0 - root2K + k2) * norm
-
-    let lpB0 = k2 * norm
-    let lpB1 = 2.0 * lpB0
-    let lpB2 = lpB0
-
-    let hpB0 = norm
-    let hpB1 = -2.0 * norm
-    let hpB2 = norm
-
-    return ((lpB0, lpB1, lpB2, a1, a2), (hpB0, hpB1, hpB2, a1, a2))
+    return ((k2, 2.0 * k2, k2, a0, a1, a2), (1.0, -2.0, 1.0, a0, a1, a2))
 }
 
 // MARK: - 1. Hybrid Low-Frequency 3D FEM Wave + Mid/High GA Room (`GA.HybridRoom3D`)
@@ -107,7 +98,7 @@ extension GA {
             }
 
             let B = MIMOConvolver.partitionLength
-            let slabDoubles = 5 + 4 * emitterCount + B * emitterCount
+            let slabDoubles = 6 + 8 * emitterCount + B * emitterCount
             guard let slab = allocateHybridAligned(count: slabDoubles, as: Float64.self) else {
                 return nil
             }
@@ -116,8 +107,9 @@ extension GA {
             slab[0] = hp.b0
             slab[1] = hp.b1
             slab[2] = hp.b2
-            slab[3] = hp.a1
-            slab[4] = hp.a2
+            slab[3] = hp.a0
+            slab[4] = hp.a1
+            slab[5] = hp.a2
 
             self.sampleRate = sampleRate
             self.emitterCount = emitterCount
@@ -136,7 +128,7 @@ extension GA {
         public func reset() {
             lowConvolver.reset()
             highRoom.reset()
-            Darwin.memset(rtSlab.advanced(by: 5), 0, 4 * emitterCount * MemoryLayout<Float64>.stride)
+            Darwin.memset(rtSlab.advanced(by: 6), 0, 8 * emitterCount * MemoryLayout<Float64>.stride)
         }
 
         /// Off-thread: solve 3D tetrahedral room acoustic eigenmodes (`psp_fem_3d_assemble_p1` +
@@ -328,31 +320,29 @@ extension GA {
             }
             self.modalFrequenciesHz = posFreqs
 
-            // 5) Apply smooth C1 raised-cosine tail taper over final 12.5% of FIR + exact causal LR4 lowpass at `crossoverHz`
+            // 5) Apply smooth C1 raised-cosine tail taper over final 12.5% of FIR + exact causal division-last LR4 lowpass at `crossoverHz`
             let (lp, _) = butterworth2Biquads(cutoffHz: crossoverHz, sampleRate: sampleRate)
             let taperLen = max(16, firLen / 8)
             let taperStart = firLen - taperLen
+            let lpB: [Float64] = [lp.b0, lp.b1, lp.b2]
+            let lpA: [Float64] = [lp.a0, lp.a1, lp.a2]
 
-            for z in 0..<nEm {
-                for m in 0..<nRx {
-                    let rowBase = (z * maxReceiverCount + m) * firLen
-                    var z1a = 0.0, z2a = 0.0
-                    var z1b = 0.0, z2b = 0.0
-                    for n in 0..<firLen {
-                        var x = irBank[rowBase + n]
-                        if n >= taperStart {
-                            let u = Float64(n - taperStart) / Float64(taperLen)
-                            x *= 0.5 * (1.0 + Darwin.cos(.pi * u))
+            irBank.withUnsafeMutableBufferPointer { irPtr in
+                lpB.withUnsafeBufferPointer { bPtr in
+                    lpA.withUnsafeBufferPointer { aPtr in
+                        for z in 0..<nEm {
+                            for m in 0..<nRx {
+                                let rowBase = (z * maxReceiverCount + m) * firLen
+                                psp_hybrid_taper_and_lr4_fir(
+                                    bPtr.baseAddress!,
+                                    aPtr.baseAddress!,
+                                    irPtr.baseAddress!.advanced(by: rowBase),
+                                    firLen,
+                                    taperStart,
+                                    taperLen
+                                )
+                            }
                         }
-                        // Stage A (Butterworth 2nd-order LP)
-                        let ya = lp.b0 * x + z1a
-                        z1a = lp.b1 * x - lp.a1 * ya + z2a
-                        z2a = lp.b2 * x - lp.a2 * ya
-                        // Stage B (Butterworth 2nd-order LP -> LR4 LP)
-                        let yb = lp.b0 * ya + z1b
-                        z1b = lp.b1 * ya - lp.a1 * yb + z2b
-                        z2b = lp.b2 * ya - lp.a2 * yb
-                        irBank[rowBase + n] = yb
                     }
                 }
             }
@@ -387,47 +377,19 @@ extension GA {
                                  frames: frames,
                                  accumulate: accumulate)
 
-            // 2) High-frequency GA path: filter interleaved emitters through causal LR4 HP in 64-frame chunks
-            let b0 = rtSlab[0], b1 = rtSlab[1], b2 = rtSlab[2], a1 = rtSlab[3], a2 = rtSlab[4]
+            // 2) High-frequency GA path: filter interleaved emitters through causal division-last LR4 HP in 64-frame chunks
             let Z = emitterCount
             let B = MIMOConvolver.partitionLength
-            let statePtr = rtSlab.advanced(by: 5)
-            let hpChunk = statePtr.advanced(by: 4 * Z)
+            let bPtr = UnsafePointer(rtSlab)
+            let aPtr = UnsafePointer(rtSlab.advanced(by: 3))
+            let statePtr = rtSlab.advanced(by: 6)
+            let hpChunk = statePtr.advanced(by: 8 * Z)
 
             var offset = 0
             while offset < frames {
                 let chunk = min(B, frames - offset)
                 let srcBase = acceleration.advanced(by: offset * Z)
-
-                for z in 0..<Z {
-                    var z1a = statePtr[4 * z + 0]
-                    var z2a = statePtr[4 * z + 1]
-                    var z1b = statePtr[4 * z + 2]
-                    var z2b = statePtr[4 * z + 3]
-                    var pIn = srcBase.advanced(by: z)
-                    var pOut = hpChunk.advanced(by: z)
-
-                    for _ in 0..<chunk {
-                        let x = pIn.pointee
-                        let ya = b0 * x + z1a
-                        z1a = b1 * x - a1 * ya + z2a
-                        z2a = b2 * x - a2 * ya
-
-                        let yb = b0 * ya + z1b
-                        z1b = b1 * ya - a1 * yb + z2b
-                        z2b = b2 * ya - a2 * yb
-
-                        pOut.pointee = yb
-                        pIn = pIn.advanced(by: Z)
-                        pOut = pOut.advanced(by: Z)
-                    }
-
-                    statePtr[4 * z + 0] = z1a
-                    statePtr[4 * z + 1] = z2a
-                    statePtr[4 * z + 2] = z1b
-                    statePtr[4 * z + 3] = z2b
-                }
-
+                psp_hybrid_lr4_interleaved_step(bPtr, aPtr, statePtr, srcBase, hpChunk, Z, chunk)
                 highRoom.render(acceleration: hpChunk,
                                 pressure: pressure.advanced(by: offset),
                                 frames: chunk,
@@ -567,10 +529,6 @@ extension GA {
                             outputInterleaved: UnsafeMutablePointer<Float64>,
                             frames: Int) {
             guard frames > 0 else { return }
-            let C = channelCount
-            let L = Self.lineCount
-            let cap = delayCapacity
-
             let tgt = Float64(bitPattern: targetOpeningBits.load(ordering: .acquiring))
             if tgt != rtState.pointee.lastTargetOpening {
                 rtState.pointee.lastTargetOpening = tgt
@@ -578,102 +536,35 @@ extension GA {
                 rtState.pointee.stepOpening = (tgt - rtState.pointee.curOpening) / Float64(slewSamples)
             }
 
-            let lpDirect = slab
-            let lpBleed = slab.advanced(by: C)
-            let coeffBase = slab.advanced(by: 2 * C)
-            let a0Ptr = coeffBase
-            let a1Ptr = coeffBase.advanced(by: L)
-            let pDampPtr = coeffBase.advanced(by: 2 * L)
-            let xPrevPtr = coeffBase.advanced(by: 3 * L)
-            let yPrevPtr = coeffBase.advanced(by: 4 * L)
-            let fdnBufBase = coeffBase.advanced(by: 5 * L)
-
-            let logRatio = Darwin.log(openCutoffHz / max(closedCutoffHz, 1.0))
-            let twoPiOverFs = -2.0 * .pi / sampleRate
-            let invSqrt8 = (0.125).squareRoot()
-            let invSqrtC = 1.0 / Float64(C).squareRoot()
+            var curOp = rtState.pointee.curOpening
+            var slewRem = rtState.pointee.slewRemaining
+            let lastTgt = rtState.pointee.lastTargetOpening
+            let stepOp = rtState.pointee.stepOpening
 
             withUnsafeMutableBytes(of: &rtState.pointee.writePos) { wpRaw in
-                let wp = wpRaw.bindMemory(to: Int32.self)
-                var mixed: (Float64, Float64, Float64, Float64, Float64, Float64, Float64, Float64) = (0, 0, 0, 0, 0, 0, 0, 0)
-
-                withUnsafeMutableBytes(of: &mixed) { mRaw in
-                    let mVec = mRaw.bindMemory(to: Float64.self)
-
-                    for f in 0..<frames {
-                        if rtState.pointee.slewRemaining > 0 {
-                            rtState.pointee.slewRemaining -= 1
-                            rtState.pointee.curOpening = (rtState.pointee.slewRemaining == 0)
-                                ? rtState.pointee.lastTargetOpening
-                                : min(max(rtState.pointee.curOpening + rtState.pointee.stepOpening, 0.0), 1.0)
-                        }
-                        let alpha = rtState.pointee.curOpening
-                        let gDirect = closedTransmission + (1.0 - closedTransmission) * alpha
-                        let fc = closedCutoffHz * Darwin.exp(logRatio * alpha)
-                        let shutterPole = min(0.9995, Darwin.exp(twoPiOverFs * fc))
-                        let oneMinusP = 1.0 - shutterPole
-
-                        // Escape loss: as louvers open, internal chamber energy escapes faster into the main hall
-                        let chamberRetention = 1.0 - 0.22 * alpha
-                        let gBleed = diffuseBleed * (closedTransmission + (1.0 - closedTransmission) * alpha).squareRoot()
-
-                        // 1) Read & damp internal 8-line sub-chamber FDN
-                        for i in 0..<L {
-                            let pos = Int(wp[i])
-                            let raw = fdnBufBase[i * cap + pos]
-                            let filt = chamberRetention * (a0Ptr[i] * raw + a1Ptr[i] * xPrevPtr[i]) + pDampPtr[i] * yPrevPtr[i]
-                            xPrevPtr[i] = raw
-                            yPrevPtr[i] = filt
-                            mVec[i] = filt
-                        }
-
-                        // 2) Process channels (in-place safe: read x first, accumulate sub-chamber injection, write y)
-                        let frameOff = f * C
-                        var monoIn = 0.0
-                        for ch in 0..<C {
-                            let x = inputInterleaved[frameOff + ch]
-                            monoIn += x
-
-                            // Direct shutter-occluded stream
-                            let sd = shutterPole * lpDirect[ch] + oneMinusP * x
-                            lpDirect[ch] = sd
-
-                            // Decorrelated sub-chamber bleed per channel (Walsh-Hadamard sign row `ch & 7`)
-                            var subSum = 0.0
-                            let row = ch & 7
-                            for i in 0..<L {
-                                let sign: Float64 = (((row & i).nonzeroBitCount & 1) == 0) ? 1.0 : -1.0
-                                subSum += sign * mVec[i]
-                            }
-                            let sb = shutterPole * lpBleed[ch] + oneMinusP * (subSum * invSqrt8)
-                            lpBleed[ch] = sb
-
-                            outputInterleaved[frameOff + ch] = gDirect * sd + gBleed * sb
-                        }
-
-                        // 3) Unitary 8x8 Walsh-Hadamard feedback + input injection
-                        for step in [1, 2, 4] {
-                            var i = 0
-                            while i < 8 {
-                                for j in 0..<step {
-                                    let a = mVec[i + j]
-                                    let b = mVec[i + j + step]
-                                    mVec[i + j] = a + b
-                                    mVec[i + j + step] = a - b
-                                }
-                                i += step << 1
-                            }
-                        }
-                        let inj = monoIn * invSqrtC * invSqrt8
-                        for i in 0..<L {
-                            let pos = Int(wp[i])
-                            fdnBufBase[i * cap + pos] = mVec[i] * invSqrt8 + inj * ((i & 1) == 0 ? 1.0 : -1.0)
-                            let nextPos = pos + 1
-                            wp[i] = Int32(nextPos < Int(lineLengths[i]) ? nextPos : 0)
-                        }
-                    }
-                }
+                let wp = wpRaw.bindMemory(to: Int32.self).baseAddress!
+                psp_coupled_sub_enclosure_process(
+                    slab,
+                    UnsafePointer(lineLengths),
+                    wp,
+                    &curOp,
+                    lastTgt,
+                    stepOp,
+                    &slewRem,
+                    channelCount,
+                    delayCapacity,
+                    sampleRate,
+                    closedTransmission,
+                    closedCutoffHz,
+                    openCutoffHz,
+                    diffuseBleed,
+                    inputInterleaved,
+                    outputInterleaved,
+                    frames
+                )
             }
+            rtState.pointee.curOpening = curOp
+            rtState.pointee.slewRemaining = slewRem
         }
 
         /// Convenience non-RT array processing (`[frames * channelCount]`).
@@ -889,25 +780,17 @@ extension GA {
                             frames: Int,
                             accumulate: Bool = false) {
             guard frames > 0 else { return }
-            let N = voiceCount
-            let K = anchorCount
-            let S = maxAnchorsPerVoice
-            if !accumulate {
-                Darwin.memset(anchorsInterleaved, 0, frames * K * MemoryLayout<Float64>.stride)
-            }
-            for f in 0..<frames {
-                let inFrame = voicesInterleaved.advanced(by: f * N)
-                let outFrame = anchorsInterleaved.advanced(by: f * K)
-                for v in 0..<N {
-                    let x = inFrame[v]
-                    guard x != 0.0 else { continue }
-                    let base = v * S
-                    for s in 0..<S {
-                        let k = Int(indicesPtr[base + s])
-                        outFrame[k] = outFrame[k].addingProduct(weightsPtr[base + s], x)
-                    }
-                }
-            }
+            psp_emitter_cluster_project_interleaved(
+                voicesInterleaved,
+                anchorsInterleaved,
+                UnsafePointer(indicesPtr),
+                UnsafePointer(weightsPtr),
+                voiceCount,
+                anchorCount,
+                maxAnchorsPerVoice,
+                frames,
+                accumulate
+            )
         }
 
         /// 100% RT-safe (zero allocations, zero locks): project planar voice streams `[voiceCount × voiceStride]`
@@ -918,25 +801,18 @@ extension GA {
                             frames: Int,
                             accumulate: Bool = false) {
             guard frames > 0, voiceStride >= frames else { return }
-            let N = voiceCount
-            let K = anchorCount
-            let S = maxAnchorsPerVoice
-            if !accumulate {
-                Darwin.memset(anchorsInterleaved, 0, frames * K * MemoryLayout<Float64>.stride)
-            }
-            for v in 0..<N {
-                let srcRow = voicesPlanar.advanced(by: v * voiceStride)
-                let base = v * S
-                for f in 0..<frames {
-                    let x = srcRow[f]
-                    guard x != 0.0 else { continue }
-                    let outFrame = anchorsInterleaved.advanced(by: f * K)
-                    for s in 0..<S {
-                        let k = Int(indicesPtr[base + s])
-                        outFrame[k] = outFrame[k].addingProduct(weightsPtr[base + s], x)
-                    }
-                }
-            }
+            psp_emitter_cluster_project_planar(
+                voicesPlanar,
+                voiceStride,
+                anchorsInterleaved,
+                UnsafePointer(indicesPtr),
+                UnsafePointer(weightsPtr),
+                voiceCount,
+                anchorCount,
+                maxAnchorsPerVoice,
+                frames,
+                accumulate
+            )
         }
     }
 }

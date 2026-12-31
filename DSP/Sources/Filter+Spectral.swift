@@ -158,6 +158,17 @@ public enum SpectralFilter {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), spectrum: spectrum, extent: extent)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Kr<AnyStream<Element>, Spectrum, Updates>(
+					source: _weakenChildErased(source, targeting: ids),
+					spectrum: spectrum,
+					extent: extent
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

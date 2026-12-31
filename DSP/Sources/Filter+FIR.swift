@@ -167,6 +167,20 @@ extension Filter {
 					extract: extract
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Kr<AnyStream<Element>, Sig, K>(
+						source: _weakenChildErased(source, targeting: ids),
+						kernels: kernels,
+						filterChannels: filterChannels,
+						tapCount: tapCount,
+						domain: domain,
+						extract: extract
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		/// Audio-rate time-varying FIR filter (`Ar`) via `KSP` `transversal_filter_active`,
@@ -299,6 +313,17 @@ extension Filter {
 					source: _weakenStreamBackEdges(source, targeting: ids),
 					taps: _weakenStreamBackEdges(taps, targeting: ids)
 				)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids)
+					|| _streamContainsDirectClassAnchor(taps, targeting: ids) {
+					return Ar<AnyStream<Element>, AnyStream<Element>>(
+						source: _weakenChildErased(source, targeting: ids),
+						taps: _weakenChildErased(taps, targeting: ids)
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

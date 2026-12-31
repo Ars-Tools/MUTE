@@ -47,6 +47,13 @@ public enum Inject {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), body: body)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Ne<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), body: body)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	/// Per-`Kernel` stateful in-place block processor (`Inject.StatefulNe`) with isolated per-instance state & optional scratch workspace.
@@ -114,6 +121,13 @@ public enum Inject {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), makeKernelStage: makeKernelStage)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return StatefulNe<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), makeKernelStage: makeKernelStage)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }
@@ -247,6 +261,13 @@ public enum Cast {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids))
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return Ne<AnyStream<Source.Element>, Target>(source: _weakenChildErased(source, targeting: ids))
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

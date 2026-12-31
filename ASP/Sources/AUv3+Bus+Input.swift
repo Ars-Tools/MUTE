@@ -122,7 +122,6 @@ extension Input.Direct: DSP.Stream {
 			let isOk = withExtendedLifetime(bag) { validFlag.load(ordering: .acquiring) }
 			guard isOk else {
 				out.clear(frames: n)
-				os_log(.error, log: type(of: self).subsystem, "format changed")
 				return
 			}
 			let tmp = ws.assumingMemoryBound(to: Float64.self)
@@ -189,7 +188,29 @@ extension Input.WithConverter: DSP.Stream {
 			throw Error.pcmBufferNotAllocated
 		}
 
-		let syntax = Mutex<(AVAudioPCMBuffer, AVAudioConverter)>((AVAudioPCMBuffer(), AVAudioConverter()))
+		final class ConverterRing: @unchecked Sendable {
+			let slots: UnsafeMutablePointer<(AVAudioPCMBuffer, AVAudioConverter)>
+			let active = Atomic<Int>(0)
+			init() {
+				slots = .allocate(capacity: 2)
+				slots.initialize(repeating: (AVAudioPCMBuffer(), AVAudioConverter()), count: 2)
+			}
+			deinit {
+				slots.deinitialize(count: 2)
+				slots.deallocate()
+			}
+			func publish(_ pair: (AVAudioPCMBuffer, AVAudioConverter)) {
+				let next = 1 - active.load(ordering: .relaxed)
+				slots[next] = pair
+				active.store(next, ordering: .releasing)
+			}
+			@inline(__always)
+			func current() -> (AVAudioPCMBuffer, AVAudioConverter) {
+				slots[active.load(ordering: .acquiring)]
+			}
+		}
+
+		let ring = ConverterRing()
 		let bag = SubscriptionBag()
 		bag.insert(
 			kvoSignal(for: \.format, emitInitial: true)
@@ -199,13 +220,13 @@ extension Input.WithConverter: DSP.Stream {
 				.compactMap { src in AVAudioConverter(from: src.format, to: targetFmt).map { (src, $0) } }
 				.subscribe { pair in
 					pair.1.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_MinimumPhase
-					syntax.withLock { $0 = pair }
+					ring.publish(pair)
 				}
 		)
 
 		return DSP.Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity) { [unowned self] ctx, out in
 			let n = ctx.frameCount
-			let (b, c) = withExtendedLifetime(bag) { syntax.withLock { $0 } }
+			let (b, c) = withExtendedLifetime(bag) { ring.current() }
 			targetPCM.frameLength = AVAudioFrameCount(n)
 			let _ = targetStorage
 
@@ -240,15 +261,8 @@ extension Input.WithConverter: DSP.Stream {
 				for ch in 0..<chCount {
 					Float64.Copy(x: UnsafePointer(targetStorage.start.advanced(by: ch * capacity)), inc: 1, y: out.channelPointer(ch), inc: 1, length: n)
 				}
-			case .inputRanDry:
+			case .inputRanDry, .endOfStream, .error:
 				out.clear(frames: n)
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: DRY")
-			case .endOfStream:
-				out.clear(frames: n)
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: EOF")
-			case .error:
-				out.clear(frames: n)
-				os_log(.error, log: type(of: self).subsystem, "AVConverter Status: ERR")
 			@unknown default:
 				out.clear(frames: n)
 			}

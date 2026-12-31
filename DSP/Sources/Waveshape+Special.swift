@@ -89,6 +89,13 @@ public enum SpecialWaveshapers {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(source: _weakenStreamBackEdges(source, targeting: ids), order: order, orderCount: orderCount, secondKind: secondKind, extract: extract)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(source, targeting: ids) {
+				return BesselOrderKr<AnyStream<Element>, Sig>(source: _weakenChildErased(source, targeting: ids), order: order, orderCount: orderCount, secondKind: secondKind, extract: extract)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

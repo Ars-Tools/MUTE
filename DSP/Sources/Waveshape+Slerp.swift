@@ -77,6 +77,13 @@ public enum Slerp {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(phasor: _weakenStreamBackEdges(phasor, targeting: ids), s: s, t: t, shortest: shortest)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(phasor, targeting: ids) {
+				return Kr<AnyStream<Source.Element>, SSig, TSig>(phasor: _weakenChildErased(phasor, targeting: ids), s: s, t: t, shortest: shortest)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

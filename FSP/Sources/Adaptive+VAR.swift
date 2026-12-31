@@ -5,6 +5,7 @@
 
 import Auxiliary
 import CoreMedia
+import Darwin
 import DSP
 import KSP
 import Signal
@@ -44,6 +45,7 @@ public enum VAR {
 				return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var1_reset(flt.reference, 1.0) }
 					var1_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
@@ -58,6 +60,7 @@ public enum VAR {
 				return DSP.Kernel(count: 2, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var2_reset(flt.reference, 1.0) }
 					var2_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
@@ -77,6 +80,7 @@ public enum VAR {
 				return DSP.Kernel(count: 3, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var3_reset(flt.reference, 1.0) }
 					var3_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
@@ -96,6 +100,7 @@ public enum VAR {
 				return DSP.Kernel(count: 4, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var4_reset(flt.reference, 1.0) }
 					var4_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
@@ -115,6 +120,7 @@ public enum VAR {
 				return DSP.Kernel(count: chCount, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: f64Bytes + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var_reset(flt.reference, 1.0) }
 					var_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					yk.render(ctx.advancingWorkspace(by: f64Bytes), out)
 					let buf = ws.assumingMemoryBound(to: Float64.self)
@@ -137,6 +143,13 @@ public enum VAR {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(y: _weakenStreamBackEdges(y, targeting: ids), λ: λ, stage: stage)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(y, targeting: ids) {
+				return Residual<AnyStream<Element>, Sig>(y: _weakenChildErased(y, targeting: ids), λ: λ, stage: stage)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 
@@ -178,6 +191,7 @@ public enum VAR {
 				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var1_reset(flt.reference, 1.0) }
 					var1_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
 					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
@@ -200,6 +214,7 @@ public enum VAR {
 				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var2_reset(flt.reference, 1.0) }
 					var2_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
 					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
@@ -222,6 +237,7 @@ public enum VAR {
 				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var3_reset(flt.reference, 1.0) }
 					var3_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
 					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
@@ -244,6 +260,7 @@ public enum VAR {
 				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var4_reset(flt.reference, 1.0) }
 					var4_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
 					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
@@ -266,6 +283,7 @@ public enum VAR {
 				return DSP.Kernel(count: outCh, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + yk.workspaceByteCount) { ctx, out in
 					guard let ws = ctx.workspace else { return }
 					let n = ctx.frameCount
+					if ctx.flags.contains(.reset) { var_reset(flt.reference, 1.0) }
 					var_lambda(flt.reference, withExtendedLifetime(bag) { lamBox.read() })
 					let inBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: yc, frameCount: n, stride: n)
 					yk.render(ctx.advancingWorkspace(by: totalScratch), inBuf)
@@ -291,6 +309,13 @@ public enum VAR {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(y: _weakenStreamBackEdges(y, targeting: ids), λ: λ, stage: stage)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(y, targeting: ids) {
+				return Kernel<AnyStream<Element>, Sig>(y: _weakenChildErased(y, targeting: ids), λ: λ, stage: stage)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 
@@ -332,6 +357,7 @@ public enum VAR {
 				let state = Autorelease.Memory(repeating: Float64.zero, count: stg)
 				return DSP.Kernel(count: 1, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { Darwin.memset(state.start, 0, stg * MemoryLayout<Float64>.stride) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -352,6 +378,7 @@ public enum VAR {
 				let state = Autorelease.Memory(repeating: SIMD2<Float64>.zero, count: stg)
 				return DSP.Kernel(count: 2, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { Darwin.memset(state.start, 0, stg * MemoryLayout<SIMD2<Float64>>.stride) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -377,6 +404,7 @@ public enum VAR {
 				let state = Autorelease.Memory(repeating: SIMD3<Float64>.zero, count: stg)
 				return DSP.Kernel(count: 3, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { Darwin.memset(state.start, 0, stg * MemoryLayout<SIMD3<Float64>>.stride) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -402,6 +430,7 @@ public enum VAR {
 				let state = Autorelease.Memory(repeating: SIMD4<Float64>.zero, count: stg)
 				return DSP.Kernel(count: 4, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { Darwin.memset(state.start, 0, stg * MemoryLayout<SIMD4<Float64>>.stride) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -427,6 +456,7 @@ public enum VAR {
 				let state = Autorelease.Memory(repeating: Float64.zero, count: space)
 				return DSP.Kernel(count: xc, sampleRate: sampleRate, capacity: capacity, workspaceByteCount: totalScratch + childWS) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { Darwin.memset(state.start, 0, space * MemoryLayout<Float64>.stride) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -462,6 +492,17 @@ public enum VAR {
 				x: _weakenStreamBackEdges(x, targeting: ids),
 				y: _weakenStreamBackEdges(y, targeting: ids)
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(x, targeting: ids)
+				|| _streamContainsDirectClassAnchor(y, targeting: ids) {
+				return Filter<AnyStream<Element>, AnyStream<Element>>(
+					x: _weakenChildErased(x, targeting: ids),
+					y: _weakenChildErased(y, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

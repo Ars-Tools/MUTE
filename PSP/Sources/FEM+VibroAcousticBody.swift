@@ -4,6 +4,7 @@
 //         (`FEM.SoundholeAperture` & 100% RT-Safe `FEM.VibroAcousticBody`).
 //
 import Accelerate
+import Acoustica
 import Darwin
 import Foundation
 import simd
@@ -485,46 +486,55 @@ extension FEM {
 			}
 		}
 
-		public var energyJoules: Float64 {
-			var e = 0.0
-			for s in 0..<structuralModeCount {
-				let q = slab[sQOff + s], v = slab[sVOff + s]
-				e = Darwin.fma(0.5, v * v + slab[sWarpSqOff + s] * q * q, e)
-			}
-			for c in 0..<cavityModeCount {
-				let eta = slab[cEtaOff + c], pi = slab[cPiOff + c]
-				e = Darwin.fma(0.5, pi * pi + slab[cWarpSqOff + c] * eta * eta, e)
-			}
-			for h in 0..<apertureCount {
-				let xi = slab[apXiOff + h]
-				e = Darwin.fma(0.5, xi * xi, e)
-			}
-			return e
+		@inline(__always)
+		private var cLayout: PSPVibroAcousticLayout {
+			PSPVibroAcousticLayout(
+				structural_mode_count: structuralModeCount,
+				cavity_mode_count: cavityModeCount,
+				aperture_count: apertureCount,
+				port_count: portCount,
+				structural_zone_count: structuralZoneCount,
+				dt: dt,
+				sample_rate: sampleRate,
+				air_density: airDensity,
+				cavity_compliance: cavityCompliance,
+				slew_coeff: slewCoeff,
+				s_q_off: sQOff,
+				s_v_off: sVOff,
+				s_warp_sq_off: sWarpSqOff,
+				s_inv_d_off: sInvDOff,
+				s_f_scratch_off: sFScratchOff,
+				s_v0_scratch_off: sV0ScratchOff,
+				s_a_scratch_off: sAScratchOff,
+				c_eta_off: cEtaOff,
+				c_pi_off: cPiOff,
+				c_warp_sq_off: cWarpSqOff,
+				ap_xi_off: apXiOff,
+				ap_alpha_cur_off: apAlphaCurOff,
+				ap_alpha_target_off: apAlphaTargetOff,
+				ap_area_off: apAreaOff,
+				ap_neck_off: apNeckOff,
+				ap_flange_off: apFlangeOff,
+				ap_base_nu_off: apBaseNuOff,
+				ap_rad_coeff_off: apRadCoeffOff,
+				ap_res_inert_off: apResInertOff,
+				ap_gamma_scratch_off: apGammaScratchOff,
+				ap_inv_d_scratch_off: apInvDScratchOff,
+				ap_xi0_scratch_off: apXi0ScratchOff,
+				phi_port_off: phiPortOff,
+				zone_area_off: zoneAreaOff,
+				c_mat_off: cMatOff,
+				psi_hole_off: psiHoleOff,
+				s_struct_off: sStructOff,
+				a_cav_scratch_off: aCavScratchOff,
+				r_cav_scratch_off: rCavScratchOff,
+				pi_bar_scratch_off: piBarScratchOff
+			)
 		}
 
-		@inline(__always)
-		private static func solveSPDCholesky(
-			order n: Int, matrix a: UnsafeMutablePointer<Float64>,
-			rhs b: UnsafePointer<Float64>, into x: UnsafeMutablePointer<Float64>
-		) {
-			if n == 1 { x[0] = b[0] / a[0]; return }
-			for i in 0..<n {
-				for j in 0...i {
-					var sum = a[i * n + j]
-					for k in 0..<j { sum = Darwin.fma(-a[i * n + k], a[j * n + k], sum) }
-					a[i * n + j] = (i == j) ? max(1e-18, sum).squareRoot() : (sum / a[j * n + j])
-				}
-			}
-			for i in 0..<n {
-				var sum = b[i]
-				for k in 0..<i { sum = Darwin.fma(-a[i * n + k], x[k], sum) }
-				x[i] = sum / a[i * n + i]
-			}
-			for i in stride(from: n - 1, through: 0, by: -1) {
-				var sum = x[i]
-				for k in (i + 1)..<n { sum = Darwin.fma(-a[k * n + i], x[k], sum) }
-				x[i] = sum / a[i * n + i]
-			}
+		public var energyJoules: Float64 {
+			var layout = cLayout
+			return withUnsafePointer(to: &layout) { psp_vibroacoustic_body_energy(slab, $0) }
 		}
 
 		public func stepSample(
@@ -535,132 +545,18 @@ extension FEM {
 			structuralZoneVolumeAccelerations: UnsafeMutablePointer<Float64>? = nil,
 			apertureVolumeAccelerations: UnsafeMutablePointer<Float64>? = nil
 		) {
-			let Ns = structuralModeCount, Nc = cavityModeCount, H = apertureCount
-			let P = portCount, Z = structuralZoneCount
-			let tau = 0.5 * dt, tau2 = tau * tau, invDt = sampleRate, invRho = 1.0 / airDensity
-
-			let sQ = slab.advanced(by: sQOff), sV = slab.advanced(by: sVOff)
-			let sWSq = slab.advanced(by: sWarpSqOff), sInvD = slab.advanced(by: sInvDOff)
-			let sF = slab.advanced(by: sFScratchOff), sV0 = slab.advanced(by: sV0ScratchOff), sA = slab.advanced(by: sAScratchOff)
-			let cEta = slab.advanced(by: cEtaOff), cPi = slab.advanced(by: cPiOff), cWSq = slab.advanced(by: cWarpSqOff)
-			let apXi = slab.advanced(by: apXiOff), apACur = slab.advanced(by: apAlphaCurOff), apATgt = slab.advanced(by: apAlphaTargetOff)
-			let apArea = slab.advanced(by: apAreaOff), apNeck = slab.advanced(by: apNeckOff), apFlng = slab.advanced(by: apFlangeOff)
-			let apBNu = slab.advanced(by: apBaseNuOff), apRCf = slab.advanced(by: apRadCoeffOff), apResIn = slab.advanced(by: apResInertOff)
-			let apGam = slab.advanced(by: apGammaScratchOff), apInvD = slab.advanced(by: apInvDScratchOff), apXi0 = slab.advanced(by: apXi0ScratchOff)
-			let cMat = slab.advanced(by: cMatOff), psiH = slab.advanced(by: psiHoleOff), sStr = slab.advanced(by: sStructOff)
-			let aCav = slab.advanced(by: aCavScratchOff), rCav = slab.advanced(by: rCavScratchOff), piBar = slab.advanced(by: piBarScratchOff)
-
-			if Ns > 0 {
-				Darwin.memset(sF, 0, Ns * MemoryLayout<Float64>.stride)
-				if let pf = portForces, P > 0 {
-					let phiBase = slab.advanced(by: phiPortOff)
-					for p in 0..<P where pf[p] != 0.0 {
-						let fp = pf[p], row = phiBase.advanced(by: p * Ns)
-						for s in 0..<Ns { sF[s] = Darwin.fma(row[s], fp, sF[s]) }
-					}
-				}
-				for s in 0..<Ns {
-					sV0[s] = Darwin.fma(-tau * sWSq[s], sQ[s], Darwin.fma(tau, sF[s], sV[s])) * sInvD[s]
-				}
-			}
-
-			for h in 0..<H {
-				let tgt = apATgt[h]
-				var cur = apACur[h] + slewCoeff * (tgt - apACur[h])
-				if tgt == 0.0 && cur < 1e-7 { cur = 0.0 }
-				apACur[h] = cur
-				let gam: Float64, nuTot: Float64
-				if cur > 0.0 {
-					let sOpen = apArea[h] * cur, aEff = (sOpen / .pi).squareRoot()
-					let lAnalytical = apNeck[h] + apFlng[h] * aEff
-					let maxIntFlange = min((8.0 / (3.0 * .pi)) * aEff, 0.5 * apFlng[h] * aEff)
-					let lEff = max(1e-12, lAnalytical - min(maxIntFlange, sOpen * apResIn[h]))
-					let invM = (sOpen * invRho) / lEff
-					gam = invM.squareRoot()
-					nuTot = apBNu[h] / max(0.25, cur.squareRoot()) + apRCf[h] * invM + 120.0 * pow(1.0 - cur, 4.0)
-				} else {
-					gam = 0.0; nuTot = 120.0
-				}
-				let invDh = 1.0 / (1.0 + tau * nuTot)
-				apGam[h] = gam; apInvD[h] = invDh
-				let extDrive = (apertureExternalPressures != nil) ? (-tau * gam * apertureExternalPressures![h]) : 0.0
-				apXi0[h] = (apXi[h] + extDrive) * invDh
-			}
-
-			Darwin.memcpy(aCav, sStr, Nc * Nc * MemoryLayout<Float64>.stride)
-			let psi0Uniform = 1.0 / cavityCompliance.squareRoot()
-			for c in 0..<Nc {
-				var rhs = Darwin.fma(-tau * cWSq[c], cEta[c], cPi[c])
-				if c == 0 && internalVolumeVelocity != 0.0 { rhs += tau * psi0Uniform * internalVolumeVelocity }
-				if Ns > 0 {
-					let rowC = cMat.advanced(by: c * Ns)
-					var cvSum = 0.0
-					for s in 0..<Ns { cvSum = Darwin.fma(rowC[s], sV0[s], cvSum) }
-					rhs -= tau * cvSum
-				}
-				rCav[c] = rhs
-			}
-			for h in 0..<H where apGam[h] > 0.0 {
-				let gam = apGam[h], psiRow = psiH.advanced(by: h * Nc)
-				let rankW = tau2 * (gam * gam) * apInvD[h], rhsW = tau * gam * apXi0[h]
-				for r in 0..<Nc {
-					let pr = psiRow[r]
-					rCav[r] -= rhsW * pr
-					for c in 0...r { aCav[r * Nc + c] = Darwin.fma(rankW * pr, psiRow[c], aCav[r * Nc + c]) }
-				}
-			}
-
-			Self.solveSPDCholesky(order: Nc, matrix: aCav, rhs: rCav, into: piBar)
-			for c in 0..<Nc {
-				let pb = piBar[c]
-				cEta[c] = Darwin.fma(dt, pb, cEta[c]); cPi[c] = 2.0 * pb - cPi[c]
-			}
-
-			if Ns > 0 {
-				for s in 0..<Ns {
-					var cDotPi = 0.0
-					for c in 0..<Nc { cDotPi = Darwin.fma(cMat[c * Ns + s], piBar[c], cDotPi) }
-					let vBar = Darwin.fma(tau * sInvD[s], cDotPi, sV0[s])
-					let vPrev = sV[s], vNext = 2.0 * vBar - vPrev
-					sQ[s] = Darwin.fma(dt, vBar, sQ[s]); sV[s] = vNext
-					sV0[s] = vBar; sA[s] = (vNext - vPrev) * invDt
-				}
-				if let outPV = portVelocities, P > 0 {
-					let phiBase = slab.advanced(by: phiPortOff)
-					for p in 0..<P {
-						let row = phiBase.advanced(by: p * Ns)
-						var acc = 0.0
-						for s in 0..<Ns { acc = Darwin.fma(row[s], sV0[s], acc) }
-						outPV[p] = acc
-					}
-				}
-				if let outZA = structuralZoneVolumeAccelerations, Z > 0 {
-					let zBase = slab.advanced(by: zoneAreaOff)
-					for z in 0..<Z {
-						let row = zBase.advanced(by: z * Ns)
-						var acc = 0.0
-						for s in 0..<Ns { acc = Darwin.fma(row[s], sA[s], acc) }
-						outZA[z] = acc
-					}
-				}
-			} else {
-				if let outPV = portVelocities, P > 0 { Darwin.memset(outPV, 0, P * MemoryLayout<Float64>.stride) }
-				if let outZA = structuralZoneVolumeAccelerations, Z > 0 { Darwin.memset(outZA, 0, Z * MemoryLayout<Float64>.stride) }
-			}
-
-			for h in 0..<H {
-				let gam = apGam[h], xiPrev = apXi[h]
-				var pHole = 0.0
-				if gam > 0.0 {
-					let psiRow = psiH.advanced(by: h * Nc)
-					for c in 0..<Nc { pHole = Darwin.fma(psiRow[c], piBar[c], pHole) }
-				}
-				let xiBar = Darwin.fma(tau * gam * apInvD[h], pHole, apXi0[h])
-				let xiNext = 2.0 * xiBar - xiPrev
-				apXi[h] = xiNext
-				if let outApAcc = apertureVolumeAccelerations {
-					outApAcc[h] = gam * (xiNext - xiPrev) * invDt
-				}
+			var layout = cLayout
+			withUnsafePointer(to: &layout) { lPtr in
+				psp_vibroacoustic_body_step_sample(
+					slab,
+					lPtr,
+					portForces,
+					apertureExternalPressures,
+					internalVolumeVelocity,
+					portVelocities,
+					structuralZoneVolumeAccelerations,
+					apertureVolumeAccelerations
+				)
 			}
 		}
 
@@ -673,14 +569,17 @@ extension FEM {
 			frameCount: Int
 		) {
 			guard frameCount > 0 else { return }
-			let P = portCount, Z = structuralZoneCount, H = apertureCount
-			for n in 0..<frameCount {
-				stepSample(
-					portForces: (portForces != nil && P > 0) ? portForces!.advanced(by: n * P) : nil,
-					apertureExternalPressures: (apertureExternalPressures != nil && H > 0) ? apertureExternalPressures!.advanced(by: n * H) : nil,
-					portVelocities: (portVelocities != nil && P > 0) ? portVelocities!.advanced(by: n * P) : nil,
-					structuralZoneVolumeAccelerations: (structuralZoneVolumeAccelerations != nil && Z > 0) ? structuralZoneVolumeAccelerations!.advanced(by: n * Z) : nil,
-					apertureVolumeAccelerations: (apertureVolumeAccelerations != nil && H > 0) ? apertureVolumeAccelerations!.advanced(by: n * H) : nil
+			var layout = cLayout
+			withUnsafePointer(to: &layout) { lPtr in
+				psp_vibroacoustic_body_step_block(
+					slab,
+					lPtr,
+					portForces,
+					apertureExternalPressures,
+					portVelocities,
+					structuralZoneVolumeAccelerations,
+					apertureVolumeAccelerations,
+					frameCount
 				)
 			}
 		}

@@ -394,11 +394,14 @@ extension GA.RayTrace where Space == Geometry3D {
             ?? GA.Echogram(binDuration: options.binDuration, binCount: 0)
     }
 
+    /// Render a 3D Room Impulse Response normalized by default to `.monopoleGreen3D` (`1 / (4π r)²`),
+    /// matching `GA.ImageSource3D` and `GA.FDN.calibrated` with zero `4π` (`10.99 dB`) level jump.
     public func renderImpulseResponse(source: SIMD3<Float64>,
                                       receiver: SIMD3<Float64>,
-                                      sampleRate: Float64 = 48_000.0) -> GA.ImpulseResponse {
+                                      sampleRate: Float64 = 48_000.0,
+                                      normalization: GA.Echogram.EnergyNormalization = .monopoleGreen3D) -> GA.ImpulseResponse {
         traceEchogram(source: source, receiver: receiver)
-            .synthesizeImpulseResponse(sampleRate: sampleRate, seed: options.seed)
+            .synthesizeImpulseResponse(sampleRate: sampleRate, seed: options.seed, normalization: normalization)
     }
 
     private func traceCPU3D(tris: Array<RTTri3D>,

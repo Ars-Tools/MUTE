@@ -463,6 +463,44 @@ struct BufferLazyAndCycleSafetyTests {
 		#expect(weakA == nil)
 		#expect(weakB == nil)
 	}
+
+	@Test("Arbitrary-depth direct Buffer.Lazy / Placeholder back-edge weakening (zero ARC leak) & unbuffered Placeholder cycle detection")
+	func arbitraryDepthBackEdgeWeakeningAndUnbufferedCycleDetection() throws {
+		// 1. Depth-3 direct Buffer.Lazy reference inside nested operators: zero strong retain cycle!
+		weak var weakBuf: Buffer.Lazy<Float64>? = nil
+		do {
+			let imp = DSP.pulse(Float64.self, freqs: 0.01)
+			let buf = Buffer.Lazy<Float64>(count: 1, history: 64 as Samples)
+			weakBuf = buf
+			buf.source = imp + 0.5 * (0.5 * (buf[delay: 8 as Samples] + 0.0 * buf))
+
+			let kernel = try buf(sampleRate: 1_000.0, capacity: 8)
+			let ws = kernel.makeWorkspace()
+			var out = [Float64](repeating: 0, count: 16)
+			out.withUnsafeMutableBufferPointer { p in
+				let b0 = PlanarMutableBuffer<Float64>.strided(base: p.baseAddress!, channelCount: 1, frameCount: 8, stride: 8)
+				let b1 = PlanarMutableBuffer<Float64>.strided(base: p.baseAddress!.advanced(by: 8), channelCount: 1, frameCount: 8, stride: 8)
+				kernel(RenderContext(sampleTime: 0, frameCount: 8, workspace: ws.baseAddress), into: b0)
+				kernel(RenderContext(sampleTime: 8, frameCount: 8, workspace: ws.baseAddress), into: b1)
+			}
+			#expect(abs(out[0] - 1.0) < 1e-12)
+			#expect(abs(out[8] - 0.25) < 1e-12)
+		}
+		#expect(weakBuf == nil)
+
+		// 2. Unbuffered delay-free Placeholder cycle: zero ARC leak AND throws DSPError.unbufferedFeedbackCycle!
+		weak var weakPlaceholder: Placeholder<Float64>? = nil
+		do {
+			let imp = DSP.pulse(Float64.self, freqs: 0.01)
+			let p = Placeholder<Float64>(count: 1)
+			weakPlaceholder = p
+			p.source = imp + 0.5 * p
+			#expect(throws: DSPError.unbufferedFeedbackCycle) {
+				_ = try p(sampleRate: 48_000.0, capacity: 32)
+			}
+		}
+		#expect(weakPlaceholder == nil)
+	}
 }
 
 // MARK: - 5. MUCE.Signal KrMailbox Determinism & Deterministic RAII Unsubscribe

@@ -25,8 +25,10 @@ void universal_filter_destroy(universal_filter_t * __nonnull const object) {
 	__free__(object);
 }
 void universal_filter_reset(universal_filter_t * __nonnull const object) {
-	__clr__(object->x, 1, object->b);
-	__clr__(object->y, 1, object->a);
+	__clr__(object->x, 1, object->b * object->c);
+	__clr__(object->y, 1, object->a * object->c);
+	object->z = 0;
+	object->w = 0;
 }
 void universal_filter_static(universal_filter_t * __nonnull const object,
 							 double const * __nonnull B, intptr_t const ldB,
@@ -107,32 +109,33 @@ void universal_filter_matrix(universal_filter_t * __nonnull const object, // sha
 		vDSP_mmovD(X, n + w, 1, K, ldX, N); // n[w%N] = *x for all channel
 		dgemv_("T",
 			   (intptr_t const[]){w+1}, &K,
-			   (double const[]){1/+*A},
+			   (double const[]){1.0},
 			   n + 0, &N,
 			   B + 0, (intptr_t const[]){-1},
 			   (double const[]){(double const)0},
 			   Y, &ldY);
 		dgemv_("T",
 			   (intptr_t const[]){N-w-1}, &K,
-			   (double const[]){1/+*A},
+			   (double const[]){1.0},
 			   n + w + 1, &N,
 			   B + w + 1, (intptr_t const[]){-1},
 			   (double const[]){(double const)1},
 			   Y, &ldY);
 		dgemv_("T",
 			   (intptr_t const[]){z+0}, &K,
-			   (double const[]){1/-*A},
+			   (double const[]){-1.0},
 			   m + 0, &M,
 			   A + 1, (intptr_t const[]){-1},
 			   (double const[]){(double const)1},
 			   Y, &ldY);
 		dgemv_("T",
 			   (intptr_t const[]){M-z-1}, &K,
-			   (double const[]){1/-*A},
+			   (double const[]){-1.0},
 			   m + z + 1, &M,
 			   A + z + 1, (intptr_t const[]){-1},
 			   (double const[]){(double const)1},
 			   Y, &ldY);
+		vDSP_vsdivD(Y, ldY, A, Y, ldY, (vDSP_Length)K);
 		vDSP_mmovD(Y, m + z, 1, K, ldY, M); // m[z%M] = *y for all channel
 	}
 	object->z = ( object->z + length ) % M;
@@ -149,18 +152,19 @@ void universal_convolution_static(register double const * __nonnull B, intptr_t 
 	for ( register intptr_t t = n ; 0 < t -- ; ++ X, ++ Y ) {
 		dgemv_("T",
 			   (intptr_t const[]){b-0}, &m,
-			   (double const[]){1/+*A},
+			   (double const[]){1.0},
 			   X, &ldX,
 			   B,     (intptr_t const[]){-ldB},
 			   (double const[]){(double const)0},
 			   Y+a-1, &ldY);
 		dgemv_("T",
 			   (intptr_t const[]){a-1}, &m,
-			   (double const[]){1/-*A},
+			   (double const[]){-1.0},
 			   Y, &ldY,
 			   A+ldA, (intptr_t const[]){-ldA},
 			   (double const[]){(double const)1},
 			   Y+a-1, &ldY);
+		vDSP_vsdivD(Y + a - 1, ldY, A, Y + a - 1, ldY, (vDSP_Length)m);
 	}
 }
 void universal_convolution_active(register double const * __nonnull B, intptr_t const ldB,
@@ -172,17 +176,18 @@ void universal_convolution_active(register double const * __nonnull B, intptr_t 
 	for ( register intptr_t t = n ; 0 < t -- ; ++ X, ++ Y, ++ B, ++ A ) {
 		dgemv_("T",
 			   (intptr_t const[]){b-0}, &m,
-			   (double const[]){1/+*A},
+			   (double const[]){1.0},
 			   X, &ldX,
 			   B,     (intptr_t const[]){-ldB},
 			   (double const[]){(double const)0},
 			   Y+a-1, &ldY);
 		dgemv_("T",
 			   (intptr_t const[]){a-1}, &m,
-			   (double const[]){1/-*A},
+			   (double const[]){-1.0},
 			   Y, &ldY,
 			   A+ldA, (intptr_t const[]){-ldA},
 			   (double const[]){(double const)1},
 			   Y+a-1, &ldY);
+		vDSP_vsdivD(Y + a - 1, ldY, A, Y + a - 1, ldY, (vDSP_Length)m);
 	}
 }

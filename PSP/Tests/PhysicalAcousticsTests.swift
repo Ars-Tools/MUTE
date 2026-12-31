@@ -374,7 +374,10 @@ struct PhysicalAcousticsTests {
             baffle_cutoff_rad_s: c0 / (0.40 * 0.36),
             enclosure_closed_weight: 0.0,
             enclosure_cutoff_rad_s: 0.0,
-            enclosure_lp_scale: 0.52
+            enclosure_lp_scale: 0.52,
+            max_near_wavenumber: 0.0,
+            radiation_quad_order: 0,
+            cq_bdf2_oversample: 0
         )
 
         for (firBinsLabel, testFIRLen) in [("257-bin", 512), ("513-bin", 1024)] {
@@ -653,5 +656,95 @@ struct PhysicalAcousticsTests {
         let dtCachedMove = (ContinuousClock.now - tCached0) / benchTrials
         #expect(cache.hits == benchTrials && cache.misses == 1)
         print("OpenScreenCQ 513-bin × 30-panel × 8 zones × 2 mics: fullGMRES=\(dtFullGMRES) -> cachedMicMove=\(dtCachedMove)")
+    }
+
+    @Test("GeneralPlate2D Grid > 64 (68×16) + 2nd-Order Strang Passivity, GA 4π Monopole & LineCount/Sabine Invariance")
+    func generalPlateHighGridStrangPassivityAndGAMonopoleSabineInvariance() throws {
+        // 1. GeneralPlate2D with nx = 68 (> legacy 64 ceiling) & lossless 2nd-order Strang energy conservation:
+        var si = PSPPlateParamsSI()
+        si.width_x_m = 0.90
+        si.length_y_m = 0.36
+        si.center_thickness_m = 0.008
+        si.edge_thickness_m = 0.007
+        si.density_kg_m3 = 420.0
+        si.Ex_Pa = 11.5e9
+        si.Ey_Pa = 0.95e9
+        si.Gxy_Pa = 0.72e9
+        si.poisson_xy = 0.37
+        si.wood_loss_factor = 0.0
+
+        let plate = try #require(FEM.GeneralPlate2D(
+            params: si,
+            nx: 68,
+            ny: 16,
+            pins: [FEM.PlatePin2D(position: SIMD2(0.38, 0.16), direction: SIMD2(1.0, 0.0))],
+            zoneCount: 1,
+            maxModes: 16,
+            maxModalFreqHz: 1_400.0,
+            airDensity: 0.0,
+            sampleRate: 48_000.0
+        ))
+        #expect(plate.modeCount >= 4)
+
+        // Inject 1-sample force impulse, then step 2,000 lossless free steps and verify exact energy conservation:
+        var zOut = [Double](repeating: 0.0, count: 2_000)
+        var impulseForce: Double = 120.0
+        zOut.withUnsafeMutableBufferPointer { zBuf in
+            plate.stepBlock(pinForces: &impulseForce, zoneVolumeAccelerations: zBuf.baseAddress!, frameCount: 1)
+        }
+        let e0 = plate.energyJoules
+        #expect(e0 > 1e-6)
+        let zeroForces = [Double](repeating: 0.0, count: 2_000)
+        zeroForces.withUnsafeBufferPointer { fBuf in
+            zOut.withUnsafeMutableBufferPointer { zBuf in
+                plate.stepBlock(pinForces: fBuf.baseAddress!, zoneVolumeAccelerations: zBuf.baseAddress!, frameCount: 2_000)
+            }
+        }
+        let eFinal = plate.energyJoules
+        #expect(abs(eFinal - e0) / e0 < 1e-12, "Lossless Strang energy drift \(abs(eFinal - e0) / e0) >= 1e-12")
+
+        // 2. GA 3D Free-Field 4π Monopole Green's Function Parity: ImageSource3D vs RayTrace3D (.monopoleGreen3D)
+        let giantBox = Geometry3D.Mesh.box(origin: SIMD3(-40, -40, -40), size: SIMD3(80, 80, 80), maxEdgeLength: 40.0)
+        let anechoicMat = GA.Material(absorption: 0.999999, scattering: 0.0)
+        let srcPos = SIMD3<Double>(0, 0, 0)
+        let recPos = SIMD3<Double>(2.0, 0, 0) // r = 2.0 m -> 1 / (4*pi*r)^2 = 1 / (64 * pi^2)
+        let exactGreenE = 1.0 / ((4.0 * .pi * 2.0) * (4.0 * .pi * 2.0))
+
+        let ism = GA.ImageSource3D(mesh: giantBox, medium: .lossless, options: .init(maxOrder: 0, includeDirect: true)) { _ in anechoicMat }
+        let ismPaths = ism.tracePaths(source: srcPos, receiver: recPos)
+        #expect(ismPaths.count == 1)
+        let ismE = ismPaths[0].bandGains[3] * ismPaths[0].bandGains[3]
+        #expect(abs(ismE - exactGreenE) / exactGreenE < 1e-6)
+
+        let rt = GA.RayTrace3D(
+            mesh: giantBox,
+            medium: .lossless,
+            options: .init(rayCount: 50_000, maxBounces: 0, receiverRadius: 0.30, binDuration: 0.002, maxDuration: 0.04, backend: .metal)
+        ) { _ in anechoicMat }
+        let rtEcho = rt.traceEchogram(source: srcPos, receiver: recPos)
+        let rtGreenIR = rtEcho.synthesizeImpulseResponse(sampleRate: 48_000.0, seed: 7, normalization: .monopoleGreen3D)
+        let rtGreenE = rtGreenIR.samples.reduce(0.0) { $0 + $1 * $1 }
+        #expect(abs(rtGreenE - ismE) / ismE < 0.06, "RayTrace3D monopoleGreen3D energy \(rtGreenE) vs ISM \(ismE)")
+
+        // 3. GA.FDN.calibrated & GA.MIMORoomProcessor diffuse energy invariance across lineCount L in {4, 8, 16}
+        //    AND cathedral MFP clamping compensation:
+        let absSpec = SIMD8<Double>(repeating: 0.22)
+        let fdn4  = GA.FDN.calibrated(volume: 280.0, surfaceArea: 270.0, meanAbsorption: absSpec, lineCount: 4)
+        let fdn8  = GA.FDN.calibrated(volume: 280.0, surfaceArea: 270.0, meanAbsorption: absSpec, lineCount: 8)
+        let fdn16 = GA.FDN.calibrated(volume: 280.0, surfaceArea: 270.0, meanAbsorption: absSpec, lineCount: 16)
+
+        let e4  = fdn4.renderImpulseResponse(duration: 2.5).samples.reduce(0.0) { $0 + $1 * $1 }
+        let e8  = fdn8.renderImpulseResponse(duration: 2.5).samples.reduce(0.0) { $0 + $1 * $1 }
+        let e16 = fdn16.renderImpulseResponse(duration: 2.5).samples.reduce(0.0) { $0 + $1 * $1 }
+        #expect(e8 > 1e-6)
+        #expect(abs(e4 - e8) / e8 < 0.15, "FDN L=4 (\(e4)) vs L=8 (\(e8)) diffuse power diverged!")
+        #expect(abs(e16 - e8) / e8 < 0.15, "FDN L=16 (\(e16)) vs L=8 (\(e8)) diffuse power diverged!")
+
+        // Cathedral (V = 24,000 m^3, S = 5,200 m^2 -> physical MFP = 53.9 ms .. 72 ms clamp) obeys Eyring diffuse energy:
+        let catAbs = SIMD8<Double>(repeating: 0.18)
+        let catFDN = GA.FDN.calibrated(volume: 24_000.0, surfaceArea: 5_200.0, meanAbsorption: catAbs, medium: .lossless, lineCount: 16, mixingTime: 0.0)
+        let catE = catFDN.renderImpulseResponse(duration: 8.0).samples.reduce(0.0) { $0 + $1 * $1 }
+        let exactCatE = (1.0 - 0.18) / (.pi * 5_200.0 * (-log(1.0 - 0.18)))
+        #expect(abs(catE - exactCatE) / exactCatE < 0.20, "Cathedral FDN energy \(catE) vs Eyring \(exactCatE)")
     }
 }

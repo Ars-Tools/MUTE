@@ -116,6 +116,19 @@ extension Filter {
 					crossfadeSamples: crossfadeSamples
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return SignalNode<AnyStream<Element>, Updates>(
+						source: _weakenChildErased(source, targeting: ids),
+						updates: updates,
+						outputCount: outputCount,
+						maxFIRLength: maxFIRLength,
+						crossfadeSamples: crossfadeSamples
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		public struct BoundSingleNode<Source: Stream>: Stream, _GraphRewrite {
@@ -189,6 +202,13 @@ extension Filter {
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(source: _weakenStreamBackEdges(source, targeting: ids), convolver: convolver)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return BoundSingleNode<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), convolver: convolver)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		public struct BoundDualNode<Source: Stream>: Stream, _GraphRewrite {
@@ -261,6 +281,13 @@ extension Filter {
 
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(source: _weakenStreamBackEdges(source, targeting: ids), convolver: convolver)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return BoundDualNode<AnyStream<Element>>(source: _weakenChildErased(source, targeting: ids), convolver: convolver)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

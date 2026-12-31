@@ -11,7 +11,7 @@ import func Accelerate.vecLib.cblas_dcopy
 import func Accelerate.vecLib.vDSP_vspdp
 import func Accelerate.vecLib.vDSP_vflt32D
 import func Accelerate.vecLib.vDSP_vflt16D
-import protocol DSP.Stream
+import DSP
 extension AVAudioPCMBuffer {
 	// target memory should be held while AVAudioPCMBuffer is alive
 	public convenience init?(pcmFormat format: AVAudioFormat, length: Int, target: UnsafeMutablePointer<Float64>, stride: Int, deallocator: Optional<(UnsafeMutablePointer<Float64>) -> Void> = .none) {
@@ -93,11 +93,13 @@ extension AVAudioPCMBuffer {
 			assert(length <= .init(frameLength))
 			for (source, target) in zip(i32, sequence(first: 0, next: period.advanced(by:)).lazy.map(target.advanced(by:))) {
 				vDSP_vflt32D(source, stride, target, 1, .init(length))
+				Float64.Scale(x: UnsafePointer(target), inc: 1, y: 0x1.0p-31, z: target, inc: 1, length: length)
 			}
 		case.pcmFormatInt16:
 			assert(length <= .init(frameLength))
 			for (source, target) in zip(i16, sequence(first: 0, next: period.advanced(by:)).lazy.map(target.advanced(by:))) {
 				vDSP_vflt16D(source, stride, target, 1, .init(length))
+				Float64.Scale(x: UnsafePointer(target), inc: 1, y: 0x1.0p-15, z: target, inc: 1, length: length)
 			}
 		case.otherFormat:
 			assertionFailure()

@@ -7,6 +7,8 @@
 import typealias AudioUnit.AUAudioUnit
 import typealias AudioUnit.AUAudioUnitBusArray
 import typealias AudioUnit.AUInternalRenderBlock
+import typealias AudioUnit.AUParameter
+import typealias AudioUnit.AUParameterAddress
 import typealias AudioUnit.MIDIProtocolID
 import let AudioUnit.kAudio_NoError
 import let AudioUnit.kAudioUnitErr_NoConnection
@@ -38,8 +40,13 @@ open class Universal: AUAudioUnit {
 			_outputBusArray = .init(audioUnit: self, busType: .output, busses: bus.o)
 		}
 	}
+	struct RTParameterSlot {
+		let address: AUParameterAddress
+		let parameter: Unmanaged<AUParameter>
+	}
 	private var _inputBusArray: AUAudioUnitBusArray?
 	private var _outputBusArray: AUAudioUnitBusArray?
+	private var _rtParameterTable: [RTParameterSlot] = []
 	var midi: Array<(i: WSP.Proxy, o: WSP.Proxy)> = .init()
 	let timeSignatureRelay: Relay<SIMD2<Float64>> = .init()
 	let beatRelay: Relay<SIMD2<Float64>> = .init()
@@ -120,6 +127,13 @@ extension Universal {
 		for o in bus.o where o.isEnabled {
 			try o.allocate()
 		}
+		if let tree = parameterTree {
+			_rtParameterTable = tree.allParameters
+				.map { RTParameterSlot(address: $0.address, parameter: .passUnretained($0)) }
+				.sorted { $0.address < $1.address }
+		} else {
+			_rtParameterTable = []
+		}
 		cancellables.cancel()
 		cancellables = .init()
 		for (index, cable) in midi.enumerated() {
@@ -150,6 +164,7 @@ extension Universal {
 	public override func deallocateRenderResources() {
 		cancellables.cancel()
 		cancellables = .init()
+		_rtParameterTable = []
 		for o in bus.o where o.isEnabled {
 			o.deallocate()
 		}
@@ -182,85 +197,111 @@ extension Universal {
 	public override var virtualMIDICableCount: Int { midi.count }
 }
 extension Universal {
+	@inline(__always)
+	private func _lookupRTParameter(address: AUParameterAddress) -> AUParameter? {
+		var lo = 0
+		var hi = _rtParameterTable.count
+		while lo < hi {
+			let mid = (lo + hi) >> 1
+			let entry = _rtParameterTable[mid]
+			if entry.address == address {
+				return entry.parameter.takeUnretainedValue()
+			} else if entry.address < address {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return nil
+	}
+
 	public override var internalRenderBlock: AUInternalRenderBlock {
-        let ts = Atomic<UInt64>(.min)
-		return { [unowned self] in
-			switch $0.pointee {
-			case let flags where flags.isEmpty:
-                if case(true, .init($1.pointee.mSampleTime)) = ts.compareExchange(expected: .init($1.pointee.mSampleTime),
-                                                                                  desired: .init($1.pointee.mSampleTime) + .init($2),
-                                                                                  ordering: .acquiringAndReleasing) {
-					if let musicalContextBlock {
-						var timeSignature = (0.0, 0)
-						var beat = (0.0, 0.0)
-						switch musicalContextBlock(&beat.0, &timeSignature.0, &timeSignature.1, &beat.1, nil, nil) {
-						case true:
-							timeSignatureRelay.send(.init(timeSignature.0, .init(timeSignature.1)))
-							beatRelay.send(unsafeBitCast(beat, to: SIMD2<Float64>.self))
-						case false:
+		let lastSampleTimeBits = Atomic<UInt64>(Float64.nan.bitPattern)
+		return { [unowned self] actionFlags, timestamp, frameCount, outputBusNumber, outputData, realtimeEventListHead, pullInputBlock in
+			let flags = actionFlags.pointee
+			let nonRenderLifecycle = flags.intersection([
+				.offlineUnitRenderAction_Preflight,
+				.offlineUnitRenderAction_Complete,
+				.unitRenderAction_PreRender,
+				.unitRenderAction_PostRenderError
+			])
+			if !nonRenderLifecycle.isEmpty {
+				return kAudio_NoError
+			}
+			let allowedFlags = flags.subtracting([
+				.offlineUnitRenderAction_Render,
+				.unitRenderAction_OutputIsSilence,
+				.unitRenderAction_DoNotCheckRenderArgs
+			])
+			guard allowedFlags.isEmpty else {
+				return kAudioUnitErr_CannotDoInCurrentContext
+			}
+
+			let sampleTime = timestamp.pointee.mSampleTime
+			let curBits = sampleTime.bitPattern
+			if lastSampleTimeBits.exchange(curBits, ordering: .acquiringAndReleasing) != curBits {
+				if let musicalContextBlock {
+					var timeSignature = (0.0, 0)
+					var beat = (0.0, 0.0)
+					switch musicalContextBlock(&beat.0, &timeSignature.0, &timeSignature.1, &beat.1, nil, nil) {
+					case true:
+						timeSignatureRelay.send(.init(timeSignature.0, .init(timeSignature.1)))
+						beatRelay.send(unsafeBitCast(beat, to: SIMD2<Float64>.self))
+					case false:
+						break
+					}
+				}
+				if let event = realtimeEventListHead {
+					for event in sequence(first: event, next: \.next) {
+						switch event.type {
+						case .midiSysEx where audioUnitMIDIProtocol == ._1_0:
+							fallthrough
+						case .MIDI:
+							let ev = event.midiEvent
+							let index = Int(ev.cable)
+							if midi.indices ~= index {
+								midi[index].i.send(payload: ev.payload)
+							}
+						case .midiSysEx where audioUnitMIDIProtocol == ._2_0:
+							fallthrough
+						case .midiEventList:
+							let ev = event.midiEventList
+							let index = Int(ev.cable)
+							if midi.indices ~= index {
+								midi[index].i.send(payload: ev.payload)
+							}
+						case .parameter, .parameterRamp:
+							let addr = event.parameter.pointee.parameterAddress
+							if let param = _lookupRTParameter(address: addr) {
+								param.setValue(
+									event.pointee.parameter.value,
+									originator: .none,
+									atHostTime: timestamp.pointee.mHostTime
+								)
+							}
+						default:
 							break
 						}
 					}
-					if let event = $5 {
-						for event in sequence(first: event, next: \.next) {
-							switch event.type {
-							case.midiSysEx where audioUnitMIDIProtocol == ._1_0:
-								fallthrough
-							case.MIDI:
-								let event = event.midiEvent
-								let index = Int(event.cable)
-								if midi.indices ~= index {
-									midi[index].i.send(payload: event.payload)
-								}
-							case.midiSysEx where audioUnitMIDIProtocol == ._2_0:
-								fallthrough
-							case.midiEventList:
-								let event = event.midiEventList
-								let index = Int(event.cable)
-								if midi.indices ~= index {
-									midi[index].i.send(payload: event.payload)
-								}
-							case.parameter,.parameterRamp:
-								if let parameterTree, let parameter = parameterTree.parameter(withAddress: event.parameter.pointee.parameterAddress) {
-									parameter.setValue(event.pointee.parameter.value,
-													   originator: .none,
-													   atHostTime: $1.pointee.mHostTime)
-								}
-							default:
-								os_log(.info, "%@ has not been handled", String(reflecting: event.type), String(describing: event.pointee))
-							}
-						}
-					}
-					if let block = $6 {
-						for i in bus.i where i.isEnabled {
-							switch i.fetch(flags: $0, stamp: $1, count: $2, block: block) {
-							case kAudio_NoError:
-								continue
-							case let e:
-								return e
-							}
+				}
+				if let block = pullInputBlock {
+					for i in bus.i where i.isEnabled {
+						switch i.fetch(flags: actionFlags, stamp: timestamp, count: frameCount, block: block) {
+						case kAudio_NoError:
+							continue
+						case let e:
+							return e
 						}
 					}
 				}
-				return if bus.o.isEmpty {
-					0
-				} else if bus.o.indices ~= $3, bus.o[$3].isEnabled {
-					bus.o[$3](at: $1.pointee.mSampleTime, to: $2, of: $4)
-				} else {
-					kAudioUnitErr_NoConnection
-				}
-			case let flags where !flags.intersection([
-				.offlineUnitRenderAction_Preflight,
-				.offlineUnitRenderAction_Render,
-				.offlineUnitRenderAction_Complete,
-				.unitRenderAction_OutputIsSilence,
-				.unitRenderAction_PreRender,
-				.unitRenderAction_PostRenderError,
-				.unitRenderAction_DoNotCheckRenderArgs
-			]).isEmpty:
-				return kAudio_NoError
-			default:
-				return kAudioUnitErr_CannotDoInCurrentContext
+			}
+
+			return if bus.o.isEmpty {
+				0
+			} else if bus.o.indices ~= outputBusNumber, bus.o[outputBusNumber].isEnabled {
+				bus.o[outputBusNumber](at: sampleTime, to: frameCount, of: outputData)
+			} else {
+				kAudioUnitErr_NoConnection
 			}
 		}
 	}

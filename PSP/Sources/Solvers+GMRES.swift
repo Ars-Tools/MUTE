@@ -17,13 +17,68 @@ extension Solver {
         @usableFromInline let count: Int
         @usableFromInline let multiply: @Sendable (Bool, CBLAS_TRANSPOSE, DenseMatrix_Complex_Double, DenseMatrix_Complex_Double) -> Void
     }
+
     @usableFromInline
-    struct SparseGMRES {
-        @usableFromInline let method: SparseIterativeMethod
+    final class SparseGMRESPreconditionerHolder: @unchecked Sendable {
+        @usableFromInline let colStartMem: Autorelease.Memory
+        @usableFromInline let rowIndexMem: Autorelease.Memory
+        @usableFromInline let valMem: Autorelease.Memory
         @usableFromInline let preconditioner: SparseOpaquePreconditioner_Complex_Double
+
+        @usableFromInline
+        init(rowCount: Int, colStart: [Int], rowIndex: [Int32], valArray: [Complex128]) {
+            let csMem = Autorelease.Memory(repeating: 0 as Int, count: max(1, colStart.count))
+            let riMem = Autorelease.Memory(repeating: 0 as Int32, count: max(1, rowIndex.count))
+            let vlMem = Autorelease.Memory(repeating: Complex128.zero, count: max(1, valArray.count))
+            let csPtr = csMem.assumingMemoryBound(to: Int.self)
+            let riPtr = riMem.assumingMemoryBound(to: Int32.self)
+            for (i, v) in colStart.enumerated() { csPtr[i] = v }
+            for (i, v) in rowIndex.enumerated() { riPtr[i] = v }
+            if !valArray.isEmpty {
+                valArray.withUnsafeBytes { raw in
+                    _ = Darwin.memcpy(vlMem.start, raw.baseAddress!, raw.count)
+                }
+            }
+            self.colStartMem = csMem
+            self.rowIndexMem = riMem
+            self.valMem = vlMem
+            let mat = SparseMatrix_Complex_Double(
+                structure: SparseMatrixStructureComplex(
+                    rowCount: Int32(rowCount),
+                    columnCount: Int32(rowCount),
+                    columnStarts: csPtr,
+                    rowIndices: riPtr,
+                    attributes: SparseAttributesComplex_t(),
+                    blockSize: 1
+                ),
+                data: OpaquePointer(vlMem.start)
+            )
+            self.preconditioner = SparseCreatePreconditioner(SparsePreconditionerDiagScaling, mat)
+        }
+
+        deinit {
+            SparseCleanup(preconditioner)
+        }
+    }
+
+    @usableFromInline
+    struct SparseGMRES: Sendable {
+        @usableFromInline let method: SparseIterativeMethod
+        @usableFromInline let holder: SparseGMRESPreconditionerHolder
+        @usableFromInline var preconditioner: SparseOpaquePreconditioner_Complex_Double { holder.preconditioner }
         @usableFromInline let colStart: Array<Int>
         @usableFromInline let rowIndex: Array<Int32>
         @usableFromInline let valArray: Array<Complex128>
+    }
+}
+
+@usableFromInline
+@inline(__always)
+func _cblasToBLASOp(_ t: CBLAS_TRANSPOSE) -> op_t {
+    switch t {
+    case CblasTrans: return .T
+    case CblasConjTrans: return .H
+    default: return .N
     }
 }
 extension Solver.GMRES {
@@ -50,42 +105,26 @@ extension Solver.GMRES {
         }
         method = SparseGMRES()
         self.count = count
-        multiply = {
-            switch $2.transpose {
+        self.multiply = { accumulate, transA, X, Y in
+            let opA = _cblasToBLASOp(transA)
+            let opB = _cblasToBLASOp(X.transpose)
+            switch Y.transpose {
             case CblasNoTrans:
-                let opA = switch $1 {
-                case CblasNoTrans:
-                        .N
-                case CblasTrans:
-                        .T
-                case CblasConjTrans:
-                        .H
-                default:
-                    fatalError()
-                } as op_t
-                let opB = switch $2.transpose {
-                case CblasNoTrans:
-                        .N
-                case CblasTrans:
-                        .T
-                case CblasConjTrans:
-                        .H
-                default:
-                    fatalError()
-                } as op_t
-                precondition($2.transpose == CblasNoTrans)
-                mm(m: count, n: .init($2.columnCount), k: count,
+                mm(m: count, n: Int(Y.columnCount), k: count,
                    α: 1,
                    A: memory.start.assumingMemoryBound(to: Complex128.self), ld: stride, op: opA,
-                   B: .init($2.data), ld: .init($2.columnStride), op: opB,
-                   β: $0 ? 1 : 0,
-                   C: .init($3.data), ld: .init($3.columnStride))
-            case CblasTrans:
-                fatalError()
-            case CblasConjTrans:
-                fatalError()
+                   B: .init(X.data), ld: Int(X.columnStride), op: opB,
+                   β: accumulate ? 1 : 0,
+                   C: .init(Y.data), ld: Int(Y.columnStride))
             default:
-                fatalError()
+                let opAT: op_t = (opA == .N) ? .T : .N
+                let opBT: op_t = (opB == .N) ? .T : .N
+                mm(m: Int(Y.columnCount), n: count, k: count,
+                   α: 1,
+                   A: .init(X.data), ld: Int(X.columnStride), op: opBT,
+                   B: memory.start.assumingMemoryBound(to: Complex128.self), ld: stride, op: opAT,
+                   β: accumulate ? 1 : 0,
+                   C: .init(Y.data), ld: Int(Y.columnStride))
             }
         }
     }
@@ -93,7 +132,7 @@ extension Solver.GMRES {
 extension Solver.GMRES {
     //(Bool, CBLAS_TRANSPOSE, DenseMatrix_Complex_Double, DenseMatrix_Complex_Double) -> Void
     @inlinable
-    init(count size: Int, subspace krylov: @escaping (CBLAS_TRANSPOSE, CBLAS_TRANSPOSE,
+    init(count size: Int, subspace krylov: @escaping @Sendable (CBLAS_TRANSPOSE, CBLAS_TRANSPOSE,
                                                       Int,
                                                       Complex128,
                                                       UnsafePointer<Complex128>, Int,
@@ -101,76 +140,48 @@ extension Solver.GMRES {
                                                       UnsafeMutablePointer<Complex128>, Int) -> Void) {
         method = SparseGMRES()
         count = size
-        multiply = { [count] in
-            let α = 1.0 as Complex128
-            let β = ( $0 ? 1.0 : 0.0 ) as Complex128
-            _ = $3
-            fatalError()
+        self.multiply = { accumulate, transA, X, Y in
+            let α: Complex128 = 1.0
+            let β: Complex128 = accumulate ? 1.0 : 0.0
+            let nrhs = Int(Y.transpose == CblasNoTrans ? Y.columnCount : Y.rowCount)
+            krylov(
+                transA,
+                X.transpose,
+                nrhs,
+                α,
+                .init(X.data), Int(X.columnStride),
+                β,
+                .init(Y.data), Int(Y.columnStride)
+            )
         }
     }
     @inlinable // Col-Major
     init(count size: Int, matrix dense: Array<Complex128>, ld: Optional<Int> = .none) {
         method = SparseGMRES()
         count = size
-        multiply = { [count, dense, ld] in
-            let α = 1.0 as Complex128
-            let β = switch $0 {
-            case true:
-                1.0
-            case false:
-                0.0
-            } as Complex128
+        self.multiply = { [count, dense, ld] accumulate, transA, X, Y in
+            let α: Complex128 = 1.0
+            let β: Complex128 = accumulate ? 1.0 : 0.0
             let ldA = ld ?? count
-            switch $3.transpose {
+            let opA = _cblasToBLASOp(transA)
+            let opB = _cblasToBLASOp(X.transpose)
+            switch Y.transpose {
             case CblasNoTrans:
-                let opA = switch $1 {
-                case CblasNoTrans:
-                        .N
-                case CblasTrans:
-                        .T
-                default:
-                    fatalError()
-                } as op_t
-                let opB = switch $3.transpose {
-                case CblasNoTrans:
-                        .N
-                case CblasTrans:
-                        .T
-                default:
-                    fatalError()
-                } as op_t
-                gemm(count, .init($3.columnCount), count,
+                gemm(count, Int(Y.columnCount), count,
                      α.rawValue,
                      dense.withUnsafeBufferPointer(\.baseAddress).flatMap { $0.pointer(to: \.rawValue) }.unsafelyUnwrapped, ldA, opA,
-                     .init($2.data), .init($2.columnStride), opB,
+                     .init(X.data), Int(X.columnStride), opB,
                      β.rawValue,
-                     .init($3.data), .init($3.columnStride))
-            case CblasTrans:
-                let opA = switch $1 {
-                case CblasNoTrans:
-                        .T
-                case CblasTrans:
-                        .N
-                default:
-                    fatalError()
-                } as op_t
-                let opB = switch $3.transpose {
-                case CblasNoTrans:
-                        .T
-                case CblasTrans:
-                        .N
-                default:
-                    fatalError()
-                } as op_t
-                
-                gemm(count, .init($3.rowCount), count,
-                     α.rawValue,
-                     .init($2.data), .init($2.columnStride), opB,
-                     dense.withUnsafeBufferPointer(\.baseAddress).flatMap { $0.pointer(to: \.rawValue) }.unsafelyUnwrapped, ldA, opA,
-                     β.rawValue,
-                     .init($3.data), .init($3.columnStride))
+                     .init(Y.data), Int(Y.columnStride))
             default:
-                assertionFailure()
+                let opAT: op_t = (opA == .N) ? .T : .N
+                let opBT: op_t = (opB == .N) ? .T : .N
+                gemm(Int(Y.rowCount), count, count,
+                     α.rawValue,
+                     .init(X.data), Int(X.columnStride), opBT,
+                     dense.withUnsafeBufferPointer(\.baseAddress).flatMap { $0.pointer(to: \.rawValue) }.unsafelyUnwrapped, ldA, opAT,
+                     β.rawValue,
+                     .init(Y.data), Int(Y.columnStride))
             }
         }
     }
@@ -187,7 +198,7 @@ extension Solver.GMRES {
         }
         method = SparseGMRES()
         count = lil.count
-        multiply = { [colStart, rowIndex, valArray, count] in
+        self.multiply = { [colStart, rowIndex, valArray, count] in
             let attributes = switch $1 {
             case CblasNoTrans:
                     .init(transpose: false, triangle: .init(0), kind: SparseOrdinary, conjugate_transpose: false, _reserved: 0, _allocatedBySparse: false)
@@ -312,14 +323,12 @@ extension Solver.SparseGMRES {
         }
         precondition(count + 1 == colStart.count)
         method = SparseGMRES()
-        preconditioner = SparseCreatePreconditioner(SparsePreconditionerDiagScaling,
-                                                    .init(structure: .init(rowCount: .init(count),
-                                                                           columnCount: .init(count),
-                                                                           columnStarts: .init(mutating: colStart),
-                                                                           rowIndices: .init(mutating: rowIndex),
-                                                                           attributes: .init(),
-                                                                           blockSize: 1),
-                                                          data: .init(valArray)))
+        holder = Solver.SparseGMRESPreconditionerHolder(
+            rowCount: count,
+            colStart: colStart,
+            rowIndex: rowIndex,
+            valArray: valArray
+        )
     }
     @inlinable
     init(count: Int, system: Dictionary<SIMD2<Int>, Complex128>) {

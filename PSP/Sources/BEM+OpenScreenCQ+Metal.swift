@@ -29,9 +29,13 @@ private struct OpenScreenCQHeaderGPU {
 
 private struct OpenScreenCQBinGPU {
     var k_re: Float32
+    var k_im_neg: Float32
     var k_over_2pi_hi: Float32
     var k_over_2pi_lo: Float32
     var active: UInt32
+    var _pad0: UInt32 = 0
+    var _pad1: UInt32 = 0
+    var _pad2: UInt32 = 0
 }
 
 private final class Metal4OpenScreenCQPipelineCache: Sendable {
@@ -447,9 +451,10 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         guard totalElems > 0 else { return [] }
 
         let kRealPtr = psp_open_screen_cq_plan_active_k_real(plan)
+        let kImagPtr = psp_open_screen_cq_plan_active_k_imag_neg(plan)
         var allMu = Array<DSPDoubleComplex>(repeating: DSPDoubleComplex(real: 0, imag: 0), count: totalElems)
 
-        let rtol = min(gmresConfig.rtol, 1e-6)
+        let rtol = min(gmresConfig.rtol, 1e-8)
         let restart = Int32(min(max(16, gmresConfig.restart), nPan))
         let maxIter = Int32(max(nPan, gmresConfig.maxIterations))
 
@@ -539,10 +544,17 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
             )
             for bLoc in 0..<batchBins {
                 let kr = kRealPtr[offset + bLoc]
+                let ki = kImagPtr[offset + bLoc]
                 let k2pi = kr / twoPi
                 let hi = Float32(k2pi)
                 let lo = Float32(k2pi - Float64(hi))
-                binsPtr[bLoc] = OpenScreenCQBinGPU(k_re: Float32(kr), k_over_2pi_hi: hi, k_over_2pi_lo: lo, active: 1)
+                binsPtr[bLoc] = OpenScreenCQBinGPU(
+                    k_re: Float32(kr),
+                    k_im_neg: Float32(ki),
+                    k_over_2pi_hi: hi,
+                    k_over_2pi_lo: lo,
+                    active: 1
+                )
             }
 
             sl.allocator.reset()
@@ -682,6 +694,7 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
         guard totalElems > 0 else { return [] }
 
         let kRealPtr = psp_open_screen_cq_plan_active_k_real(plan)
+        let kImagPtr = psp_open_screen_cq_plan_active_k_imag_neg(plan)
         var allMu = Array<DSPDoubleComplex>(repeating: DSPDoubleComplex(real: 0, imag: 0), count: totalElems)
 
         var batchCfg = gmresConfig
@@ -763,18 +776,22 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                     break
                 }
             }
-            if !needsFallback {
-                let aIdx = offset + batchBins - 1
-                let binBase = aIdx * nSrc * nPan
-                let relRes = allMu.withUnsafeBufferPointer { muBuf in
-                    psp_open_screen_cq_plan_verify_bin_residual(plan, Int32(aIdx), muBuf.baseAddress!.advanced(by: binBase))
-                }
-                if !(relRes.isFinite && relRes <= 5e-4) {
-                    needsFallback = true
-                }
-            }
             if needsFallback {
                 runCPUFallback(offset: offset, batchBins: batchBins)
+                return
+            }
+
+            nonisolated(unsafe) let planRaw = plan
+            allMu.withUnsafeMutableBufferPointer { muBuf in
+                nonisolated(unsafe) let muBase = muBuf.baseAddress.unsafelyUnwrapped
+                DispatchQueue.concurrentPerform(iterations: batchBins) { bLoc in
+                    let aIdx = offset + bLoc
+                    let binPtr = muBase.advanced(by: aIdx * nSrc * nPan)
+                    let relRes = psp_open_screen_cq_plan_verify_bin_residual(planRaw, Int32(aIdx), binPtr)
+                    if !(relRes.isFinite && relRes <= 5e-4) {
+                        _ = psp_open_screen_cq_plan_solve_bin_cpu(planRaw, Int32(aIdx), binPtr)
+                    }
+                }
             }
         }
 
@@ -908,10 +925,17 @@ internal final class MetalOpenScreenCQEngine: @unchecked Sendable {
                     )
                     for bLoc in 0..<batchBins {
                         let kr = kRealPtr[offset + bLoc]
+                        let ki = kImagPtr[offset + bLoc]
                         let k2pi = kr / twoPi
                         let hi = Float32(k2pi)
                         let lo = Float32(k2pi - Float64(hi))
-                        binsPtr[bLoc] = OpenScreenCQBinGPU(k_re: Float32(kr), k_over_2pi_hi: hi, k_over_2pi_lo: lo, active: 1)
+                        binsPtr[bLoc] = OpenScreenCQBinGPU(
+                            k_re: Float32(kr),
+                            k_im_neg: Float32(ki),
+                            k_over_2pi_hi: hi,
+                            k_over_2pi_lo: lo,
+                            active: 1
+                        )
                     }
                 }
 

@@ -13,6 +13,7 @@ public enum DSPError: Swift.Error, Equatable, Sendable {
 	case invalidSampleRate(Float64)
 	case invalidCapacity(Int)
 	case unboundSource
+	case unbufferedFeedbackCycle
 	case allocationFailed(String)
 	case invalidConfiguration(String)
 }

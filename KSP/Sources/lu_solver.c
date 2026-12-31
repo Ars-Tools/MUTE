@@ -17,7 +17,7 @@ lu_solver_t const * __nullable const lu_solver_create(intptr_t const m, intptr_t
     dense((__complex double*__nonnull const)object->matrix, object->m);
     intptr_t info = 0;
     zgetrf_(&object->m, &object->n,
-            (__complex double*__nonnull)object->matrix, &object->n,
+            (__complex double*__nonnull)object->matrix, &object->m,
             (intptr_t*__nonnull)object->ipivot,
             &info);
     switch ( info ) {
@@ -71,7 +71,7 @@ void lu_solver_multiply(lu_solver_t const * __nonnull const object,
                    &k,
                    object->matrix, &object->m,
                    y, _ + 1);
-            ztrmv_("L", "N", "N",
+            ztrmv_("L", "N", "U",
                    &k,
                    object->matrix, &object->m,
                    y, _ + 1);

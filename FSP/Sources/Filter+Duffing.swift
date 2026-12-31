@@ -112,6 +112,13 @@ extension DSP.Filter {
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(source: _weakenStreamBackEdges(source, targeting: ids), design: design, signal: signal)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Kr<AnyStream<Element>, Sig, Biquad>(source: _weakenChildErased(source, targeting: ids), design: design, signal: signal)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 	}
 }

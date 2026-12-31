@@ -420,9 +420,13 @@ struct OpenScreenCQHeaderGPU {
 
 struct OpenScreenCQBinGPU {
     float k_re;
+    float k_im_neg;
     float k_over_2pi_hi;
     float k_over_2pi_lo;
     uint  active;
+    uint  _pad0;
+    uint  _pad1;
+    uint  _pad2;
 };
 
 struct OpenScreenPairMetaGPU {
@@ -730,7 +734,7 @@ kernel void bem_open_screen_cq_batch_assemble(
     const float2 inc = sourceInc[z * N + col];
 
     const float k_re     = binItem.k_re;
-    const float k_im_neg = hdr.k_im_neg;
+    const float k_im_neg = binItem.k_im_neg;
     const float kc2_re   = fma(k_re, k_re, -(k_im_neg * k_im_neg));
     const float kc2_im   = -2.0f * k_re * k_im_neg;
 
@@ -781,7 +785,7 @@ kernel void bem_open_screen_cq_batch_matvec(
     }
 
     const float k_re       = binItem.k_re;
-    const float k_im_neg   = hdr.k_im_neg;
+    const float k_im_neg   = binItem.k_im_neg;
     const float neg_ln_tol = hdr.neg_ln_tol;
     const float eps_tol    = hdr.eps_tol;
     const float k2pi_hi    = binItem.k_over_2pi_hi;

@@ -111,6 +111,21 @@ public enum Pair {
 				extract: extract
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(a, targeting: ids)
+				|| _streamContainsDirectClassAnchor(b, targeting: ids) {
+				return Kr<AnyStream<Element>, AnyStream<Element>, WeightSig>(
+					a: _weakenChildErased(a, targeting: ids),
+					b: _weakenChildErased(b, targeting: ids),
+					ratio: ratio,
+					ratioCount: ratioCount,
+					mode: mode,
+					extract: extract
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	public struct Ar<A: Stream, B: Stream, R: Stream>: Stream, _GraphRewrite
@@ -200,6 +215,20 @@ public enum Pair {
 				ratio: _weakenStreamBackEdges(ratio, targeting: ids),
 				mode: mode
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(a, targeting: ids)
+				|| _streamContainsDirectClassAnchor(b, targeting: ids)
+				|| _streamContainsDirectClassAnchor(ratio, targeting: ids) {
+				return Ar<AnyStream<Element>, AnyStream<Element>, AnyStream<Element>>(
+					a: _weakenChildErased(a, targeting: ids),
+					b: _weakenChildErased(b, targeting: ids),
+					ratio: _weakenChildErased(ratio, targeting: ids),
+					mode: mode
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

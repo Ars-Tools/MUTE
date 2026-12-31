@@ -4,6 +4,7 @@
 //
 
 import Auxiliary
+import Darwin
 import Foundation
 import Synchronization
 
@@ -18,6 +19,7 @@ public final class Placeholder<Element: DSPScalar>: Stream, _GraphAnchorNode, _G
 	private struct State {
 		var source: (any Stream<Element>)?
 		var gate: UpdateGate
+		var compilingEpochByThread: [UInt: Int] = [:]
 	}
 	private let stateLock: Mutex<State>
 
@@ -151,6 +153,25 @@ public final class Placeholder<Element: DSPScalar>: Stream, _GraphAnchorNode, _G
 	public func callAsFunction(sampleRate: Float64, capacity: Int) throws -> Kernel<Element> {
 		try validateStreamSetup(sampleRate: sampleRate, capacity: capacity)
 		guard count > 0 else { throw DSPError.invalidChannelCount(count) }
+		let tid = UInt(bitPattern: Darwin.pthread_self())
+		let curEpoch = _currentBufferCompileEpoch(for: tid)
+		let prevEpoch: Int? = try stateLock.withLock { st in
+			if let existing = st.compilingEpochByThread[tid], existing == curEpoch {
+				throw DSPError.unbufferedFeedbackCycle
+			}
+			let old = st.compilingEpochByThread[tid]
+			st.compilingEpochByThread[tid] = curEpoch
+			return old
+		}
+		defer {
+			stateLock.withLock { st in
+				if let prevEpoch {
+					st.compilingEpochByThread[tid] = prevEpoch
+				} else {
+					st.compilingEpochByThread.removeValue(forKey: tid)
+				}
+			}
+		}
 		if let src = stateLock.withLock({ $0.source }) {
 			let k = try src(sampleRate: sampleRate, capacity: capacity)
 			let outCount = try strictBroadcast(lhs: count, rhs: k.count)

@@ -121,7 +121,8 @@ void ctf_rls_update(ctf_t * __nonnull const object,
         
         // Insert this frame, then gather [input][newest ... oldest].
         {
-            intptr_t const tail = slot % c + 1;
+            intptr_t const modSlot = ((slot % c) + c) % c;
+            intptr_t const tail = modSlot + 1;
             intptr_t const head = c - tail;
             __complex double * const history =
                 object->history + bin * i * c;

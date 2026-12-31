@@ -365,6 +365,8 @@ extension Buffer {
 				return (ev, isCycleBackEdge)
 
 			case .create(let src, let gate, let ringPeriod):
+				let tid = UInt(bitPattern: Darwin.pthread_self())
+				_advanceBufferCompileEpoch(for: tid)
 				let ev = try SharedLazyEvaluator<Element>(
 					count: count,
 					sampleRate: sampleRate,

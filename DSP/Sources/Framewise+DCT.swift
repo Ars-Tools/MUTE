@@ -201,6 +201,23 @@ extension Framewise {
 					value: value
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Ne<AnyStream<Element>>(
+						source: _weakenChildErased(source, targeting: ids),
+						window: window,
+						stride: stride,
+						margin: margin,
+						forward: forward,
+						inverse: inverse,
+						count: count,
+						scale: scale,
+						value: value
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 	}
 }

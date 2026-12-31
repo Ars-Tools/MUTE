@@ -14,6 +14,7 @@ gso_t * __nonnull const gso_create(intptr_t const count) {
 	*(double**const)&object->U = (double*const)(p + sizeof(gso_t const) + 1 * count * count * sizeof(double const));
 	*(double**const)&object->A = (double*const)(p + sizeof(gso_t const) + 2 * count * count * sizeof(double const));
 	*(double**const)&object->S = (double*const)(p + sizeof(gso_t const) + 3 * count * count * sizeof(double const));
+	object->lambda = 1.0;
 	gso_reset(object, 1);
 	return object;
 }

@@ -14,6 +14,7 @@ tfo_t * __nonnull const tfo_create(intptr_t const order) {
 	*(double**__nonnull const)&object->A = (double*__nonnull const)(p + sizeof(tfo_t const) + 1 * order * sizeof(double const));
 	*(double**__nonnull const)&object->K = (double*__nonnull const)(p + sizeof(tfo_t const) + 2 * order * sizeof(double const));
 	*(double**__nonnull const)&object->G = (double*__nonnull const)(p + sizeof(tfo_t const) + 3 * order * sizeof(double const));
+	object->lambda = 1.0;
 	tfo_reset(object);
 	return object;
 }
@@ -174,10 +175,11 @@ static double tfo_rls_reference(double const * __nonnull x,
     static intptr_t const inc = 1;
     static double const zero = 0, one = 1, minus = -1;
     intptr_t const n = p + 1;
-    double * __nonnull const P = alloca((intptr_t)(n * n) * sizeof(double));
-    double * __nonnull const u = alloca((intptr_t)n * sizeof(double));
-    double * __nonnull const k = alloca((intptr_t)n * sizeof(double));
-    double * __nonnull const q = alloca((intptr_t)n * sizeof(double));
+    double * __nonnull const mem = __malloc__((size_t)(n * n + 3 * n) * sizeof(double));
+    double * __nonnull const P = mem;
+    double * __nonnull const u = P + n * n;
+    double * __nonnull const k = u + n;
+    double * __nonnull const q = k + n;
     double e = 0;
 
     __clr__(w, 1, n);
@@ -217,6 +219,7 @@ static double tfo_rls_reference(double const * __nonnull x,
                 &info);
         assert(!info);
     }
+    __free__(mem);
     return e;
 }
 double tfo_ref(double const * __nonnull x, double const * __nonnull y, double * __nonnull w, intptr_t T, intptr_t p, double lambda) {

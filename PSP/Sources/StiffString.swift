@@ -188,9 +188,23 @@ public final class StiffStringVoice: @unchecked Sendable {
     }
 
     public func stepBlock(into outBridgeForces: UnsafeMutableBufferPointer<Double>) {
-        for i in 0..<outBridgeForces.count {
-            outBridgeForces[i] = stepSample()
-        }
+        guard let dst = outBridgeForces.baseAddress, outBridgeForces.count > 0 else { return }
+        let cpl = unisonCount > 1 ? (0.42 / Double(unisonCount)) : 0.0
+        psp_stiff_string_step_voice_block(
+            stringsPtr,
+            Int32(unisonCount),
+            &hammerPosMeters,
+            &hammerVelMetersPerSec,
+            &isHammerActive,
+            hammerParams.mass_kg,
+            hammerK,
+            hammerP,
+            hammerParams.hysteresis_s_m,
+            cpl,
+            dt,
+            dst,
+            outBridgeForces.count
+        )
     }
 
     public func sampleWave(stringIndex: Int = 0, pointCount: Int = 64) -> [Float] {

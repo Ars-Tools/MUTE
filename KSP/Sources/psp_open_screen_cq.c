@@ -60,7 +60,7 @@ int32_t psp_open_screen_cq_recommended_fir_length(double sample_rate_hz) {
 void psp_open_screen_cq_plan_destroy(PSPOpenScreenCQPlan *p) {
     if (!p) return;
     free(p->patches); free(p->sources); free(p->receivers);
-    free(p->active_bins); free(p->active_k_real); free(p->active_aa_win);
+    free(p->active_bins); free(p->active_k_real); free(p->active_k_imag_neg); free(p->active_aa_win);
     free(p->R_pz); free(p->exp_pos_ki_pz); free(p->exp_neg_ki_pz);
     free(p->g_inc_x); free(p->g_inc_y);
     free(p->dR_rim); free(p->R_dir_zm); free(p->p_free_amp_zm);
@@ -115,14 +115,26 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
 
     double const c0   = (isfinite(cfg->speed_of_sound_m_s) && cfg->speed_of_sound_m_s > 0.0) ? cfg->speed_of_sound_m_s : 343.0;
     double const rho0 = (isfinite(cfg->air_density_kg_m3) && cfg->air_density_kg_m3 > 0.0) ? cfg->air_density_kg_m3 : 1.204;
-    double const t_fft = (double)fir_len / fs;
-    double const sigma_lap = (isfinite(cfg->laplace_damping_s_inv) && cfg->laplace_damping_s_inv > 0.0)
-        ? cfg->laplace_damping_s_inv
-        : (1.5 / t_fft);
-    double const k_imag_neg = sigma_lap / c0;
     double const quad_tol = (isfinite(quadrature_tolerance) && quadrature_tolerance > 0.0)
         ? oscq_clampd(quadrature_tolerance, 1.0e-12, 1.0e-1)
         : PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL;
+    double const t_fft = (double)fir_len / fs;
+    // Lubich CQ contour radius `rho = eps_cq^{1 / (2 * N_FFT)}`:
+    // balances wrap-around suppression `O(rho^{N_FFT}) = sqrt(eps_cq)` against IFFT unweighting `O(eps_eval * rho^{-N_FFT})`,
+    // reaching `rho^{N_FFT} = 1e-7` (-140 dB) when `quad_tol = 1e-14`.
+    double const eps_cq = oscq_clampd(quad_tol, 1.0e-15, 1.0e-2);
+    double const sigma_lap = (isfinite(cfg->laplace_damping_s_inv) && cfg->laplace_damping_s_inv > 0.0)
+        ? cfg->laplace_damping_s_inv
+        : (-0.5 * log(eps_cq) / t_fft);
+    double const cq_rho = exp(-sigma_lap / fs);
+    int32_t const bdf2_K = (cfg->cq_bdf2_oversample >= 1)
+        ? ((cfg->cq_bdf2_oversample > 64) ? 64 : cfg->cq_bdf2_oversample)
+        : 32;
+    double const rho_sub = pow(cq_rho, 1.0 / (double)bdf2_K);
+    double const fs_sub  = fs * (double)bdf2_K;
+    // Genuine Lubich BDF2 operational symbol `s(zeta) = fs_sub * (1.5 - 2*zeta + 0.5*zeta^2)` at DC (`m = 0`)
+    double const sigma_base = fs_sub * (0.5 * (1.0 - rho_sub) * (3.0 - rho_sub));
+    double const k_imag_neg = sigma_base / c0;
 
     PSPOpenScreenCQPlan *p = (PSPOpenScreenCQPlan *)calloc(1, sizeof(PSPOpenScreenCQPlan));
     if (!p) return NULL;
@@ -142,7 +154,11 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
     p->c0 = c0;
     p->rho0 = rho0;
     p->sigma_lap = sigma_lap;
+    p->cq_rho = cq_rho;
     p->k_imag_neg = k_imag_neg;
+    p->k_near_build = (isfinite(cfg->max_near_wavenumber) && cfg->max_near_wavenumber > 0.0)
+        ? cfg->max_near_wavenumber
+        : 0.0;
     p->quad_tol = quad_tol;
     p->neg_ln_tol = -log(quad_tol);
     p->baffle_cutoff_rad_s = (isfinite(cfg->baffle_cutoff_rad_s) && cfg->baffle_cutoff_rad_s > 0.0) ? cfg->baffle_cutoff_rad_s : 0.0;
@@ -151,6 +167,10 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         ? cfg->enclosure_cutoff_rad_s
         : (2.0 * M_PI * 520.0);
     p->enclosure_lp_scale = (isfinite(cfg->enclosure_lp_scale) && cfg->enclosure_lp_scale > 0.0) ? cfg->enclosure_lp_scale : 0.52;
+    p->rad_quad_order = (cfg->radiation_quad_order >= 2 && cfg->radiation_quad_order <= OSCQ_MAX_SINH_ORDER)
+        ? cfg->radiation_quad_order
+        : 5;
+    p->cq_bdf2_oversample = bdf2_K;
     p->panel_count = N;
     p->panel_vec4 = N_VEC4;
     p->panel_pad = N_PAD;
@@ -163,11 +183,12 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         return NULL;
     }
 
-    p->sources       = (simd_double3 *)calloc((size_t)Z, sizeof(simd_double3));
-    p->active_bins   = (int32_t *)calloc((size_t)n_bins, sizeof(int32_t));
-    p->active_k_real = (double *)calloc((size_t)n_bins, sizeof(double));
-    p->active_aa_win = (double *)calloc((size_t)n_bins, sizeof(double));
-    if (!p->sources || !p->active_bins || !p->active_k_real || !p->active_aa_win) {
+    p->sources           = (simd_double3 *)calloc((size_t)Z, sizeof(simd_double3));
+    p->active_bins       = (int32_t *)calloc((size_t)n_bins, sizeof(int32_t));
+    p->active_k_real     = (double *)calloc((size_t)n_bins, sizeof(double));
+    p->active_k_imag_neg = (double *)calloc((size_t)n_bins, sizeof(double));
+    p->active_aa_win     = (DSPDoubleComplex *)calloc((size_t)n_bins, sizeof(DSPDoubleComplex));
+    if (!p->sources || !p->active_bins || !p->active_k_real || !p->active_k_imag_neg || !p->active_aa_win) {
         psp_open_screen_cq_plan_destroy(p);
         return NULL;
     }
@@ -193,24 +214,102 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
         ? fmin(cfg->max_frequency_hz, f_nyq)
         : f_nyq;
     double const f_aa_lo = 0.85 * f_max;
+    double const rho_sub2 = rho_sub * rho_sub;
+
+    // Kolmogorov real-cepstrum minimum-phase anti-aliasing filter `W_min(zeta_m)` evaluated on `|zeta| = cq_rho`:
+    // strictly holomorphic & zero-free inside `|zeta| <= 1`, eliminating all non-causal zero-phase wrap-around precursors!
+    DSPDoubleComplex *w_min_bins = (DSPDoubleComplex *)calloc((size_t)n_bins, sizeof(DSPDoubleComplex));
+    {
+        FFTSetupD const cep_fft = vDSP_create_fftsetupD(log2n, kFFTRadix2);
+        double *cep_time  = (double *)calloc((size_t)fir_len, sizeof(double));
+        double *cep_split = (double *)calloc((size_t)fir_len, sizeof(double));
+        if (!w_min_bins || !cep_fft || !cep_time || !cep_split) {
+            if (cep_fft) vDSP_destroy_fftsetupD(cep_fft);
+            free(w_min_bins); free(cep_time); free(cep_split);
+            psp_open_screen_cq_plan_destroy(p);
+            return NULL;
+        }
+        vDSP_Length const half_n = (vDSP_Length)(fir_len / 2);
+        DSPDoubleSplitComplex sp = { cep_split, cep_split + half_n };
+        double const min_aa_mag = 1.0e-9;
+        for (int32_t bin = 0; bin < n_bins; ++bin) {
+            double const freq = ((double)bin * fs) / (double)fir_len;
+            double mag = 1.0;
+            if (bin == n_bins - 1 || freq >= f_max) {
+                mag = min_aa_mag;
+            } else if (freq > f_aa_lo) {
+                double const u = oscq_clampd((freq - f_aa_lo) / fmax(1.0e-9, f_max - f_aa_lo), 0.0, 1.0);
+                double const s5 = 1.0 - (u * u * u) * (10.0 - 15.0 * u + 6.0 * u * u);
+                mag = fmax(min_aa_mag, s5);
+            }
+            double const ln_m = log(mag);
+            if (bin == 0) {
+                sp.realp[0] = ln_m;
+            } else if (bin == n_bins - 1) {
+                sp.imagp[0] = ln_m;
+            } else {
+                sp.realp[bin] = ln_m;
+                sp.imagp[bin] = 0.0;
+            }
+        }
+        vDSP_fft_zripD(cep_fft, &sp, 1, log2n, kFFTDirection_Inverse);
+        vDSP_ztocD(&sp, 1, (DSPDoubleComplex *)cep_time, 2, half_n);
+        double const inv_nfft = 1.0 / (double)fir_len;
+        vDSP_vsmulD(cep_time, 1, &inv_nfft, cep_time, 1, (vDSP_Length)fir_len);
+
+        double rho_pow = cq_rho;
+        for (int32_t n = 1; n < (int32_t)half_n; ++n) {
+            cep_time[n] *= 2.0 * rho_pow;
+            rho_pow *= cq_rho;
+        }
+        cep_time[half_n] *= rho_pow;
+        if ((int32_t)half_n + 1 < fir_len) {
+            vDSP_vclrD(cep_time + half_n + 1, 1, (vDSP_Length)(fir_len - (int32_t)half_n - 1));
+        }
+
+        vDSP_ctozD((const DSPDoubleComplex *)cep_time, 2, &sp, 1, half_n);
+        vDSP_fft_zripD(cep_fft, &sp, 1, log2n, kFFTDirection_Forward);
+        double const half_scale = 0.5;
+        vDSP_vsmulD(cep_split, 1, &half_scale, cep_split, 1, (vDSP_Length)fir_len);
+
+        w_min_bins[0] = (DSPDoubleComplex){ exp(sp.realp[0]), 0.0 };
+        w_min_bins[n_bins - 1] = (DSPDoubleComplex){ exp(sp.imagp[0]), 0.0 };
+        for (int32_t bin = 1; bin < n_bins - 1; ++bin) {
+            double const amp = exp(sp.realp[bin]);
+            double sn, cs;
+            sincos(sp.imagp[bin], &sn, &cs);
+            w_min_bins[bin] = (DSPDoubleComplex){ amp * cs, amp * sn };
+        }
+
+        vDSP_destroy_fftsetupD(cep_fft);
+        free(cep_time);
+        free(cep_split);
+    }
+
     int32_t act_cnt = 0;
     double max_kr = 0.0;
     for (int32_t bin = 0; bin < n_bins; ++bin) {
         double const freq = ((double)bin * fs) / (double)fir_len;
-        double aa_win = 1.0;
-        if (bin == n_bins - 1 || freq >= f_max) {
-            aa_win = 0.0;
-        } else if (freq > f_aa_lo) {
-            aa_win = 0.5 * (1.0 + cospi((freq - f_aa_lo) / fmax(1.0e-9, f_max - f_aa_lo)));
-        }
-        if (aa_win <= 0.0) continue;
-        double const kr = (2.0 * M_PI * freq) / c0;
+        if (bin == n_bins - 1 || freq >= f_max) continue;
+
+        // Genuine Lubich BDF2 generating polynomial `gamma(zeta) = 1.5 - 2*zeta + 0.5*zeta^2`
+        // evaluated on `zeta_{bin, K} = rho_sub * exp(-2*pi*i*bin / (K * fir_len))`
+        double const turns_sub = (2.0 * (double)bin) / ((double)bdf2_K * (double)fir_len);
+        double s1 = sinpi(turns_sub), c1 = cospi(turns_sub);
+        double s2 = sinpi(2.0 * turns_sub), c2 = cospi(2.0 * turns_sub);
+        double const gamma_re = 1.5 - 2.0 * rho_sub * c1 + 0.5 * rho_sub2 * c2;
+        double const gamma_im = 2.0 * rho_sub * s1 - 0.5 * rho_sub2 * s2;
+        double const kr = fmax(0.0, (fs_sub * gamma_im) / c0);
+        double const ki_bin = fmax(k_imag_neg, (fs_sub * gamma_re) / c0);
+
         p->active_bins[act_cnt] = bin;
         p->active_k_real[act_cnt] = kr;
-        p->active_aa_win[act_cnt] = aa_win;
+        p->active_k_imag_neg[act_cnt] = ki_bin;
+        p->active_aa_win[act_cnt] = w_min_bins[bin];
         if (kr > max_kr) max_kr = kr;
         act_cnt++;
     }
+    free(w_min_bins);
     p->active_bin_count = act_cnt;
     p->k_max_real = max_kr;
 
@@ -222,7 +321,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
                 double const det = (rim_detour_m != NULL && isfinite(rim_detour_m[idx])) ? fmax(0.0, rim_detour_m[idx]) : 0.0;
                 double const d = simd_distance(sources[z], receivers[ch]);
                 if (d < min_dist) min_dist = d;
-                double const r_dir = fmax(0.05, d);
+                double const r_dir = fmax(OSCQ_MIN_FIELD_DIST_M, d);
                 p->dR_rim[idx] = det;
                 p->R_dir_zm[idx] = r_dir;
                 p->p_free_amp_zm[idx] = (rho0 / (4.0 * M_PI * r_dir)) * exp(-k_imag_neg * r_dir);
@@ -422,6 +521,7 @@ double  psp_open_screen_cq_plan_advance_seconds(const PSPOpenScreenCQPlan *p)   
 double  psp_open_screen_cq_plan_laplace_damping(const PSPOpenScreenCQPlan *p)     { return p ? p->sigma_lap : 0.0; }
 double  psp_open_screen_cq_plan_k_imag_neg(const PSPOpenScreenCQPlan *p)          { return p ? p->k_imag_neg : 0.0; }
 const double *psp_open_screen_cq_plan_active_k_real(const PSPOpenScreenCQPlan *p) { return p->active_k_real; }
+const double *psp_open_screen_cq_plan_active_k_imag_neg(const PSPOpenScreenCQPlan *p) { return p->active_k_imag_neg; }
 
 void psp_open_screen_cq_plan_export_gpu_tables(
     const PSPOpenScreenCQPlan *p,
@@ -525,9 +625,10 @@ PSPOpenScreenCQBatchWorkspace * _Nullable psp_open_screen_cq_batch_workspace_cre
     ws->panel_count    = p->panel_count;
     ws->panel_pad      = p->panel_pad;
     ws->total_near     = p->total_near;
+    ws->worker_count   = oscq_active_worker_count((int32_t)OSCQ_MAX_WORKERS);
 
-    ws->worker_sin_pz = (double *)oscq_aligned_calloc32((size_t)OSCQ_MAX_WORKERS * (size_t)p->panel_pad, sizeof(double));
-    ws->worker_cos_pz = (double *)oscq_aligned_calloc32((size_t)OSCQ_MAX_WORKERS * (size_t)p->panel_pad, sizeof(double));
+    ws->worker_sin_pz = (double *)oscq_aligned_calloc32((size_t)ws->worker_count * (size_t)p->panel_pad, sizeof(double));
+    ws->worker_cos_pz = (double *)oscq_aligned_calloc32((size_t)ws->worker_count * (size_t)p->panel_pad, sizeof(double));
     if (!ws->worker_sin_pz || !ws->worker_cos_pz) {
         psp_open_screen_cq_batch_workspace_destroy(ws);
         return NULL;
@@ -535,7 +636,7 @@ PSPOpenScreenCQBatchWorkspace * _Nullable psp_open_screen_cq_batch_workspace_cre
 
     if (p->panel_count <= 256) {
         ws->max_gmres_m = p->panel_count;
-        for (int32_t w = 0; w < (int32_t)OSCQ_MAX_WORKERS; ++w) {
+        for (int32_t w = 0; w < ws->worker_count; ++w) {
             if (!oscq_gmres_space_init(&ws->gmres_workers[w], p->panel_count, p->panel_count)) {
                 psp_open_screen_cq_batch_workspace_destroy(ws);
                 return NULL;
@@ -576,7 +677,10 @@ bool psp_open_screen_cq_batch_workspace_rebind(
 
 void psp_open_screen_cq_batch_workspace_destroy(PSPOpenScreenCQBatchWorkspace * _Nullable ws) {
     if (!ws) return;
-    for (int32_t w = 0; w < (int32_t)OSCQ_MAX_WORKERS; ++w) {
+    int32_t const wc = (ws->worker_count > 0 && ws->worker_count <= (int32_t)OSCQ_MAX_WORKERS)
+        ? ws->worker_count
+        : (int32_t)OSCQ_MAX_WORKERS;
+    for (int32_t w = 0; w < wc; ++w) {
         oscq_gmres_space_free(&ws->gmres_workers[w]);
     }
     free(ws->worker_sin_pz);
@@ -601,12 +705,12 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
     int32_t const N_PAD  = p->panel_pad;
     int32_t const Z = p->source_count;
     int32_t const tot_near = p->total_near;
-    double const k_imag_neg = p->k_imag_neg;
     bool const store_near = (ws != NULL && ws->near_hat_values != NULL && tot_near > 0 && batch_bin_count <= ws->max_batch_bins);
 
-    int32_t const workers = (batch_bin_count < (int32_t)OSCQ_MAX_WORKERS)
-        ? batch_bin_count
-        : (int32_t)OSCQ_MAX_WORKERS;
+    int32_t const max_w = (ws != NULL && ws->worker_count > 0)
+        ? ws->worker_count
+        : oscq_active_worker_count((int32_t)OSCQ_MAX_WORKERS);
+    int32_t const workers = (batch_bin_count < max_w) ? batch_bin_count : max_w;
     int32_t const chunk_sz = (batch_bin_count + workers - 1) / workers;
 
     dispatch_apply((size_t)workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w_idx) {
@@ -614,7 +718,7 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
         int32_t const b_end = (b_beg + chunk_sz < batch_bin_count) ? (b_beg + chunk_sz) : batch_bin_count;
         if (b_beg >= b_end) return;
 
-        bool const own_trig = (ws == NULL || ws->worker_sin_pz == NULL || ws->worker_cos_pz == NULL);
+        bool const own_trig = (ws == NULL || ws->worker_sin_pz == NULL || ws->worker_cos_pz == NULL || (int32_t)w_idx >= ws->worker_count);
         double *sin_pz = own_trig
             ? (double *)oscq_aligned_calloc32((size_t)N_PAD, sizeof(double))
             : (ws->worker_sin_pz + w_idx * (size_t)N_PAD);
@@ -630,6 +734,9 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
             int32_t const a_idx = active_offset + b_loc;
             if (a_idx < 0 || a_idx >= p->active_bin_count) continue;
             double const k_real = p->active_k_real[a_idx];
+            double const k_imag_bin = p->active_k_imag_neg ? p->active_k_imag_neg[a_idx] : p->k_imag_neg;
+            double const dki = k_imag_bin - p->k_imag_neg;
+            bool const has_dki = (fabs(dki) > 1.0e-15);
             simd_double4 const kr_v = (simd_double4)k_real;
 
             for (int32_t z = 0; z < Z; ++z) {
@@ -643,29 +750,20 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
                 size_t const sys_base = sys * (size_t)N;
                 for (int32_t col = 0; col < N; ++col) {
                     double const sp = sin_pz[col], cp = cos_pz[col];
-                    double const e_pos_s = p->exp_pos_ki_pz[z_pad + col];
-                    double const e_neg_s = p->exp_neg_ki_pz[z_pad + col];
+                    double const edki = has_dki ? exp(dki * p->R_pz[z_pad + col]) : 1.0;
+                    double const e_pos_s = p->exp_pos_ki_pz[z_pad + col] * edki;
+                    double const e_neg_s = p->exp_neg_ki_pz[z_pad + col] / edki;
                     double const epos_re = e_pos_s * cp,  epos_im =  e_pos_s * sp;
                     double const eneg_re = e_neg_s * cp,  eneg_im = -e_neg_s * sp;
 
-                    double _Complex diag = oscq_eval_diag_patch_zone(
-                        p, col, k_real,
+                    double _Complex const diag = oscq_eval_diag_patch_zone(
+                        p, col, k_real, k_imag_bin,
                         p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
                     );
-                    // Near-field spherical wavefront Fresnel curvature correction `-|cos(theta_inc)| / (2 * r_c)`
-                    {
-                        double const r_col = p->R_pz[z_pad + col];
-                        double const gx_c  = p->g_inc_x[z_pad + col];
-                        double const gy_c  = p->g_inc_y[z_pad + col];
-                        double const cos_i = sqrt(fmax(0.0, 1.0 - fmin(1.0, gx_c * gx_c + gy_c * gy_c)));
-                        double const ka2   = (k_real * k_real) * (p->patches[col].area * (1.0 / M_PI));
-                        double const w_fr  = ka2 / (2.0 + ka2);
-                        diag -= (0.5 * cos_i / fmax(1.0e-3, r_col)) * w_fr;
-                    }
                     double const dr = creal(diag), di = cimag(diag);
                     double const inv_d2 = 1.0 / fma(dr, dr, di * di);
 
-                    double _Complex const rhs = oscq_eval_rhs_patch_zone(p, z, col, k_real, k_imag_neg);
+                    double _Complex const rhs = oscq_eval_rhs_patch_zone(p, z, col, k_real, k_imag_bin);
                     double const rr = creal(rhs), ri = cimag(rhs);
 
                     out_diag[sys_base + col]     = (DSPDoubleComplex){dr, di};
@@ -683,7 +781,7 @@ void psp_open_screen_cq_plan_prepare_scaled_batch_ws(
                         const OSCQNearPairMeta *np = &p->near_pairs[idx];
                         int32_t const col = np->col;
                         double _Complex const a_raw = oscq_eval_near_pair_raw(
-                            p, np, k_real, k_imag_neg,
+                            p, np, k_real, k_imag_bin,
                             p->g_inc_x[z_pad + col], p->g_inc_y[z_pad + col]
                         );
                         near_dst[idx] = (DSPDoubleComplex){creal(a_raw), cimag(a_raw)};

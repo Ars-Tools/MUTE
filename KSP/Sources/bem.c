@@ -177,15 +177,51 @@ bem2_t * __nonnull const bem2_create(double const wavenumber,
                                      intptr_t const sampling,
                                      bem2_sample_t(^__attribute__((noescape))__nonnull sampler)(intptr_t const, double const)) {
     intptr_t const ord = sampling > 0 ? sampling : 1;
+    intptr_t const nel = elements > 0 ? elements : 1;
     bem2_t * __nonnull const object = __malloc__(sizeof(bem2_t const));
-    double * const buf = __malloc__((size_t)(2 * ord) * sizeof(double));
-    (void)bem2_make_gl01(ord, buf, buf + ord);
+    double * const buf = __malloc__((size_t)(2 * ord + nel) * sizeof(double));
+    bem2_sample_t * const samp = __malloc__((size_t)(nel * ord) * sizeof(bem2_sample_t));
+    double * const nodes01 = buf;
+    double * const weights01 = buf + ord;
+    double * const lengths = buf + 2 * ord;
+    (void)bem2_make_gl01(ord, nodes01, weights01);
+    for (intptr_t el = 0; el < nel; ++el) {
+        double acc = 0.0;
+        for (intptr_t k = 0; k < ord; ++k) {
+            bem2_sample_t const s = sampler(el, nodes01[k]);
+            memcpy(samp + (el * ord + k), &s, sizeof(bem2_sample_t));
+            acc = fma(weights01[k], bem2_sample_jacobian(s), acc);
+        }
+        lengths[el] = acc > 0.0 ? acc : 1.0;
+    }
     *(double *__nonnull const)&object->wavenumber = wavenumber;
     *(intptr_t *__nonnull const)&object->order = ord;
-    *(double const *__nonnull *__nonnull const)&object->nodes01 = buf;
-    *(double const *__nonnull *__nonnull const)&object->weights01 = buf + ord;
-    *(lu_solver_t const*__nonnull*__nonnull const)&object->solver = lu_solver_create(elements, elements, ^(__complex double*const __nonnull A, const intptr_t ldA) {
-        (void)A; (void)ldA; (void)sampler;
+    *(intptr_t *__nonnull const)&object->elements = nel;
+    *(double const *__nonnull *__nonnull const)&object->nodes01 = nodes01;
+    *(double const *__nonnull *__nonnull const)&object->weights01 = weights01;
+    *(bem2_sample_t const *__nonnull *__nonnull const)&object->samples = samp;
+    *(double const *__nonnull *__nonnull const)&object->lengths = lengths;
+    *(lu_solver_t const *__nullable *__nonnull const)&object->solver = lu_solver_create(nel, nel, ^(__complex double *const __nonnull A, const intptr_t ldA) {
+        for (intptr_t i = 0; i < nel; ++i) {
+            double const L = lengths[i];
+            for (intptr_t j = 0; j < nel; ++j) {
+                if (i == j) {
+                    A[i + j * ldA] = -0.5;
+                } else {
+                    __complex double acc = 0.0;
+                    for (intptr_t k = 0; k < ord; ++k) {
+                        bem2_sample_t const ei = samp[i * ord + k];
+                        __complex double l2 = 0.0;
+                        for (intptr_t q = 0; q < ord; ++q) {
+                            bem2_sample_t const ej = samp[j * ord + q];
+                            l2 += weights01[q] * bem2_sample_jacobian(ej) * kernel1(wavenumber, bem2_sample_position(ei), bem2_sample_position(ej), bem2_sample_normal(ej));
+                        }
+                        acc += weights01[k] * bem2_sample_jacobian(ei) * l2;
+                    }
+                    A[i + j * ldA] = acc / L;
+                }
+            }
+        }
     });
     return object;
 }
@@ -194,16 +230,58 @@ __attribute__((always_inline))
 void bem2_evaluate(bem2_t const*__nonnull const object,
                    intptr_t const ns, simd_double2 const*__nonnull const sources,
                    intptr_t const nr, simd_double2 const*__nonnull const receivers,
-                   __complex double * __nonnull const A, intptr_t const ldA) {
-    (void)sources; (void)receivers; (void)A; (void)ldA;
-    __with_memory__((size_t)(ns * nr + ns * object->solver->n) * sizeof(__complex double const), ^(void*__nonnull const memory) {
-        (void)memory;
+                   __complex double * __nonnull const F, intptr_t const ldF) {
+    if (!object->solver || ns <= 0 || nr <= 0) return;
+    intptr_t const nel = object->elements;
+    intptr_t const ord = object->order;
+    double const kWave = object->wavenumber;
+    double const * const weights01 = object->weights01;
+    double const * const lengths = object->lengths;
+    bem2_sample_t const * const samp = object->samples;
+    intptr_t const ldB = nel;
+    intptr_t const ldC = nr;
+    __with_memory__((size_t)(ns * ldB + nel * ldC) * sizeof(__complex double const), ^(void*__nonnull const memory) {
+        __complex double * __nonnull const B = memory;
+        __complex double * __nonnull const C = B + ns * ldB;
+        for (intptr_t el = 0; el < nel; ++el) {
+            double const L = lengths[el];
+            for (intptr_t j = 0; j < ns; ++j) {
+                __complex double acc = 0.0;
+                for (intptr_t k = 0; k < ord; ++k) {
+                    bem2_sample_t const e = samp[el * ord + k];
+                    acc += weights01[k] * bem2_sample_jacobian(e) * kernel0(kWave, bem2_sample_position(e), sources[j]);
+                }
+                B[el + j * ldB] = acc / L;
+            }
+            for (intptr_t i = 0; i < nr; ++i) {
+                __complex double l2 = 0.0;
+                for (intptr_t k = 0; k < ord; ++k) {
+                    bem2_sample_t const e = samp[el * ord + k];
+                    l2 += weights01[k] * bem2_sample_jacobian(e) * kernel1(kWave, receivers[i], bem2_sample_position(e), bem2_sample_normal(e));
+                }
+                C[i + el * ldC] = l2;
+            }
+        }
+        for (intptr_t j = 0; j < ns; ++j) {
+            for (intptr_t i = 0; i < nr; ++i) {
+                F[i + j * ldF] = kernel0(kWave, receivers[i], sources[j]);
+            }
+        }
+        lu_solver_solve(object->solver, ns, B, ldB, B, ldB);
+        zgemm_("N", "N",
+               &nr, &ns, &nel,
+               (__complex double[]){-1.0},
+               C, &ldC,
+               B, &ldB,
+               (__complex double[]){1.0},
+               F, &ldF);
     });
 }
 
 __attribute__((always_inline))
 void bem2_destroy(bem2_t const * __nonnull const object) {
     if (object->solver) lu_solver_destroy(object->solver);
+    __free__((void *__nonnull const)object->samples);
     __free__((void *__nonnull const)object->nodes01);
     __free__((void *__nonnull const)object);
 }

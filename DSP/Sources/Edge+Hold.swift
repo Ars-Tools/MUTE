@@ -95,6 +95,17 @@ public enum Edge {
 					source: _weakenStreamBackEdges(source, targeting: ids)
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(signal, targeting: ids)
+					|| _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Ar<AnyStream<GateStream.Element>, AnyStream<SourceStream.Element>>(
+						signal: _weakenChildErased(signal, targeting: ids),
+						source: _weakenChildErased(source, targeting: ids)
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 	}
 }

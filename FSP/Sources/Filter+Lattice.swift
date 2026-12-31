@@ -77,6 +77,7 @@ extension DSP.Filter {
 					workspaceByteCount: totalScratch + xk.workspaceByteCount
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { lattice_filter_reset(obj.reference) }
 					let n = ctx.frameCount
 					let pPtr = withExtendedLifetime(bag) { parcorBox.readPointer() }
 					let xBuf = PlanarMutableBuffer<Element>.fromWorkspace(ws, byteOffset: 0, channelCount: xc, frameCount: n, stride: n)
@@ -103,6 +104,13 @@ extension DSP.Filter {
 
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(x₀: _weakenStreamBackEdges(x₀, targeting: ids), p₀: p₀, filterChannels: filterChannels, order: order)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(x₀, targeting: ids) {
+					return Kr<AnyStream<Element>, Sig, K>(x₀: _weakenChildErased(x₀, targeting: ids), p₀: p₀, filterChannels: filterChannels, order: order)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 
@@ -141,6 +149,7 @@ extension DSP.Filter {
 					workspaceByteCount: totalScratch + childWS
 				) { ctx, out in
 					guard let ws = ctx.workspace else { return }
+					if ctx.flags.contains(.reset) { lattice_filter_reset(obj.reference) }
 					let n = ctx.frameCount
 					let subCtx = ctx.advancingWorkspace(by: totalScratch)
 					xk.render(subCtx, out)
@@ -175,6 +184,17 @@ extension DSP.Filter {
 
 			public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 				Self(x₀: _weakenStreamBackEdges(x₀, targeting: ids), p₀: _weakenStreamBackEdges(p₀, targeting: ids))
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+				if _streamContainsDirectClassAnchor(x₀, targeting: ids)
+					|| _streamContainsDirectClassAnchor(p₀, targeting: ids) {
+					return Ar<AnyStream<Element>, AnyStream<Element>>(
+						x₀: _weakenChildErased(x₀, targeting: ids),
+						p₀: _weakenChildErased(p₀, targeting: ids)
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

@@ -99,6 +99,19 @@ public enum Pow {
 				extract: extract
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(significand, targeting: ids) {
+				return Kr<AnyStream<Element>, Sig>(
+					sign: sign,
+					significand: _weakenChildErased(significand, targeting: ids),
+					exponent: exponent,
+					expCount: expCount,
+					extract: extract
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	public struct Ar<BaseStream: Stream, ExpStream: Stream>: Stream, _GraphRewrite
@@ -172,6 +185,18 @@ public enum Pow {
 				exponent: _weakenStreamBackEdges(exponent, targeting: ids)
 			)
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(significand, targeting: ids)
+				|| _streamContainsDirectClassAnchor(exponent, targeting: ids) {
+				return Ar<AnyStream<Element>, AnyStream<Element>>(
+					sign: sign,
+					significand: _weakenChildErased(significand, targeting: ids),
+					exponent: _weakenChildErased(exponent, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 
 	/// 1-to-`count` Vandermonde polynomial basis expansion (`[1, x, x^2, ..., x^(count-1)]`) (`Pow.Xe`).
@@ -218,6 +243,13 @@ public enum Pow {
 
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(significand: _weakenStreamBackEdges(significand, targeting: ids), count: count)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(significand, targeting: ids) {
+				return Xe<AnyStream<Element>>(significand: _weakenChildErased(significand, targeting: ids), count: count)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }

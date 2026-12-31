@@ -261,6 +261,18 @@ public struct AnyStream<Element: DSPScalar>: Stream, _GraphRewrite, Sendable {
 	}
 }
 
+private let _bufferCompileEpochTable = Mutex<[UInt: Int]>([:])
+
+@usableFromInline
+func _currentBufferCompileEpoch(for threadKey: UInt) -> Int {
+	_bufferCompileEpochTable.withLock { $0[threadKey] ?? 0 }
+}
+
+@usableFromInline
+func _advanceBufferCompileEpoch(for threadKey: UInt) {
+	_bufferCompileEpochTable.withLock { $0[threadKey, default: 0] &+= 1 }
+}
+
 @inlinable
 public func _collectStreamAnchors<S: Stream>(_ stream: S, into anchors: inout [any _GraphAnchorNode]) {
 	if let rw = stream as? any _GraphRewrite {
@@ -270,8 +282,12 @@ public func _collectStreamAnchors<S: Stream>(_ stream: S, into anchors: inout [a
 
 @inlinable
 public func _streamContainsDirectClassAnchor<S: Stream>(_ stream: S, targeting ids: Set<ObjectIdentifier>) -> Bool {
+	if ids.isEmpty { return false }
 	if let anchor = stream as? any _GraphAnchorNode, ids.contains(anchor._anchorID) {
 		return true
+	}
+	if let rw = stream as? any _GraphRewrite {
+		return !(rw._weakeningBackEdgesErased(targeting: ids) is S)
 	}
 	return false
 }

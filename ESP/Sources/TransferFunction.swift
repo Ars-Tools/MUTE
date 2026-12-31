@@ -39,70 +39,70 @@ extension TransferFunction.Transformer {
     @inlinable
     public func response(b: some AccelerateBuffer<Float64>,
                          a: some AccelerateBuffer<Float64>) -> Array<Complex128> {
-        .init(unsafeUninitializedCapacity: 3 * rawValue.count) {
-            precondition(b.count <= rawValue.count)
-            precondition(a.count <= rawValue.count)
-            let H = $0.extracting(0*rawValue.count..<1*rawValue.count)
-            let B = $0.extracting(1*rawValue.count..<2*rawValue.count)
-            let A = $0.extracting(2*rawValue.count..<3*rawValue.count)
-            H.withMemoryRebound(to: Float64.self) {
-                let r = $0.baseAddress.unsafelyUnwrapped
-                vDSP_clr(r, 1, $0.count)
-                b.withUnsafeBufferPointer {
-                    copy($0.count,
-                         $0.baseAddress.unsafelyUnwrapped, 1, r, 2)
+        let N = rawValue.count
+        precondition(b.count <= N)
+        precondition(a.count <= N)
+        return .init(unsafeUninitializedCapacity: N) { H, initCount in
+            withUnsafeTemporaryAllocation(of: Complex128.self, capacity: 2 * N) { scratch in
+                let B = scratch.extracting(0..<N)
+                let A = scratch.extracting(N..<(2 * N))
+                H.withMemoryRebound(to: Float64.self) {
+                    let r = $0.baseAddress.unsafelyUnwrapped
+                    vDSP_clr(r, 1, $0.count)
+                    b.withUnsafeBufferPointer {
+                        copy($0.count, $0.baseAddress.unsafelyUnwrapped, 1, r, 2)
+                    }
                 }
-            }
-            rawValue.forward(x: H.baseAddress.unsafelyUnwrapped,
-                             y: B.baseAddress.unsafelyUnwrapped)
-            H.withMemoryRebound(to: Float64.self) {
-                let r = $0.baseAddress.unsafelyUnwrapped
-                vDSP_clr(r, 1, $0.count)
-                a.withUnsafeBufferPointer {
-                    copy($0.count,
-                         $0.baseAddress.unsafelyUnwrapped, 1, r, 2)
+                rawValue.forward(x: H.baseAddress.unsafelyUnwrapped, y: B.baseAddress.unsafelyUnwrapped)
+                H.withMemoryRebound(to: Float64.self) {
+                    let r = $0.baseAddress.unsafelyUnwrapped
+                    vDSP_clr(r, 1, $0.count)
+                    a.withUnsafeBufferPointer {
+                        copy($0.count, $0.baseAddress.unsafelyUnwrapped, 1, r, 2)
+                    }
                 }
+                rawValue.forward(x: H.baseAddress.unsafelyUnwrapped, y: A.baseAddress.unsafelyUnwrapped)
+                vDSP_div(B.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                         A.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                         H.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                         N)
             }
-            rawValue.forward(x: H.baseAddress.unsafelyUnwrapped,
-                             y: A.baseAddress.unsafelyUnwrapped)
-            vDSP_div(B.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                     A.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                     H.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                     rawValue.count)
-            $1 = H.count
+            initCount = N
         }
     }
 }
 extension TransferFunction.Transformer {
     @inlinable
     public func response(cascade: some Sequence<(Float64, Float64, Float64, Float64, Float64)>) -> Array<Complex128> {
-        .init(unsafeUninitializedCapacity: 2 * rawValue.count) {
-            let Y = $0.extracting(0*rawValue.count..<1*rawValue.count)
-            let X = $0.extracting(1*rawValue.count..<2*rawValue.count)
-            Y.initialize(repeating: 1)
-            for (b₀, b₁, b₂, a₁, a₂) in cascade {
-                X[0] = .init(real: b₀, imag: 0)
-                X[1] = .init(real: b₁, imag: 0)
-                X[2] = .init(real: b₂, imag: 0)
-                X[3...].initialize(repeating: .zero)
-                rawValue.forward(x: X.baseAddress.unsafelyUnwrapped, inc: 1,
-                                 y: X.baseAddress.unsafelyUnwrapped, inc: 1)
-                vDSP_mul(Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         X.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         rawValue.count)
-                X[0] = .init(real: 1, imag: 0)
-                X[1] = .init(real: a₁, imag: 0)
-                X[2] = .init(real: a₂, imag: 0)
-                X[3...].initialize(repeating: .zero)
-                rawValue.forward(x: X.baseAddress.unsafelyUnwrapped, inc: 1,
-                                 y: X.baseAddress.unsafelyUnwrapped, inc: 1)
-                vDSP_div(Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         X.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
-                         rawValue.count)
+        let N = rawValue.count
+        precondition(N >= 3)
+        return .init(unsafeUninitializedCapacity: N) { Y, initCount in
+            withUnsafeTemporaryAllocation(of: Complex128.self, capacity: N) { X in
+                Y.initialize(repeating: 1)
+                for (b₀, b₁, b₂, a₁, a₂) in cascade {
+                    X[0] = .init(real: b₀, imag: 0)
+                    X[1] = .init(real: b₁, imag: 0)
+                    X[2] = .init(real: b₂, imag: 0)
+                    X[3...].initialize(repeating: .zero)
+                    rawValue.forward(x: X.baseAddress.unsafelyUnwrapped, inc: 1,
+                                     y: X.baseAddress.unsafelyUnwrapped, inc: 1)
+                    vDSP_mul(Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             X.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             N)
+                    X[0] = .init(real: 1, imag: 0)
+                    X[1] = .init(real: a₁, imag: 0)
+                    X[2] = .init(real: a₂, imag: 0)
+                    X[3...].initialize(repeating: .zero)
+                    rawValue.forward(x: X.baseAddress.unsafelyUnwrapped, inc: 1,
+                                     y: X.baseAddress.unsafelyUnwrapped, inc: 1)
+                    vDSP_div(Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             X.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             Y.baseAddress.unsafelyUnwrapped.mutableRawPointer, 1,
+                             N)
+                }
             }
-            $1 = Y.count
+            initCount = N
         }
     }
 }

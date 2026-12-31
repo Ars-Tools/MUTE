@@ -178,9 +178,25 @@ public enum GA {
             self.bins = bins ?? Array<SIMD8<Float64>>(repeating: .zero, count: max(0, binCount))
         }
 
-        /// Total energy summed across all bins for each octave band.
+        /// Physical energy normalization convention between ray-traced unit-power intensity (`1 / (4π r²)`)
+        /// and 3D monopole Green's function squared pressure (`1 / (4π r)² = intensity / (4π)`).
+        public enum EnergyNormalization: Sendable, Hashable {
+            /// Unit-power acoustic intensity (`1 / (4π r²)` in 3D, `1 / (2π r)` in 2D) as stored directly in `bins`.
+            case unitPowerIntensity
+            /// 3D monopole Green's function squared pressure `1 / (4π r)² = intensity / (4π)`,
+            /// matching `GA.ImageSource3D` and `GA.FDN.calibrated` (`0.0 dB` handover with zero `4π` jump).
+            case monopoleGreen3D
+        }
+
+        /// Total energy summed across all bins for each octave band (unit-power intensity `1 / (4π r²)` in 3D).
         public var totalBandEnergy: SIMD8<Float64> {
             bins.reduce(.zero, +)
+        }
+
+        /// Total energy scaled to 3D monopole Green's function squared pressure `1 / (4π r)² = totalBandEnergy / (4π)`,
+        /// directly comparable to `GA.ImageSource3D` path squared gains and `GA.FDN.calibrated`.
+        public var monopoleGreen3DBandEnergy: SIMD8<Float64> {
+            totalBandEnergy / (4.0 * .pi)
         }
 
         /// Broadband total energy (mean across the 8 octave bands per bin).
@@ -243,19 +259,24 @@ public enum GA {
         }
 
         /// Synthesize a playable time-domain Room Impulse Response from this echogram via stochastic velvet/Gaussian
-        /// fine-structure shaping matched to the broadband energy envelope.
+        /// fine-structure shaping matched to the broadband energy envelope under `normalization`.
         public func synthesizeImpulseResponse(sampleRate: Float64 = 48_000.0,
-                                              seed: UInt64 = 0x5EED_CAFE_1234_5678) -> ImpulseResponse {
+                                              seed: UInt64 = 0x5EED_CAFE_1234_5678,
+                                              normalization: EnergyNormalization = .unitPowerIntensity) -> ImpulseResponse {
             let totalSec = Float64(binCount) * binDuration
             let nSamples = max(1, Int(ceil(totalSec * sampleRate)))
             var out = Array<Float64>(repeating: 0.0, count: nSamples)
             let bb = broadbandBins
+            let normScale: Float64 = switch normalization {
+            case .unitPowerIntensity: 1.0
+            case .monopoleGreen3D: 1.0 / (4.0 * .pi)
+            }
 
             var rng = SplitMix64(seed: seed)
             let samplesPerBin = max(1.0, binDuration * sampleRate)
 
             for i in 0..<binCount {
-                let energy = bb[i]
+                let energy = bb[i] * normScale
                 guard energy > 1e-30 else { continue }
                 let s0 = Int(floor(Float64(i) * samplesPerBin))
                 let s1 = min(nSamples, max(s0 + 1, Int(floor(Float64(i + 1) * samplesPerBin))))

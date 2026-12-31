@@ -291,22 +291,20 @@ extension GA {
                         }
                     }
 
-                    // Run exact Jot 1-pole shelf filter:
-                    // y[n] = 0.5*(1-p)*(dc[n] + dc[n-1]) + 0.5*(1+p)*(hf[n] - hf[n-1]) + p * y[n-1]
+                    // Run exact Jot 1-pole shelf filter via KSP C11 kernel:
                     let outBase = (z * nCh + ch) * N
-                    let cDC = 0.5 * (1.0 - pole)
-                    let cHF = 0.5 * (1.0 + pole)
-                    var prevDC = 0.0
-                    var prevHF = 0.0
-                    var yPrev = 0.0
-                    for n in 0..<N {
-                        let xDC = dcImpulse[n]
-                        let xHF = hfImpulse[n]
-                        let y = cDC * (xDC + prevDC) + cHF * (xHF - prevHF) + pole * yPrev
-                        prevDC = xDC
-                        prevHF = xHF
-                        yPrev = y
-                        irs[outBase + n] = y
+                    dcImpulse.withUnsafeBufferPointer { dcB in
+                        hfImpulse.withUnsafeBufferPointer { hfB in
+                            irs.withUnsafeMutableBufferPointer { irB in
+                                psp_jot_shelf_filter_ir(
+                                    dcB.baseAddress!,
+                                    hfB.baseAddress!,
+                                    pole,
+                                    irB.baseAddress!.advanced(by: outBase),
+                                    N
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -372,10 +370,22 @@ extension GA {
                         let scaleQ = txDiffuse * signZ
                         for ch in 0..<nCh {
                             let w = scaleQ * sh[ch]
-                            guard abs(w) > 1e-15 else { continue }
+                            guard abs(w) > 1e-15, countS > 0 else { continue }
                             let baseIdx = (z * nCh + ch) * N
-                            for n in 0..<countS {
-                                irs[baseIdx + n] += w * stream[n]
+                            stream.withUnsafeBufferPointer { stB in
+                                irs.withUnsafeMutableBufferPointer { irB in
+                                    let dst = irB.baseAddress!.advanced(by: baseIdx)
+                                    Float64.FMA(
+                                        x: stB.baseAddress!,
+                                        inc: 1,
+                                        scalarY: w,
+                                        z: dst,
+                                        inc: 1,
+                                        w: dst,
+                                        inc: 1,
+                                        length: countS
+                                    )
+                                }
                             }
                         }
                     }
@@ -554,12 +564,15 @@ extension GA {
             return receivers.map { rx in
                 let w = decoderWeights(for: rx)
                 var samples = Array<Float64>(repeating: 0.0, count: frames)
-                for ch in 0..<nCh {
-                    let wCh = w[ch]
-                    guard abs(wCh) > 1e-15 else { continue }
-                    let src = ambisonics[ch].samples
-                    for f in 0..<frames {
-                        samples[f] += wCh * src[f]
+                if frames > 0 {
+                    samples.withUnsafeMutableBufferPointer { dst in
+                        for ch in 0..<nCh {
+                            let wCh = w[ch]
+                            guard abs(wCh) > 1e-15 else { continue }
+                            ambisonics[ch].samples.withUnsafeBufferPointer { src in
+                                Float64.FMA(x: src.baseAddress!, inc: 1, scalarY: wCh, z: UnsafePointer(dst.baseAddress!), inc: 1, w: dst.baseAddress!, inc: 1, length: frames)
+                            }
+                        }
                     }
                 }
                 return GA.ImpulseResponse(sampleRate: fs, samples: samples)
@@ -578,23 +591,18 @@ extension GA {
             receiverCount: Int,
             accumulate: Bool = false
         ) {
-            let nCh = channelCount
             guard frames > 0, receiverCount > 0, ambisonicStride >= frames, outputStride >= frames else { return }
-            for r in 0..<receiverCount {
-                let outRow = outputPlanar.advanced(by: r * outputStride)
-                if !accumulate {
-                    Darwin.memset(outRow, 0, frames * MemoryLayout<Float64>.stride)
-                }
-                let wRow = decoderMatrix.advanced(by: r * nCh)
-                for ch in 0..<nCh {
-                    let w = wRow[ch]
-                    guard abs(w) > 1e-15 else { continue }
-                    let inRow = ambisonicsPlanar.advanced(by: ch * ambisonicStride)
-                    for f in 0..<frames {
-                        outRow[f] = outRow[f].addingProduct(w, inRow[f])
-                    }
-                }
-            }
+            psp_ambisonic_decode_planar(
+                ambisonicsPlanar,
+                ambisonicStride,
+                outputPlanar,
+                outputStride,
+                frames,
+                decoderMatrix,
+                receiverCount,
+                channelCount,
+                accumulate
+            )
         }
     }
 
@@ -752,12 +760,6 @@ extension GA {
                             frames: Int,
                             transpose: Bool = false) {
             guard frames > 0, inputStride >= frames, outputStride >= frames else { return }
-            let nCh = channelCount
-            let scratchBase = slab.advanced(by: Self.slotCount * blockElementCount)
-            let inFrame = scratchBase
-            let curOut = inFrame.advanced(by: nCh)
-            let prevOut = curOut.advanced(by: nCh)
-
             let wasStarted = rtState.pointee.started
             rtState.pointee.started = true
 
@@ -776,31 +778,28 @@ extension GA {
                 }
             }
 
-            let curSlot = rtState.pointee.currentSlot
-            for f in 0..<frames {
-                for ch in 0..<nCh {
-                    inFrame[ch] = inputPlanar[ch * inputStride + f]
-                }
-                if rtState.pointee.fadeRemaining > 0 {
-                    let prevSlot = rtState.pointee.previousSlot
-                    let u = 1.0 - Float64(rtState.pointee.fadeRemaining) / Float64(max(1, crossfadeSamples))
-                    let alpha = 0.5 * (1.0 - Darwin.cos(.pi * u))
-                    let oneMinusAlpha = 1.0 - alpha
-                    applySlotBlocks(slot: curSlot, inVec: inFrame, outVec: curOut, transpose: transpose)
-                    applySlotBlocks(slot: prevSlot, inVec: inFrame, outVec: prevOut, transpose: transpose)
-                    for ch in 0..<nCh {
-                        outputPlanar[ch * outputStride + f] = alpha * curOut[ch] + oneMinusAlpha * prevOut[ch]
-                    }
-                    rtState.pointee.fadeRemaining -= 1
-                    if rtState.pointee.fadeRemaining == 0 {
-                        releaseSlot(prevSlot)
-                    }
-                } else {
-                    applySlotBlocks(slot: curSlot, inVec: inFrame, outVec: curOut, transpose: transpose)
-                    for ch in 0..<nCh {
-                        outputPlanar[ch * outputStride + f] = curOut[ch]
-                    }
-                }
+            var fadeRem = rtState.pointee.fadeRemaining
+            var releasedSlot: Int = -1
+            psp_ambisonic_rotator_process(
+                slab,
+                blockElementCount,
+                maxDegree,
+                channelCount,
+                crossfadeSamples,
+                rtState.pointee.currentSlot,
+                rtState.pointee.previousSlot,
+                &fadeRem,
+                &releasedSlot,
+                inputPlanar,
+                inputStride,
+                outputPlanar,
+                outputStride,
+                frames,
+                transpose
+            )
+            rtState.pointee.fadeRemaining = fadeRem
+            if releasedSlot >= 0 {
+                releaseSlot(releasedSlot)
             }
         }
     }

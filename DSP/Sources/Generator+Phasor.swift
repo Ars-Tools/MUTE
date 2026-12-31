@@ -131,6 +131,13 @@ public enum Phasor {
 		public func _weakeningBackEdges(targeting ids: Set<ObjectIdentifier>) -> Self {
 			Self(freqs: _weakenStreamBackEdges(freqs, targeting: ids))
 		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+			if _streamContainsDirectClassAnchor(freqs, targeting: ids) {
+				return Ar<AnyStream<Element>>(freqs: _weakenChildErased(freqs, targeting: ids))
+			}
+			return _weakeningBackEdges(targeting: ids)
+		}
 	}
 }
 

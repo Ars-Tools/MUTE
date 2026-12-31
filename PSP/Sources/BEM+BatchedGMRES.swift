@@ -71,6 +71,7 @@ internal enum BatchedGMRES3D {
         private var dxPtr: UnsafeMutablePointer<Complex128>?
 
         private var bNormPtr: UnsafeMutablePointer<Float64>?
+        private var prevRNormPtr: UnsafeMutablePointer<Float64>?
         private var tolPtr: UnsafeMutablePointer<Float64>?
         private var convergedPtr: UnsafeMutablePointer<Bool>?
         private var activeBatchMaskPtr: UnsafeMutablePointer<Bool>?
@@ -93,6 +94,7 @@ internal enum BatchedGMRES3D {
             ySmPtr?.deallocate()
             dxPtr?.deallocate()
             bNormPtr?.deallocate()
+            prevRNormPtr?.deallocate()
             tolPtr?.deallocate()
             convergedPtr?.deallocate()
             activeBatchMaskPtr?.deallocate()
@@ -161,11 +163,12 @@ internal enum BatchedGMRES3D {
             ensureBuffer(&dxPtr, currentCap: &nCap, needed: n)
 
             if sCnt > sysCap || bNormPtr == nil {
-                bNormPtr?.deallocate(); tolPtr?.deallocate()
+                bNormPtr?.deallocate(); prevRNormPtr?.deallocate(); tolPtr?.deallocate()
                 convergedPtr?.deallocate(); activeInCyclePtr?.deallocate()
                 convergedInCyclePtr?.deallocate(); depthPtr?.deallocate()
                 let cap = max(1, sCnt)
                 bNormPtr = .allocate(capacity: cap)
+                prevRNormPtr = .allocate(capacity: cap)
                 tolPtr = .allocate(capacity: cap)
                 convergedPtr = .allocate(capacity: cap)
                 activeInCyclePtr = .allocate(capacity: cap)
@@ -214,6 +217,7 @@ internal enum BatchedGMRES3D {
             let vP = vPtr.unsafelyUnwrapped
             let gP = gPtr.unsafelyUnwrapped
             let bNorm = bNormPtr.unsafelyUnwrapped
+            let prevRNorm = prevRNormPtr.unsafelyUnwrapped
             let tol = tolPtr.unsafelyUnwrapped
             let conv = convergedPtr.unsafelyUnwrapped
             let rhsBase = rhs.baseAddress.unsafelyUnwrapped
@@ -227,6 +231,7 @@ internal enum BatchedGMRES3D {
             for s in 0..<sysCount {
                 let bn = cblas_dznrm2(n, OpaquePointer(rhsBase.advanced(by: s * n)), 1)
                 bNorm[s] = bn
+                prevRNorm[s] = bn
                 let t = max(atol, rtol * bn)
                 tol[s] = t
                 if bn <= t {
@@ -275,10 +280,13 @@ internal enum BatchedGMRES3D {
                 let wP = wPtr.unsafelyUnwrapped
                 let vP = vPtr.unsafelyUnwrapped
                 let gP = gPtr.unsafelyUnwrapped
+                let bNorm = bNormPtr.unsafelyUnwrapped
+                let prevRNorm = prevRNormPtr.unsafelyUnwrapped
                 let tol = tolPtr.unsafelyUnwrapped
                 let conv = convergedPtr.unsafelyUnwrapped
                 let vStrideSys = (m + 1) * n
                 let gStrideSys = m + 1
+                let f32FloorScale = 12.0 * Float64(Float32.ulpOfOne)
                 var oneC = Complex128(real: 1.0, imag: 0.0)
 
                 for s in 0..<sysCount where !conv[s] {
@@ -290,7 +298,16 @@ internal enum BatchedGMRES3D {
                         cblas_zaxpy(n, OpaquePointer(oneP), OpaquePointer(rSub), 1, OpaquePointer(wSub), 1)
                     }
                     let rNorm = cblas_dznrm2(n, OpaquePointer(wSub), 1)
-                    if rNorm <= tol[s] {
+                    if !rNorm.isFinite {
+                        phase = .finished
+                        throw BEM.Error.maxIterations
+                    }
+                    let stagnatedAtF32Floor = (cycle >= 2)
+                        && (rNorm >= 0.80 * prevRNorm[s])
+                        && (rNorm <= max(tol[s] * 1.25, f32FloorScale * bNorm[s]))
+                    prevRNorm[s] = rNorm
+                    let acceptTol = (totalIter >= maxIter) ? (tol[s] * 1.25) : tol[s]
+                    if rNorm <= acceptTol || stagnatedAtF32Floor {
                         conv[s] = true
                         continue
                     }
@@ -308,6 +325,10 @@ internal enum BatchedGMRES3D {
                     phase = .finished
                     return nil
                 }
+                if totalIter >= maxIter {
+                    phase = .finished
+                    throw BEM.Error.maxIterations
+                }
                 return startCycle(invBaseAll: invBaseAll)
 
             case .awaitingArnoldi:
@@ -321,26 +342,21 @@ internal enum BatchedGMRES3D {
                 runBackSubstitution(invBaseAll: invBaseAll)
 
                 let conv = convergedPtr.unsafelyUnwrapped
-                var allConv = true
-                for s in 0..<sysCount where !conv[s] { allConv = false; break }
-                if allConv {
-                    phase = .finished
-                    return nil
-                }
-                if totalIter >= maxIter {
-                    phase = .finished
-                    throw BEM.Error.maxIterations
-                }
-
                 cycle += 1
                 let maskP = activeBatchMaskPtr.unsafelyUnwrapped
+                var anyUnconv = false
                 for b in 0..<batchCount {
-                    var anyUnconv = false
+                    var bUnconv = false
                     for c in 0..<rhsCount where !conv[b * rhsCount + c] {
-                        anyUnconv = true
+                        bUnconv = true
                         break
                     }
-                    maskP[b] = anyUnconv
+                    maskP[b] = bUnconv
+                    if bUnconv { anyUnconv = true }
+                }
+                if !anyUnconv {
+                    phase = .finished
+                    return nil
                 }
                 phase = .awaitingRestartResidual
                 return MatvecRequest(
@@ -536,9 +552,7 @@ internal enum BatchedGMRES3D {
             let gP = gPtr.unsafelyUnwrapped
             let ySm = ySmPtr.unsafelyUnwrapped
             let dx = dxPtr.unsafelyUnwrapped
-            let conv = convergedPtr.unsafelyUnwrapped
             let actCyc = activeInCyclePtr.unsafelyUnwrapped
-            let convCyc = convergedInCyclePtr.unsafelyUnwrapped
             let dep = depthPtr.unsafelyUnwrapped
 
             let vStrideSys = (m + 1) * n
@@ -580,10 +594,6 @@ internal enum BatchedGMRES3D {
                                 for i in 0..<n { xSub[i] = xSub[i] + invB[i] * dx[i] }
                             } else {
                                 cblas_zaxpy(n, OpaquePointer(oneP), OpaquePointer(dx), 1, OpaquePointer(xSub), 1)
-                            }
-
-                            if convCyc[s] {
-                                conv[s] = true
                             }
                         }
                     }

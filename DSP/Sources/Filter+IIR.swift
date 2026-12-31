@@ -216,6 +216,20 @@ extension Filter {
 					extract: extract
 				)
 			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids) {
+					return Kr<AnyStream<Element>, Sig, Sys>(
+						source: _weakenChildErased(source, targeting: ids),
+						systems: systems,
+						filterChannels: filterChannels,
+						bCount: bCount,
+						aCount: aCount,
+						extract: extract
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
+			}
 		}
 
 		/// Audio-rate time-varying IIR filter (`Ar`) via `KSP` `transversal_filter_active` (**strict division-last `/ a0`**),
@@ -332,6 +346,19 @@ extension Filter {
 					bCount: bCount,
 					aCount: aCount
 				)
+			}
+
+			public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any Stream {
+				if _streamContainsDirectClassAnchor(source, targeting: ids)
+					|| _streamContainsDirectClassAnchor(design, targeting: ids) {
+					return Ar<AnyStream<Element>, AnyStream<Element>>(
+						source: _weakenChildErased(source, targeting: ids),
+						design: _weakenChildErased(design, targeting: ids),
+						bCount: bCount,
+						aCount: aCount
+					)
+				}
+				return _weakeningBackEdges(targeting: ids)
 			}
 		}
 	}

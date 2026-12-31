@@ -11,7 +11,7 @@ import KSP
 prefix operator ∂
 
 public prefix func ∂ <S: DSP.Stream>(x: S) -> some DSP.Stream<S.Element> {
-	filter(x, sos: Model.Cascade.Rn.Section.raw(b: SIMD3<Float64>(1, 0, -1), a: SIMD3<Float64>(1, 1, 0)))
+	filter(x, sos: Model.Cascade.Rn.Section.raw(b: SIMD3<Float64>(1, -1, 0), a: SIMD3<Float64>(1, 0, 0)))
 }
 
 public enum Differentiation {
@@ -108,6 +108,17 @@ public enum Differentiation {
 				operand: _weakenStreamBackEdges(operand, targeting: ids),
 				reset: _weakenStreamBackEdges(reset, targeting: ids)
 			)
+		}
+
+		public func _weakeningBackEdgesErased(targeting ids: Set<ObjectIdentifier>) -> any DSP.Stream {
+			if _streamContainsDirectClassAnchor(operand, targeting: ids)
+				|| _streamContainsDirectClassAnchor(reset, targeting: ids) {
+				return Ar<AnyStream<Element>, AnyStream<Element>>(
+					operand: _weakenChildErased(operand, targeting: ids),
+					reset: _weakenChildErased(reset, targeting: ids)
+				)
+			}
+			return _weakeningBackEdges(targeting: ids)
 		}
 	}
 }
