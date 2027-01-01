@@ -60,6 +60,7 @@ int32_t psp_open_screen_cq_recommended_fir_length(double sample_rate_hz) {
 void psp_open_screen_cq_plan_destroy(PSPOpenScreenCQPlan *p) {
     if (!p) return;
     free(p->patches); free(p->sources); free(p->receivers);
+    free(p->receiver_dirs); free(p->receiver_polars); free(p->rx_dir_gain_zm);
     free(p->active_bins); free(p->active_k_real); free(p->active_k_imag_neg); free(p->active_aa_win);
     free(p->R_pz); free(p->exp_pos_ki_pz); free(p->exp_neg_ki_pz);
     free(p->g_inc_x); free(p->g_inc_y);
@@ -93,6 +94,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
     const simd_double3 *sources,
     int32_t source_count,
     const simd_double3 * _Nullable receivers,
+    const PSPOpenScreenReceiver3D * _Nullable dir_receivers,
     int32_t receiver_count,
     const double * _Nullable rim_detour_m,
     bool build_operator,
@@ -101,7 +103,7 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
     if (!cfg || !sources || source_count < 1 || patch_count < 0) {
         return NULL;
     }
-    if (build_radiation && (!receivers || receiver_count < 1)) return NULL;
+    if (build_radiation && ((!receivers && !dir_receivers) || receiver_count < 1)) return NULL;
     if (patch_count > 0 && !patches_in) return NULL;
 
     double const fs = (isfinite(cfg->sample_rate_hz) && cfg->sample_rate_hz > 0.0) ? cfg->sample_rate_hz : 48000.0;
@@ -216,7 +218,36 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
             psp_open_screen_cq_plan_destroy(p);
             return NULL;
         }
-        memcpy(p->receivers, receivers, (size_t)M * sizeof(simd_double3));
+        if (dir_receivers != NULL) {
+            bool any_polar = false;
+            for (int32_t ch = 0; ch < M; ++ch) {
+                p->receivers[ch] = dir_receivers[ch].position;
+                double const pol = isfinite(dir_receivers[ch].polar_pattern)
+                    ? oscq_clampd(dir_receivers[ch].polar_pattern, 0.0, 1.0)
+                    : 0.0;
+                if (pol > 1.0e-12) any_polar = true;
+            }
+            if (any_polar) {
+                p->receiver_dirs   = (simd_double3 *)calloc((size_t)M, sizeof(simd_double3));
+                p->receiver_polars = (double *)calloc((size_t)M, sizeof(double));
+                p->rx_dir_gain_zm  = (double *)calloc(zm_cnt, sizeof(double));
+                if (!p->receiver_dirs || !p->receiver_polars || !p->rx_dir_gain_zm) {
+                    psp_open_screen_cq_plan_destroy(p);
+                    return NULL;
+                }
+                for (int32_t ch = 0; ch < M; ++ch) {
+                    double const pol = isfinite(dir_receivers[ch].polar_pattern)
+                        ? oscq_clampd(dir_receivers[ch].polar_pattern, 0.0, 1.0)
+                        : 0.0;
+                    p->receiver_polars[ch] = pol;
+                    simd_double3 const raw_d = dir_receivers[ch].direction;
+                    double const d2 = simd_length_squared(raw_d);
+                    p->receiver_dirs[ch] = (d2 > 1.0e-24 && isfinite(d2)) ? (raw_d / sqrt(d2)) : (simd_double3){0.0, 0.0, 0.0};
+                }
+            }
+        } else {
+            memcpy(p->receivers, receivers, (size_t)M * sizeof(simd_double3));
+        }
     }
 
     double const f_nyq = 0.5 * fs;
@@ -329,7 +360,8 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
             for (int32_t ch = 0; ch < M; ++ch) {
                 size_t const idx = (size_t)z * (size_t)M + (size_t)ch;
                 double const det = (rim_detour_m != NULL && isfinite(rim_detour_m[idx])) ? fmax(0.0, rim_detour_m[idx]) : 0.0;
-                double const d = simd_distance(sources[z], receivers[ch]);
+                simd_double3 const arrival = sources[z] - p->receivers[ch];
+                double const d = simd_length(arrival);
                 if (d < min_dist) min_dist = d;
                 double const r_dir = fmax(OSCQ_MIN_FIELD_DIST_M, d);
                 p->dR_rim[idx] = det;
@@ -337,6 +369,11 @@ static PSPOpenScreenCQPlan * _Nullable oscq_patch_plan_create_internal(
                 p->p_free_amp_zm[idx] = (rho0 / (4.0 * M_PI * r_dir)) * exp(-k_imag_neg * r_dir);
                 p->rim_damp_zm[idx] = exp(-k_imag_neg * det);
                 p->max_r_lid[idx] = d + det;
+                if (p->rx_dir_gain_zm != NULL) {
+                    simd_double3 const rx_d = p->receiver_dirs[ch];
+                    bool const has_d = simd_length_squared(rx_d) > 0.5;
+                    p->rx_dir_gain_zm[idx] = oscq_receiver_polar_gain(rx_d, p->receiver_polars[ch], has_d, arrival);
+                }
             }
         }
         if (isfinite(cfg->advance_seconds) && cfg->advance_seconds >= 0.0) {
@@ -426,7 +463,7 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_plan_create(
 ) {
     return oscq_patch_plan_create_internal(
         cfg, patches, patch_count, quadrature_tolerance,
-        sources, source_count, receivers, receiver_count, rim_detour_m, true, true
+        sources, source_count, receivers, NULL, receiver_count, rim_detour_m, true, true
     );
 }
 
@@ -440,7 +477,7 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_operator_plan_create(
 ) {
     return oscq_patch_plan_create_internal(
         cfg, patches, patch_count, quadrature_tolerance,
-        sources, source_count, NULL, 0, NULL, true, false
+        sources, source_count, NULL, NULL, 0, NULL, true, false
     );
 }
 
@@ -457,7 +494,24 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_radiation_plan_create(
 ) {
     return oscq_patch_plan_create_internal(
         cfg, patches, patch_count, quadrature_tolerance,
-        sources, source_count, receivers, receiver_count, rim_detour_m, false, true
+        sources, source_count, receivers, NULL, receiver_count, rim_detour_m, false, true
+    );
+}
+
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_directional_radiation_plan_create(
+    const PSPOpenScreenCQConfig *cfg,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const PSPOpenScreenReceiver3D *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m
+) {
+    return oscq_patch_plan_create_internal(
+        cfg, patches, patch_count, quadrature_tolerance,
+        sources, source_count, NULL, receivers, receiver_count, rim_detour_m, false, true
     );
 }
 
@@ -475,7 +529,7 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_plan_create(
     if (panel_count > 0 && !tmp) return NULL;
     PSPOpenScreenCQPlan *plan = oscq_patch_plan_create_internal(
         cfg, tmp, panel_count, PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL,
-        sources, source_count, receivers, receiver_count, rim_detour_m, true, true
+        sources, source_count, receivers, NULL, receiver_count, rim_detour_m, true, true
     );
     free(tmp);
     return plan;
@@ -492,7 +546,7 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_operator_plan_create(
     if (panel_count > 0 && !tmp) return NULL;
     PSPOpenScreenCQPlan *plan = oscq_patch_plan_create_internal(
         cfg, tmp, panel_count, PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL,
-        sources, source_count, NULL, 0, NULL, true, false
+        sources, source_count, NULL, NULL, 0, NULL, true, false
     );
     free(tmp);
     return plan;
@@ -512,7 +566,7 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_radiation_plan_create(
     if (panel_count > 0 && !tmp) return NULL;
     PSPOpenScreenCQPlan *plan = oscq_patch_plan_create_internal(
         cfg, tmp, panel_count, PSP_OPEN_SCREEN_CQ_DEFAULT_QUAD_TOL,
-        sources, source_count, receivers, receiver_count, rim_detour_m, false, true
+        sources, source_count, receivers, NULL, receiver_count, rim_detour_m, false, true
     );
     free(tmp);
     return plan;

@@ -7,6 +7,26 @@
 import Foundation
 import Synchronization
 
+/// Single MIDI channel declaration published in MIDI-CI Property Exchange `ChannelList` (`M2-105-UM`).
+public struct MIDICIChannelDescriptor: Sendable, Equatable, Codable {
+	/// Display title for this MIDI channel (e.g. `"Great"`, `"Swell"`, `"Choir"`, `"Pedal"`).
+	public var title: String
+	/// 1-based MIDI channel number (`1...16`).
+	public var channel: UInt8
+	/// Optional per-channel program title overriding `activeProgramTitle` when set.
+	public var programTitle: String?
+
+	public init(
+		title: String,
+		channel: UInt8,
+		programTitle: String? = nil
+	) {
+		self.title = title
+		self.channel = min(max(channel, 1), 16)
+		self.programTitle = programTitle
+	}
+}
+
 /// Device identity and Property Exchange limits published over MIDI-CI Discovery & `DeviceInfo`.
 public struct MIDICIDeviceConfiguration: Sendable, Equatable, Codable {
 	/// 3-byte MIDI Manufacturer SysEx ID (`0x7D, 0x00, 0x00` non-commercial/educational default, or assigned 1-byte `[id, 0, 0]` / 3-byte `[0x00, msb, lsb]`).
@@ -20,6 +40,9 @@ public struct MIDICIDeviceConfiguration: Sendable, Equatable, Codable {
 	public var versionString: String
 	public var productInstanceID: String
 	public var channelTitle: String
+	/// Optional multi-channel declarations for `ChannelList` (e.g. multi-manual organ Great/Swell/Choir/Pedal).
+	/// When `nil` or empty, `ChannelList` falls back to a single channel `1` named `channelTitle`.
+	public var channels: [MIDICIChannelDescriptor]?
 	public var maxSysExSize: UInt32
 	public var maxSimultaneousRequests: UInt8
 	public var maxPayloadBytesPerChunk: Int
@@ -35,6 +58,7 @@ public struct MIDICIDeviceConfiguration: Sendable, Equatable, Codable {
 		versionString: String = "1.0.0",
 		productInstanceID: String = "tools.ars.instrument",
 		channelTitle: String = "Main",
+		channels: [MIDICIChannelDescriptor]? = nil,
 		maxSysExSize: UInt32 = 4_096,
 		maxSimultaneousRequests: UInt8 = 8,
 		maxPayloadBytesPerChunk: Int = 512
@@ -53,6 +77,7 @@ public struct MIDICIDeviceConfiguration: Sendable, Equatable, Codable {
 		self.versionString = versionString
 		self.productInstanceID = String(productInstanceID.prefix(42))
 		self.channelTitle = channelTitle
+		self.channels = channels
 		self.maxSysExSize = max(256, min(UInt32(kMIDIUInteger28Max), maxSysExSize))
 		self.maxSimultaneousRequests = max(1, min(127, maxSimultaneousRequests))
 		self.maxPayloadBytesPerChunk = max(128, min(4_096, maxPayloadBytesPerChunk))
@@ -324,6 +349,84 @@ public final class MIDICIPropertyResponder: Sendable {
 		}
 	}
 
+	/// Updates the published multi-channel list (`ChannelList`), pushing live `0x38` subscription updates
+	/// to any subscribed MIDI-CI controllers when changed.
+	@discardableResult
+	public func updateChannels(
+		_ newChannels: [MIDICIChannelDescriptor]?,
+		activeProgramTitle: String? = nil
+	) -> [(group: UInt8, payload: [UInt8])] {
+		let (outbound, sink) = state.withLock { st -> ([(group: UInt8, payload: [UInt8])], (@Sendable (UInt8, [UInt8]) -> Void)?) in
+			let programChanged = activeProgramTitle != nil && st.activeProgramTitle != activeProgramTitle
+			let channelsChanged = st.config.channels != newChannels
+			if let activeProgramTitle {
+				st.activeProgramTitle = activeProgramTitle
+			}
+			guard channelsChanged || programChanged else {
+				return ([], nil)
+			}
+			st.config.channels = newChannels
+			let notifications = Self.buildSubscriptionPushes(
+				forResources: ["ChannelList"],
+				state: &st
+			)
+			return (notifications, st.notificationSink)
+		}
+		if let sink {
+			for item in outbound {
+				sink(item.group, item.payload)
+			}
+		}
+		return outbound
+	}
+
+	private static func buildSubscriptionPushes(
+		forResources targetResources: Set<String>,
+		state st: inout State
+	) -> [(group: UInt8, payload: [UInt8])] {
+		var notifications: [(group: UInt8, payload: [UInt8])] = []
+		for sub in st.subscriptions.values where targetResources.contains(sub.resource) {
+			guard let rawJSON = Self.buildResourceJSONData(
+				resource: sub.resource,
+				resId: sub.resId,
+				offset: nil,
+				limit: nil,
+				state: st
+			)?.data else { continue }
+
+			let useMcoded7 = sub.mutualEncoding == "Mcoded7"
+			let encodedBody = useMcoded7
+				? MIDICIMcoded7.encode(Array(rawJSON))
+				: MIDICIFraming.encodeJSONDataToASCII7(rawJSON)
+
+			let pushHdr = PESubscriptionPushHeader(
+				command: "full",
+				subscribeId: sub.subscribeId,
+				mutualEncoding: useMcoded7 ? "Mcoded7" : nil
+			)
+			guard let hdrJSON = try? JSONEncoder().encode(pushHdr) else { continue }
+			let hdrBytes = MIDICIFraming.encodeJSONDataToASCII7(hdrJSON)
+
+			let reqID = st.outboundRequestID & 0x7F
+			st.outboundRequestID = (st.outboundRequestID &+ 1) & 0x7F
+			let maxChunk = Self.effectiveChunkLimit(for: sub.subscriberMUID, state: st)
+			let payloads = Self.buildPEChunkedMessages(
+				subID2: UInt8(MIDICIPropertyExchangeMessageType.subscription.rawValue),
+				ciVersion: sub.ciVersion,
+				sourceMUID: st.muid,
+				destMUID: sub.subscriberMUID,
+				requestID: reqID,
+				headerBytes: hdrBytes,
+				bodyBytes: encodedBody,
+				maxBodyBytesPerChunk: maxChunk
+			)
+			for p in payloads {
+				notifications.append((sub.group, p))
+			}
+		}
+		return notifications
+	}
+
 	/// Updates the published CC / controller list and active preset title, returning any spontaneous subscription update payloads
 	/// (`0x38` `Subscription` messages) for connected MIDI-CI subscribers and forwarding them to `notificationSink` if set.
 	@discardableResult
@@ -342,50 +445,15 @@ public final class MIDICIPropertyResponder: Sendable {
 			}
 			st.controllers = newControllers
 
-			var notifications: [(group: UInt8, payload: [UInt8])] = []
-			for sub in st.subscriptions.values {
-				let matchesCtrl = ctrlChanged && (sub.resource == "AllCtrlList" || sub.resource == "ChCtrlList")
-				let matchesChan = programChanged && sub.resource == "ChannelList"
-				guard matchesCtrl || matchesChan else { continue }
-
-				guard let rawJSON = Self.buildResourceJSONData(
-					resource: sub.resource,
-					resId: sub.resId,
-					offset: nil,
-					limit: nil,
-					state: st
-				)?.data else { continue }
-
-				let useMcoded7 = sub.mutualEncoding == "Mcoded7"
-				let encodedBody = useMcoded7
-					? MIDICIMcoded7.encode(Array(rawJSON))
-					: MIDICIFraming.encodeJSONDataToASCII7(rawJSON)
-
-				let pushHdr = PESubscriptionPushHeader(
-					command: "full",
-					subscribeId: sub.subscribeId,
-					mutualEncoding: useMcoded7 ? "Mcoded7" : nil
-				)
-				guard let hdrJSON = try? JSONEncoder().encode(pushHdr) else { continue }
-				let hdrBytes = MIDICIFraming.encodeJSONDataToASCII7(hdrJSON)
-
-				let reqID = st.outboundRequestID & 0x7F
-				st.outboundRequestID = (st.outboundRequestID &+ 1) & 0x7F
-				let maxChunk = Self.effectiveChunkLimit(for: sub.subscriberMUID, state: st)
-				let payloads = Self.buildPEChunkedMessages(
-					subID2: UInt8(MIDICIPropertyExchangeMessageType.subscription.rawValue),
-					ciVersion: sub.ciVersion,
-					sourceMUID: st.muid,
-					destMUID: sub.subscriberMUID,
-					requestID: reqID,
-					headerBytes: hdrBytes,
-					bodyBytes: encodedBody,
-					maxBodyBytesPerChunk: maxChunk
-				)
-				for p in payloads {
-					notifications.append((sub.group, p))
-				}
+			var targets: Set<String> = []
+			if ctrlChanged {
+				targets.insert("AllCtrlList")
+				targets.insert("ChCtrlList")
 			}
+			if programChanged {
+				targets.insert("ChannelList")
+			}
+			let notifications = Self.buildSubscriptionPushes(forResources: targets, state: &st)
 			return (notifications, st.notificationSink)
 		}
 		if let sink {
@@ -781,13 +849,24 @@ public final class MIDICIPropertyResponder: Sendable {
 			return (data, nil)
 
 		case "ChannelList":
-			let channels = [
-				PEChannelEntry(
-					title: state.config.channelTitle,
-					channel: 1,
-					programTitle: state.activeProgramTitle
-				)
-			]
+			let channels: [PEChannelEntry]
+			if let custom = state.config.channels, !custom.isEmpty {
+				channels = custom.map { desc in
+					PEChannelEntry(
+						title: desc.title,
+						channel: Int(min(max(desc.channel, 1), 16)),
+						programTitle: desc.programTitle ?? state.activeProgramTitle
+					)
+				}
+			} else {
+				channels = [
+					PEChannelEntry(
+						title: state.config.channelTitle,
+						channel: 1,
+						programTitle: state.activeProgramTitle
+					)
+				]
+			}
 			guard let data = try? encoder.encode(channels) else { return nil }
 			return (data, nil)
 

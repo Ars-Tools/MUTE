@@ -49,6 +49,15 @@ typedef struct {
     double inner_gate;        ///< [0..1] gate multiplying `smoothstep(0.005, 0.08, (-cos_m)*(-cos_s))` for `H_refl`
 } PSPOpenScreenPatch3D;
 
+/// 1st-order directional 3D receiver matching `GA.Transducer3D`:
+/// `G(theta) = (1 - polar_pattern) + polar_pattern * cos(theta)`, where `theta` is the angle
+/// between `direction` and the incoming arrival ray pointing from `position` toward the source/scatterer.
+typedef struct {
+    simd_double3 position;    ///< Receiver 3D position [m]
+    simd_double3 direction;   ///< 3D aim direction vector (normalized internally; zero -> isotropic term only)
+    double polar_pattern;     ///< [0..1]: 0=omni, 0.25=subcardioid, 0.5=cardioid, ~0.634=supercardioid, 0.75=hypercardioid, 1=figure-8
+} PSPOpenScreenReceiver3D;
+
 /// Convert a rectangular `PSPOpenScreenPanel3D` into an exact 4-corner `PSPOpenScreenPatch3D`.
 PSPOpenScreenPatch3D psp_open_screen_patch_from_panel(const PSPOpenScreenPanel3D *panel);
 
@@ -190,6 +199,18 @@ PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_radiation_plan_create(
     const simd_double3 *sources,
     int32_t source_count,
     const simd_double3 *receivers,
+    int32_t receiver_count,
+    const double * _Nullable rim_detour_m
+);
+
+PSPOpenScreenCQPlan * _Nullable psp_open_screen_cq_patch_directional_radiation_plan_create(
+    const PSPOpenScreenCQConfig *config,
+    const PSPOpenScreenPatch3D * _Nullable patches,
+    int32_t patch_count,
+    double quadrature_tolerance,
+    const simd_double3 *sources,
+    int32_t source_count,
+    const PSPOpenScreenReceiver3D *receivers,
     int32_t receiver_count,
     const double * _Nullable rim_detour_m
 );

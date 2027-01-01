@@ -87,6 +87,21 @@ static inline double oscq_smoothstep(double edge0, double edge1, double x) {
     return t * t * (3.0 - 2.0 * t);
 }
 
+/// Evaluate 1st-order polar receiver sensitivity `G(theta) = (1 - p) + p * cos(theta)`
+/// along `arrival_vec` pointing from receiver toward the incoming source/scatterer.
+static inline double oscq_receiver_polar_gain(
+    simd_double3 dir_unit,
+    double polar,
+    bool has_dir,
+    simd_double3 arrival_vec
+) {
+    if (polar <= 1.0e-12) return 1.0;
+    double const len2 = simd_length_squared(arrival_vec);
+    if (!has_dir || len2 <= 1.0e-24) return 1.0 - polar;
+    double const cos_th = oscq_clampd(simd_dot(dir_unit, arrival_vec) / sqrt(len2), -1.0, 1.0);
+    return fma(polar, cos_th, 1.0 - polar);
+}
+
 static SIMD_CFUNC simd_double4 oscq_sin_cw_d4(simd_double4 x) {
     const double inv_pi = 0x1.45f306dc9c883p-2;
     const double pi_1   = 0x1.921fb50000000p+1;
@@ -207,6 +222,7 @@ typedef struct {
     double detour_damp;       ///< Base `exp(-k_imag_neg * detour_m)`
     double spread_ratio;      ///< `R_dir / (R_dir + detour_m)` along diffracted path (`0` if closed surface)
     double shadow_blend;      ///< Smooth `[0..1]` transition across `5 mm` exterior rim seam
+    double rim_rx_gain;       ///< 1st-order directional receiver gain along Fermat rim arrival ray (`1.0` when omni)
 } OSCQDirectShadowZM;
 
 struct PSPOpenScreenCQPlan {
@@ -248,6 +264,9 @@ struct PSPOpenScreenCQPlan {
     OSCQPatch3D * _Nullable patches;
     simd_double3 * _Nullable sources;
     simd_double3 * _Nullable receivers;
+    simd_double3 * _Nullable receiver_dirs;
+    double * _Nullable receiver_polars;
+    double * _Nullable rx_dir_gain_zm;
 
     int32_t * _Nullable active_bins;
     double * _Nullable active_k_real;

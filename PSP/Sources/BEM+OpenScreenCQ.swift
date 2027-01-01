@@ -769,6 +769,154 @@ extension BEM {
         )
     }
 
+    /// Synthesize full-band (`0 .. fs/2`) causal separated `(H_dir, H_refl)` FIRs from general 3/4-vertex planar patches
+    /// for 1st-order directional `GA.Transducer3D` microphones (`G(θ) = (1 - p) + p cos(θ)`).
+    public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
+        patches: Array<OpenScreenPatch3D>,
+        sources: Array<BaffledVolumeSource3D>,
+        receivers: Array<GA.Transducer3D>,
+        sampleRate: Float64 = 48_000.0,
+        firLength: Int? = nil,
+        speedOfSound: Float64 = 343.0,
+        airDensity: Float64? = nil,
+        advanceSeconds: Float64? = nil,
+        laplaceDamping: Float64? = nil,
+        maxFrequencyHz: Float64? = nil,
+        quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
+        baffleCutoffRadPerSec: Float64? = nil,
+        rimDetours: Array<Float64>? = nil,
+        enclosure: OpenScreenEnclosureTransfer? = nil,
+        solver: Solver,
+        cache: OpenScreenCQCache? = nil
+    ) throws -> OpenScreenCQResult {
+        precondition(!sources.isEmpty && !receivers.isEmpty)
+        let key = OpenScreenSolvedDensities.makeKey(
+            patches: patches,
+            panels: [],
+            sources: sources,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            speedOfSound: speedOfSound,
+            airDensity: airDensity,
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
+        )
+        return try synthesizeWithKey(
+            key: key,
+            directionalReceivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder,
+            solver: solver,
+            cache: cache
+        )
+    }
+
+    /// Synthesize full-band (`0 .. fs/2`) causal separated `(H_dir, H_refl)` FIRs from oriented rectangular 3D panels
+    /// for 1st-order directional `GA.Transducer3D` microphones (`G(θ) = (1 - p) + p cos(θ)`).
+    public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
+        panels: Array<OpenScreenPanel3D>,
+        sources: Array<BaffledVolumeSource3D>,
+        receivers: Array<GA.Transducer3D>,
+        sampleRate: Float64 = 48_000.0,
+        firLength: Int? = nil,
+        speedOfSound: Float64 = 343.0,
+        airDensity: Float64? = nil,
+        advanceSeconds: Float64? = nil,
+        laplaceDamping: Float64? = nil,
+        maxFrequencyHz: Float64? = nil,
+        quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
+        baffleCutoffRadPerSec: Float64? = nil,
+        rimDetours: Array<Float64>? = nil,
+        enclosure: OpenScreenEnclosureTransfer? = nil,
+        solver: Solver,
+        cache: OpenScreenCQCache? = nil
+    ) throws -> OpenScreenCQResult {
+        precondition(!sources.isEmpty && !receivers.isEmpty)
+        let key = OpenScreenSolvedDensities.makeKey(
+            patches: panels.map(OpenScreenPatch3D.init(panel:)),
+            panels: panels,
+            sources: sources,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            speedOfSound: speedOfSound,
+            airDensity: airDensity,
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            cqBDF2Oversample: cqBDF2Oversample
+        )
+        return try synthesizeWithKey(
+            key: key,
+            directionalReceivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder,
+            solver: solver,
+            cache: cache
+        )
+    }
+
+    /// Synthesize causal, separated `(H_dir, H_refl)` FIR filters for an arbitrary 3D zero-thickness open screen mesh
+    /// for 1st-order directional `GA.Transducer3D` microphones (`G(θ) = (1 - p) + p cos(θ)`).
+    public static func synthesizeOpenScreenCQ<Solver: BEM.SolverStrategy>(
+        screen: Geometry3D.Mesh,
+        sources: Array<BaffledVolumeSource3D>,
+        receivers: Array<GA.Transducer3D>,
+        sampleRate: Float64 = 48_000.0,
+        firLength: Int = 512,
+        speedOfSound: Float64 = 343.0,
+        advanceSeconds: Float64? = nil,
+        laplaceDamping: Float64? = nil,
+        maxFrequencyHz: Float64? = nil,
+        maxPatchSpan: Float64? = nil,
+        quadratureTolerance: Float64 = 1e-6,
+        maxNearWavenumber: Float64? = nil,
+        radiationQuadratureOrder: Int = 5,
+        cqBDF2Oversample: Int = 32,
+        options: BEM.IndirectOptions = .init(formulation: .doubleLayer, normalOrientation: .outwardFromDomain),
+        solver: Solver,
+        cache: OpenScreenCQCache? = nil
+    ) throws -> OpenScreenCQResult {
+        var patches = extractPatches(from: screen, maxSpan: maxPatchSpan)
+        if options.normalOrientation == .intoDomain {
+            for i in patches.indices {
+                patches[i].flipOrientation()
+            }
+        }
+        return try synthesizeOpenScreenCQ(
+            patches: patches,
+            sources: sources,
+            receivers: receivers,
+            sampleRate: sampleRate,
+            firLength: firLength,
+            speedOfSound: speedOfSound,
+            advanceSeconds: advanceSeconds,
+            laplaceDamping: laplaceDamping,
+            maxFrequencyHz: maxFrequencyHz,
+            quadratureTolerance: quadratureTolerance,
+            maxNearWavenumber: maxNearWavenumber,
+            radiationQuadratureOrder: radiationQuadratureOrder,
+            cqBDF2Oversample: cqBDF2Oversample,
+            solver: solver,
+            cache: cache
+        )
+    }
+
     /// Lock-free, 100% RT-safe zero-latency dual-path partitioned MIMO convolver (`DSP.DualPathMIMOConvolver`).
     public final class OpenScreenConvolver: @unchecked Sendable {
         public static let maxZones: Int = MIMOConvolver.maxInputs

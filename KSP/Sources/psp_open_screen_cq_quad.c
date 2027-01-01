@@ -387,6 +387,10 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
         size_t const z_pad = (size_t)z * (size_t)p->panel_pad;
         for (int32_t ch = 0; ch < M; ++ch) {
             simd_double3 const vm = p->receivers[ch];
+            bool const has_polar = (p->receiver_polars != NULL && p->receiver_polars[ch] > 1.0e-12);
+            double const rx_polar = has_polar ? p->receiver_polars[ch] : 0.0;
+            simd_double3 const rx_dir = has_polar ? p->receiver_dirs[ch] : (simd_double3){0.0, 0.0, 0.0};
+            bool const rx_has_dir = has_polar && (simd_length_squared(rx_dir) > 0.5);
             size_t const zm_idx = (size_t)z * (size_t)M + (size_t)ch;
             double max_path = p->max_r_lid[zm_idx];
 
@@ -459,12 +463,16 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
 
                         double const area_q = u_w[iu] * v_w[iv] * jac;
                         double const sph_shape = (r_c / R_s) * inv_eta;
+                        double base_q = sph_shape * area_q * inv_4pi * (simd_dot(d_mic, pan->n) / (R_m2 * R_m)) * exp(-ki * r_tot);
+                        if (has_polar) {
+                            base_q *= oscq_receiver_polar_gain(rx_dir, rx_polar, rx_has_dir, -d_mic);
+                        }
                         rt_s[q] = r_tot;
                         rm_s[q] = R_m;
                         re_s[q] = 1.0 + ki * R_m;
                         gx_s[q] = 0.5 * u_w[iu] * simd_dot(grad_tot, du_xi);
                         gy_s[q] = 0.5 * v_w[iv] * simd_dot(grad_tot, dv_eta);
-                        bd_s[q] = sph_shape * area_q * inv_4pi * (simd_dot(d_mic, pan->n) / (R_m2 * R_m)) * exp(-ki * r_tot);
+                        bd_s[q] = base_q;
                         q++;
                     }
                 }
@@ -583,6 +591,7 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
                 double detour_m = 0.0;
                 double spread_ratio = 0.0;
                 double shadow_blend = 1.0;
+                double rim_rx_gain = (p->rx_dir_gain_zm != NULL) ? p->rx_dir_gain_zm[zm_idx] : 1.0;
 
                 if (rim_edges != NULL && rim_cnt > 0) {
                     double min_fermat = DBL_MAX;
@@ -636,6 +645,11 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
                     double const obliq = sqrt(cos_s_q * cos_m_q);
                     spread_ratio = (r_dir / fmax(OSCQ_MIN_FIELD_DIST_M, r_dir + detour_m)) * obliq;
                     shadow_blend = oscq_smoothstep(0.0, 5.0e-3, min_rim_dist);
+                    if (p->receiver_polars != NULL && p->receiver_polars[ch] > 1.0e-12) {
+                        simd_double3 const rx_d = p->receiver_dirs[ch];
+                        bool const has_d = simd_length_squared(rx_d) > 0.5;
+                        rim_rx_gain = oscq_receiver_polar_gain(rx_d, p->receiver_polars[ch], has_d, best_q - vm);
+                    }
                     if (r_seg + detour_m > p->max_r_lid[zm_idx]) {
                         p->max_r_lid[zm_idx] = r_seg + detour_m;
                     }
@@ -647,7 +661,8 @@ bool oscq_build_radiation_pools(PSPOpenScreenCQPlan *p) {
                     .detour_m     = detour_m,
                     .detour_damp  = exp(-ki * detour_m),
                     .spread_ratio = spread_ratio,
-                    .shadow_blend = shadow_blend
+                    .shadow_blend = shadow_blend,
+                    .rim_rx_gain  = rim_rx_gain
                 };
             }
         }

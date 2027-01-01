@@ -662,7 +662,9 @@ bool psp_open_screen_cq_synthesize_from_densities(
                         rim_diff = ((p->rim_damp_zm[zm_idx] * rim_dki) * (c_rim + I * s_rim))
                                  / csqrt(1.0 + (2.0 / M_PI) * I * k_c * detour);
                     }
-                    double _Complex const p_free = ((p->p_free_amp_zm[zm_idx] * free_dki) * (c_dir + I * s_dir)) * rim_diff;
+                    double _Complex const p_free_raw = ((p->p_free_amp_zm[zm_idx] * free_dki) * (c_dir + I * s_dir)) * rim_diff;
+                    double const g_dir = (p->rx_dir_gain_zm != NULL) ? p->rx_dir_gain_zm[zm_idx] : 1.0;
+                    double _Complex const p_free = (p->rx_dir_gain_zm != NULL) ? (g_dir * p_free_raw) : p_free_raw;
                     double _Complex p_dir_tot = p_free + p_scat_dir;
 
                     if (p->shadow_zm != NULL && p->shadow_zm[zm_idx].omega_cross > 0.0) {
@@ -688,7 +690,9 @@ bool psp_open_screen_cq_synthesize_from_densities(
                             double _Complex const denom_erfc = csqrt(pi_s_dr) + csqrt(pi_s_dr + 4.0);
                             d_edge = ((sh->detour_damp * edg_dki * sh->spread_ratio) * (c_edg + I * s_edg)) / denom_erfc;
                         }
-                        double _Complex const p_occ = p_free * (t_mass + d_edge);
+                        double _Complex const p_occ = (p->rx_dir_gain_zm != NULL)
+                            ? (p_free_raw * (g_dir * t_mass + sh->rim_rx_gain * d_edge))
+                            : (p_free * (t_mass + d_edge));
                         double _Complex const p_asymp = (1.0 - sh->shadow_blend) * p_free + sh->shadow_blend * p_occ;
                         p_dir_tot = w_lp * p_dir_tot + w_hp * p_asymp;
                     }

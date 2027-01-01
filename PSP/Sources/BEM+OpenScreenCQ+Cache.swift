@@ -360,18 +360,7 @@ extension BEM {
         solver: Solver,
         cache: OpenScreenCQCache?
     ) throws -> OpenScreenCQResult {
-        let solved: OpenScreenSolvedDensities
-        if let cache {
-            if let hit = cache.lookup(key) {
-                solved = hit
-            } else {
-                let computed = try solveOpenScreenCQDensities(key: key, solver: solver)
-                cache.store(computed)
-                solved = computed
-            }
-        } else {
-            solved = try solveOpenScreenCQDensities(key: key, solver: solver)
-        }
+        let solved = try resolveSolvedDensities(key: key, solver: solver, cache: cache)
         return try synthesizeOpenScreenCQ(
             solved: solved,
             receivers: receivers,
@@ -381,6 +370,45 @@ extension BEM {
             enclosure: enclosure,
             radiationQuadratureOrder: radiationQuadratureOrder
         )
+    }
+
+    internal static func synthesizeWithKey<Solver: BEM.SolverStrategy>(
+        key: OpenScreenSolvedDensities.Key,
+        directionalReceivers receivers: Array<GA.Transducer3D>,
+        advanceSeconds: Float64?,
+        baffleCutoffRadPerSec: Float64?,
+        rimDetours: Array<Float64>?,
+        enclosure: OpenScreenEnclosureTransfer?,
+        radiationQuadratureOrder: Int = 5,
+        solver: Solver,
+        cache: OpenScreenCQCache?
+    ) throws -> OpenScreenCQResult {
+        let solved = try resolveSolvedDensities(key: key, solver: solver, cache: cache)
+        return try synthesizeOpenScreenCQ(
+            solved: solved,
+            receivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder
+        )
+    }
+
+    private static func resolveSolvedDensities<Solver: BEM.SolverStrategy>(
+        key: OpenScreenSolvedDensities.Key,
+        solver: Solver,
+        cache: OpenScreenCQCache?
+    ) throws -> OpenScreenSolvedDensities {
+        if let cache {
+            if let hit = cache.lookup(key) {
+                return hit
+            }
+            let computed = try solveOpenScreenCQDensities(key: key, solver: solver)
+            cache.store(computed)
+            return computed
+        }
+        return try solveOpenScreenCQDensities(key: key, solver: solver)
     }
 
     internal static func solveOpenScreenCQDensities<Solver: BEM.SolverStrategy>(
@@ -492,7 +520,7 @@ extension BEM {
         )
     }
 
-    /// Stage 2 (Zero-GMRES / Zero-Metal Field Radiation): Synthesize causal separated `(H_dir, H_refl)` FIRs
+    /// Stage 2 (Zero-GMRES / Zero-Metal Field Radiation, Omnidirectional): Synthesize causal separated `(H_dir, H_refl)` FIRs
     /// at arbitrary `receivers` directly from pre-solved `OpenScreenSolvedDensities`.
     public static func synthesizeOpenScreenCQ(
         solved: OpenScreenSolvedDensities,
@@ -503,11 +531,57 @@ extension BEM {
         enclosure: OpenScreenEnclosureTransfer? = nil,
         radiationQuadratureOrder: Int = 5
     ) throws -> OpenScreenCQResult {
+        try synthesizeSolvedInternal(
+            solved: solved,
+            omniReceivers: receivers,
+            directionalReceivers: nil,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder
+        )
+    }
+
+    /// Stage 2 (Zero-GMRES / Zero-Metal Field Radiation, 1st-Order Directional `GA.Transducer3D`):
+    /// Synthesize causal separated `(H_dir, H_refl)` FIRs at arbitrary 1st-order directional microphones
+    /// (`G(θ) = (1 - p) + p cos(θ)` matching `GA.Transducer3D`) directly from receiver-independent `OpenScreenSolvedDensities`.
+    public static func synthesizeOpenScreenCQ(
+        solved: OpenScreenSolvedDensities,
+        receivers: Array<GA.Transducer3D>,
+        advanceSeconds: Float64? = nil,
+        baffleCutoffRadPerSec: Float64? = nil,
+        rimDetours: Array<Float64>? = nil,
+        enclosure: OpenScreenEnclosureTransfer? = nil,
+        radiationQuadratureOrder: Int = 5
+    ) throws -> OpenScreenCQResult {
+        try synthesizeSolvedInternal(
+            solved: solved,
+            omniReceivers: nil,
+            directionalReceivers: receivers,
+            advanceSeconds: advanceSeconds,
+            baffleCutoffRadPerSec: baffleCutoffRadPerSec,
+            rimDetours: rimDetours,
+            enclosure: enclosure,
+            radiationQuadratureOrder: radiationQuadratureOrder
+        )
+    }
+
+    private static func synthesizeSolvedInternal(
+        solved: OpenScreenSolvedDensities,
+        omniReceivers: Array<SIMD3<Float64>>?,
+        directionalReceivers: Array<GA.Transducer3D>?,
+        advanceSeconds: Float64?,
+        baffleCutoffRadPerSec: Float64?,
+        rimDetours: Array<Float64>?,
+        enclosure: OpenScreenEnclosureTransfer?,
+        radiationQuadratureOrder: Int
+    ) throws -> OpenScreenCQResult {
         BEM.installKSPHooks()
-        precondition(!receivers.isEmpty && !solved.sources.isEmpty)
+        let mCount = omniReceivers?.count ?? directionalReceivers?.count ?? 0
+        precondition(mCount > 0 && !solved.sources.isEmpty)
         let key = solved.key
         let zCount = solved.numSources
-        let mCount = receivers.count
         let nPan = solved.numPanels
         let resolvedFIR = key.firLength
         let c0 = key.speedOfSound
@@ -544,7 +618,44 @@ extension BEM {
 
         let radPlanOpt: OpaquePointer? = cSources.withUnsafeBufferPointer { srcBuf in
             let srcPtr = srcBuf.baseAddress.unsafelyUnwrapped
-            return receivers.withUnsafeBufferPointer { recBuf in
+            if let dirRecs = directionalReceivers {
+                let cRecs = dirRecs.map { rx in
+                    PSPOpenScreenReceiver3D(
+                        position: rx.position,
+                        direction: rx.direction,
+                        polar_pattern: rx.polarPattern
+                    )
+                }
+                return cRecs.withUnsafeBufferPointer { recBuf in
+                    let recPtr = recBuf.baseAddress.unsafelyUnwrapped
+                    func createWithPatches(_ patPtr: UnsafePointer<PSPOpenScreenPatch3D>?, _ patCnt: Int32) -> OpaquePointer? {
+                        if let validDetours {
+                            return validDetours.withUnsafeBufferPointer { detBuf in
+                                psp_open_screen_cq_patch_directional_radiation_plan_create(
+                                    &cfg, patPtr, patCnt, key.quadratureTolerance,
+                                    srcPtr, Int32(zCount),
+                                    recPtr, Int32(mCount),
+                                    detBuf.baseAddress
+                                )
+                            }
+                        }
+                        return psp_open_screen_cq_patch_directional_radiation_plan_create(
+                            &cfg, patPtr, patCnt, key.quadratureTolerance,
+                            srcPtr, Int32(zCount),
+                            recPtr, Int32(mCount),
+                            nil
+                        )
+                    }
+                    if cPatches.isEmpty {
+                        return createWithPatches(nil, 0)
+                    }
+                    return cPatches.withUnsafeBufferPointer { patBuf in
+                        createWithPatches(patBuf.baseAddress, Int32(nPan))
+                    }
+                }
+            }
+            guard let omniRecs = omniReceivers else { return nil }
+            return omniRecs.withUnsafeBufferPointer { recBuf in
                 let recPtr = recBuf.baseAddress.unsafelyUnwrapped
                 func createWithPatches(_ patPtr: UnsafePointer<PSPOpenScreenPatch3D>?, _ patCnt: Int32) -> OpaquePointer? {
                     if let validDetours {
@@ -556,21 +667,19 @@ extension BEM {
                                 detBuf.baseAddress
                             )
                         }
-                    } else {
-                        return psp_open_screen_cq_patch_radiation_plan_create(
-                            &cfg, patPtr, patCnt, key.quadratureTolerance,
-                            srcPtr, Int32(zCount),
-                            recPtr, Int32(mCount),
-                            nil
-                        )
                     }
+                    return psp_open_screen_cq_patch_radiation_plan_create(
+                        &cfg, patPtr, patCnt, key.quadratureTolerance,
+                        srcPtr, Int32(zCount),
+                        recPtr, Int32(mCount),
+                        nil
+                    )
                 }
                 if cPatches.isEmpty {
                     return createWithPatches(nil, 0)
-                } else {
-                    return cPatches.withUnsafeBufferPointer { patBuf in
-                        createWithPatches(patBuf.baseAddress, Int32(nPan))
-                    }
+                }
+                return cPatches.withUnsafeBufferPointer { patBuf in
+                    createWithPatches(patBuf.baseAddress, Int32(nPan))
                 }
             }
         }
