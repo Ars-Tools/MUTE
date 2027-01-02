@@ -135,7 +135,8 @@ extension FEM {
 			}
 
 			public static func fromMembrane(
-				_ membrane: Membrane2D, planeZ: Float64 = 0.0, offsetXY: SIMD2<Float64> = .zero,
+				_ membrane: Membrane2D, includeSlopePorts: Bool = false,
+				planeZ: Float64 = 0.0, offsetXY: SIMD2<Float64> = .zero,
 				cavityBacked: Bool = true, outwardNormalSign: Float64 = 1.0
 			) -> Self {
 				let sign = (outwardNormalSign >= 0.0) ? 1.0 : -1.0
@@ -154,9 +155,24 @@ extension FEM {
 					}
 					quad.append((SIMD3(ctr2.x, ctr2.y, planeZ), aw))
 				}
+				let pIn = membrane.pins.count
+				let pOut = includeSlopePorts ? (2 * pIn) : pIn
+				let pMat: [Float64]
+				if includeSlopePorts {
+					var mat = [Float64](repeating: 0.0, count: pOut * mCount)
+					for p in 0..<pIn {
+						for m in 0..<mCount {
+							mat[(2 * p) * mCount + m] = membrane.pinToMode[p * mCount + m]
+							mat[(2 * p + 1) * mCount + m] = membrane.slopeToMode[p * mCount + m]
+						}
+					}
+					pMat = mat
+				} else {
+					pMat = membrane.pinToMode
+				}
 				var wall = Self(
-					omega: membrane.omega, sigma: membrane.sigma, portCount: membrane.pins.count,
-					portToMode: membrane.pinToMode, zoneCount: membrane.zoneCount,
+					omega: membrane.omega, sigma: membrane.sigma, portCount: pOut,
+					portToMode: pMat, zoneCount: membrane.zoneCount,
 					modeToZoneArea: membrane.modeToZoneArea.map { $0 * sign },
 					zoneCenters: membrane.zoneCenters.map { SIMD3($0.x + offsetXY.x, $0.y + offsetXY.y, planeZ) },
 					cavityBacked: cavityBacked, outwardNormalSign: 1.0

@@ -816,6 +816,101 @@ void psp_direct_bem_3d_evaluate_field(const PSPDirectBEMElement3D *elements,
 
 typedef struct {
     const PSPDirectBEMElement3D *elements;
+    intptr_t count;
+    const PSPDirectBEMParams *params;
+    const PSPDirectBEMComplex *p;
+    intptr_t ldP;
+    const PSPDirectBEMComplex *q;
+    intptr_t ldQ;
+    intptr_t nrhs;
+    const simd_double3 *receivers;
+    const simd_double3 *directions;
+    intptr_t nr;
+    bool accumulate;
+    PSPDirectBEMComplex *out;
+    intptr_t ldOut;
+    PSPDirectBEMComplex *grad_out;
+    intptr_t ldGrad;
+} Eval3DGradContext;
+
+static void eval_3d_grad_worker(void *ctx_ptr, size_t idx) {
+    Eval3DGradContext *ctx = (Eval3DGradContext *)ctx_ptr;
+    intptr_t r = (intptr_t)idx;
+    simd_double3 xr = ctx->receivers[r];
+    simd_double3 dr = ctx->directions ? ctx->directions[r] : simd_make_double3(0.0, 0.0, 0.0);
+    bool want_grad = (ctx->grad_out != NULL) && (ctx->directions != NULL) && (simd_length_squared(dr) > 1e-24);
+    bool has_q = (ctx->q != NULL);
+
+    if (!ctx->accumulate) {
+        for (intptr_t c = 0; c < ctx->nrhs; ++c) {
+            ctx->out[r + c * ctx->ldOut] = c_zero();
+            if (ctx->grad_out) {
+                ctx->grad_out[r + c * ctx->ldGrad] = c_zero();
+            }
+        }
+    }
+
+    for (intptr_t j = 0; j < ctx->count; ++j) {
+        LayerQuad L = psp_bem_integrate_triangle_3d(ctx->params,
+                                                    xr, dr,
+                                                    &ctx->elements[j],
+                                                    has_q, true,
+                                                    want_grad && has_q, want_grad);
+        PSPDirectBEMComplex negK = c_neg(L.K);
+        PSPDirectBEMComplex negH = c_neg(L.H);
+        for (intptr_t c = 0; c < ctx->nrhs; ++c) {
+            PSPDirectBEMComplex pj = ctx->p[j + c * ctx->ldP];
+            PSPDirectBEMComplex accP = ctx->out[r + c * ctx->ldOut];
+            accP = c_fma(negK, pj, accP);
+            if (has_q) {
+                PSPDirectBEMComplex qj = ctx->q[j + c * ctx->ldQ];
+                accP = c_fma(L.V, qj, accP);
+                if (want_grad) {
+                    PSPDirectBEMComplex accG = ctx->grad_out[r + c * ctx->ldGrad];
+                    accG = c_fma(negH, pj, accG);
+                    accG = c_fma(L.Kp, qj, accG);
+                    ctx->grad_out[r + c * ctx->ldGrad] = accG;
+                }
+            } else if (want_grad) {
+                PSPDirectBEMComplex accG = ctx->grad_out[r + c * ctx->ldGrad];
+                accG = c_fma(negH, pj, accG);
+                ctx->grad_out[r + c * ctx->ldGrad] = accG;
+            }
+            ctx->out[r + c * ctx->ldOut] = accP;
+        }
+    }
+}
+
+void psp_direct_bem_3d_evaluate_field_and_gradient(const PSPDirectBEMElement3D *elements,
+                                                   intptr_t count,
+                                                   const PSPDirectBEMParams *params,
+                                                   const PSPDirectBEMComplex *p,
+                                                   intptr_t ldP,
+                                                   const PSPDirectBEMComplex * _Nullable q,
+                                                   intptr_t ldQ,
+                                                   intptr_t nrhs,
+                                                   const simd_double3 *receivers,
+                                                   const simd_double3 * _Nullable directions,
+                                                   intptr_t nr,
+                                                   bool accumulate,
+                                                   PSPDirectBEMComplex *out,
+                                                   intptr_t ldOut,
+                                                   PSPDirectBEMComplex * _Nullable grad_out,
+                                                   intptr_t ldGrad) {
+    if (count <= 0 || nr <= 0 || nrhs <= 0) return;
+    Eval3DGradContext ctx = {
+        elements, count, params, p, ldP, q, ldQ, nrhs,
+        receivers, directions, nr, accumulate, out, ldOut, grad_out, ldGrad
+    };
+    if (nr >= 16) {
+        dispatch_apply_f((size_t)nr, DISPATCH_APPLY_AUTO, &ctx, eval_3d_grad_worker);
+    } else {
+        for (intptr_t r = 0; r < nr; ++r) eval_3d_grad_worker(&ctx, (size_t)r);
+    }
+}
+
+typedef struct {
+    const PSPDirectBEMElement3D *elements;
     const PSPDirectBEMComplex *diag;
     intptr_t count;
     const PSPDirectBEMParams *params;

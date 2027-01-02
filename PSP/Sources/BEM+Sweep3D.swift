@@ -34,16 +34,22 @@ private final class SweepSlotState3D {
 }
 
 extension BEM.PreparedBoundary3D {
-    private enum SweepRHSKind {
+    @usableFromInline
+    internal enum SweepRHSKind: Sendable {
         case custom(rhsCount: Int, allRHS: Array<Complex128>)
         case monopoles(sources: Array<SIMD3<Float64>>)
         case dipoles(positions: Array<SIMD3<Float64>>, moments: Array<PSPDirectBEMComplex3>)
+        case neumannAndDipoles(negQBEM: Array<Complex128>,
+                               modeCount: Int,
+                               dipolePositions: Array<SIMD3<Float64>>,
+                               dipoleMoments: Array<PSPDirectBEMComplex3>)
 
         var rhsCount: Int {
             switch self {
-            case .custom(let c, _):     return c
-            case .monopoles(let s):     return s.count
-            case .dipoles(let p, _):    return p.count
+            case .custom(let c, _):                      return c
+            case .monopoles(let s):                      return s.count
+            case .dipoles(let p, _):                     return p.count
+            case .neumannAndDipoles(_, let m, let p, _): return m + p.count
             }
         }
     }
@@ -253,12 +259,13 @@ extension BEM.PreparedBoundary3D {
 
     // MARK: - Unified Batched GPU/CPU Execution Engine
 
-    private struct RawSweepResult: @unchecked Sendable {
+    @usableFromInline
+    internal struct RawSweepResult: @unchecked Sendable {
         let unknowns: Array<Complex128>
         let params: PSPDirectBEMParams
     }
 
-    private func prepareBaseGeometry(isDirect: Bool,
+    internal func prepareBaseGeometry(isDirect: Bool,
                                      firstK: Complex128,
                                      condition: BEM.BoundaryCondition,
                                      directOptions: BEM.DirectOptions,
@@ -321,6 +328,7 @@ extension BEM.PreparedBoundary3D {
         directOptions: BEM.DirectOptions,
         indirectOptions: BEM.IndirectOptions,
         rhsSource: SweepRHSKind,
+        lowFreqBurtonMillerRadius: Float64? = nil,
         elements: inout Array<PSPDirectBEMElement3D>,
         params: inout PSPDirectBEMParams,
         ansatz: inout PSPIndirectBEMAnsatz,
@@ -335,7 +343,9 @@ extension BEM.PreparedBoundary3D {
 
         let spec: MetalBEM3DEngine.BatchSpec
         if isDirect {
-            let beta = directOptions.formulation.coupling(for: k)
+            let beta = resolveDirectBeta(formulation: directOptions.formulation,
+                                         wavenumber: k,
+                                         lowFreqRadius: lowFreqBurtonMillerRadius)
             params.beta = PSPDirectBEMComplex(re: beta.real, im: beta.imag)
             let flags: UInt32 = (beta.real == 0 && beta.imag == 0) ? 0 : 1
             spec = .init(wavenumber: k, paramA: beta, paramB: .zero, flags: flags)
@@ -355,6 +365,13 @@ extension BEM.PreparedBoundary3D {
                 Geometry3D.addDirectBoundaryRHS(operator: tmpOp, columns: rhsCount, rhs: rhsOut, ld: n)
             case .dipoles(let pos, let mom):
                 assembleDirectDipoleRHS3D(elements: elements, params: params, positions: pos, moments: mom, rhs: rhsOut, ld: n)
+            case .neumannAndDipoles(let negQ, let modeCount, let pos, let mom):
+                assembleDirectNeumannAndDipolesRHS3D(
+                    elements: elements, params: params,
+                    negQBEM: negQ, modeCount: modeCount,
+                    dipolePositions: pos, dipoleMoments: mom,
+                    rhsOut: rhsOut
+                )
             }
         } else {
             let (cV, cK) = indirectOptions.formulation.coefficients(for: k)
@@ -380,6 +397,10 @@ extension BEM.PreparedBoundary3D {
                 Geometry3D.assembleIndirectPointSourceRHS(operator: tmpOp, sources: srcs, rhs: rhsOut, ld: n)
             case .dipoles(let pos, let mom):
                 assembleIndirectDipoleRHS3D(elements: elements, params: params, positions: pos, moments: mom, rhs: rhsOut, ld: n)
+            case .neumannAndDipoles(_, _, let pos, let mom):
+                if !pos.isEmpty {
+                    assembleIndirectDipoleRHS3D(elements: elements, params: params, positions: pos, moments: mom, rhs: rhsOut, ld: n)
+                }
             }
         }
 
@@ -391,7 +412,7 @@ extension BEM.PreparedBoundary3D {
         return spec
     }
 
-    private func executeUnifiedSweep(
+    internal func executeUnifiedSweep(
         isDirect: Bool,
         wavenumbers: Array<Complex128>,
         baseElements: Array<PSPDirectBEMElement3D>,
@@ -400,7 +421,8 @@ extension BEM.PreparedBoundary3D {
         directOptions: BEM.DirectOptions,
         indirectOptions: BEM.IndirectOptions,
         batchSize: Int,
-        rhsSource: SweepRHSKind
+        rhsSource: SweepRHSKind,
+        lowFreqBurtonMillerRadius: Float64? = nil
     ) throws -> Array<RawSweepResult> {
         let numK = wavenumbers.count
         let n = baseElements.count
@@ -432,6 +454,7 @@ extension BEM.PreparedBoundary3D {
                                 Self.populateWavenumberState(
                                     isDirect: isDirect, k: k, kIdx: kIdx,
                                     directOptions: directOptions, indirectOptions: indirectOptions, rhsSource: rhsSource,
+                                    lowFreqBurtonMillerRadius: lowFreqBurtonMillerRadius,
                                     elements: &elems, params: &params, ansatz: &ansatz,
                                     diagOut: dBuf.baseAddress.unsafelyUnwrapped,
                                     invDiagOut: iBuf.baseAddress.unsafelyUnwrapped,
@@ -464,7 +487,9 @@ extension BEM.PreparedBoundary3D {
         let standalone = gmresConfig.gpuTolerance.isInfinite
         let initMode: MetalBEM3DEngine.Mode
         if isDirect {
-            initMode = .direct(beta: directOptions.formulation.coupling(for: wavenumbers[0]))
+            initMode = .direct(beta: Self.resolveDirectBeta(formulation: directOptions.formulation,
+                                                            wavenumber: wavenumbers[0],
+                                                            lowFreqRadius: lowFreqBurtonMillerRadius))
         } else {
             let (cV0, cK0) = indirectOptions.formulation.coefficients(for: wavenumbers[0])
             initMode = .indirect(cV: cV0, cK: cK0)
@@ -499,6 +524,7 @@ extension BEM.PreparedBoundary3D {
                                 Self.populateWavenumberState(
                                     isDirect: isDirect, k: k, kIdx: kIdx,
                                     directOptions: directOptions, indirectOptions: indirectOptions, rhsSource: rhsSource,
+                                    lowFreqBurtonMillerRadius: lowFreqBurtonMillerRadius,
                                     elements: &elems, params: &params, ansatz: &ansatz,
                                     diagOut: dBuf.baseAddress.unsafelyUnwrapped,
                                     invDiagOut: iBuf.baseAddress.unsafelyUnwrapped,
@@ -666,6 +692,7 @@ extension BEM.PreparedBoundary3D {
                     specsPtr[b] = Self.populateWavenumberState(
                         isDirect: isDirect, k: wavenumbers[kIdx], kIdx: kIdx,
                         directOptions: directOptions, indirectOptions: indirectOptions, rhsSource: rhsSource,
+                        lowFreqBurtonMillerRadius: lowFreqBurtonMillerRadius,
                         elements: &elemsPtr[b], params: &paramsPtr[b], ansatz: &ansatzPtr[b],
                         diagOut: diagsPtr.advanced(by: b * n),
                         invDiagOut: invDiagsPtr.advanced(by: b * n),

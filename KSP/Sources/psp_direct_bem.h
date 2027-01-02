@@ -335,6 +335,26 @@ void psp_direct_bem_3d_evaluate_field(const PSPDirectBEMElement3D *elements,
                                       PSPDirectBEMComplex *out,
                                       intptr_t ldOut);
 
+/// Evaluate scattered pressure field `out` and exact analytical directional gradient
+/// `grad_out[r + c * ldGrad] = directions[r] · grad_x p_scat(receivers[r])` in a single pass.
+/// `q` may be NULL (treated as zero normal flux on rigid scatterers); `grad_out` / `directions` may be NULL.
+void psp_direct_bem_3d_evaluate_field_and_gradient(const PSPDirectBEMElement3D *elements,
+                                                   intptr_t count,
+                                                   const PSPDirectBEMParams *params,
+                                                   const PSPDirectBEMComplex *p,
+                                                   intptr_t ldP,
+                                                   const PSPDirectBEMComplex * _Nullable q,
+                                                   intptr_t ldQ,
+                                                   intptr_t nrhs,
+                                                   const simd_double3 *receivers,
+                                                   const simd_double3 * _Nullable directions,
+                                                   intptr_t nr,
+                                                   bool accumulate,
+                                                   PSPDirectBEMComplex *out,
+                                                   intptr_t ldOut,
+                                                   PSPDirectBEMComplex * _Nullable grad_out,
+                                                   intptr_t ldGrad);
+
 /// Assemble full column-major N x N Direct BEM matrix A (only used when LU solver is explicitly chosen).
 void psp_direct_bem_3d_assemble_dense(const PSPDirectBEMElement3D *elements,
                                       const PSPDirectBEMComplex *diag,

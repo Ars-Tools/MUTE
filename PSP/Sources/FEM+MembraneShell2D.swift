@@ -67,17 +67,21 @@ extension FEM {
 		public let dofCount: Int, modeCount: Int, rigidBodyModeCount: Int, zoneCount: Int
 		public let solveStatus: FEM.EigenStatus
 		public let eigenfrequenciesHz: [Float64], vacuumEigenfrequenciesHz: [Float64]
-		public let omega: [Float64], sigma: [Float64], pinToMode: [Float64], modeToZoneArea: [Float64]
-		public let pins: [SIMD2<Float64>], zoneCenters: [SIMD2<Float64>]
+		public let omega: [Float64], sigma: [Float64], pinToMode: [Float64], slopeToMode: [Float64], modeToZoneArea: [Float64]
+		public let pins: [SIMD2<Float64>], pinDirections: [SIMD2<Float64>], zoneCenters: [SIMD2<Float64>]
 		public let modalGradientNormSquared: [Float64], modalCurvatureProjection: [Float64], nodalModes: [Float64]
+		public let nodalBetaX: [Float64], nodalBetaY: [Float64]
 
 		public init?(
 			mesh: Geometry2D.Triangulation, tensionX: Float64, tensionY: Float64? = nil, tensionXY: Float64 = 0.0,
 			arealDensity: Float64, bending: BendingSpec? = nil,
 			curvature: ((SIMD2<Float64>) -> SIMD2<Float64>)? = nil, shellArchFactor: Float64 = 1.0,
 			massLoadings: Array<MassLoading> = [],
+			stiffeners: Array<Stiffener1D> = [],
 			rimCondition: (Geometry2D.BoundaryEdge) -> RimCondition = { _ in .fixed },
-			fluidLoading: FluidLoading = .none, pins: Array<SIMD2<Float64>> = [],
+			fluidLoading: FluidLoading = .none,
+			pins: Array<SIMD2<Float64>> = [],
+			pinDirections: Array<SIMD2<Float64>> = [],
 			zoneCount requestedZones: Int = 4, lossFactor: Float64 = 0.002,
 			maxModes: Int = 48, maxModalFreqHz: Float64 = 16_000.0, minElasticFreqHz: Float64 = 0.5
 		) {
@@ -246,6 +250,11 @@ extension FEM {
 			}
 
 			guard meshArea > 1e-16 else { return nil }
+			if !stiffeners.isEmpty {
+				Self.assembleStiffeners(
+					stiffeners, mesh: mesh, meshArea: meshArea, hasBending: hasBending, dofMap: dofMap, emit: emit
+				)
+			}
 			let csc = femAssembleLowerSymmetricCSC(dimension: nFree, rows: rows, cols: cols, stiffness: kVals, mass: mVals)
 			let charT = max(tensionX, ty)
 			let lamScale: Float64 = (charT > 0.0)
@@ -277,36 +286,50 @@ extension FEM {
 			let mSub = vacIndices.count
 			var vacLambdas = [Float64](repeating: 0.0, count: mSub)
 			var vacNodalW = [Float64](repeating: 0.0, count: nv * mSub)
+			var vacNodalBx = hasBending ? [Float64](repeating: 0.0, count: nv * mSub) : []
+			var vacNodalBy = hasBending ? [Float64](repeating: 0.0, count: nv * mSub) : []
 			var maxRes = 0.0
 			for (k, rawIdx) in vacIndices.enumerated() {
 				vacLambdas[k] = max(0.0, eig.eigenvalues[rawIdx])
 				maxRes = max(maxRes, eig.residuals[rawIdx])
 				let slice = eig.eigenvector(rawIdx)
-				for (fi, fullIdx) in freeToFull.enumerated() where fullIdx % dofsPerVert == 0 {
-					vacNodalW[k * nv + (fullIdx / dofsPerVert)] = slice[slice.startIndex + fi]
+				for (fi, fullIdx) in freeToFull.enumerated() {
+					let rem = fullIdx % dofsPerVert
+					let vIdx = fullIdx / dofsPerVert
+					let val = slice[slice.startIndex + fi]
+					switch rem {
+					case 0: vacNodalW[k * nv + vIdx] = val
+					case 1: vacNodalBx[k * nv + vIdx] = val
+					case 2: vacNodalBy[k * nv + vIdx] = val
+					default: break
+					}
 				}
 			}
 
-			let finalLambdas: [Float64], finalNodalW: [Float64], radSigmas: [Float64]
+			let finalLambdas: [Float64], finalNodalW: [Float64], finalNodalBx: [Float64], finalNodalBy: [Float64], radSigmas: [Float64]
 			switch fluidLoading {
 			case .none:
 				let keep = min(maxModes, mSub)
 				finalLambdas = Array(vacLambdas.prefix(keep))
 				finalNodalW = Array(vacNodalW.prefix(nv * keep))
+				finalNodalBx = hasBending ? Array(vacNodalBx.prefix(nv * keep)) : []
+				finalNodalBy = hasBending ? Array(vacNodalBy.prefix(nv * keep)) : []
 				radSigmas = [Float64](repeating: 0.0, count: keep)
 			case .potentialFlowBaffled(let rho0, let c0, let sides):
 				let res = Self.applyPotentialFlowFluidLoading(
 					mesh: mesh, elemAreas: elemAreas, elemCentroids: elemCentroids,
-					vacLambdas: vacLambdas, vacNodalW: vacNodalW,
+					vacLambdas: vacLambdas, vacNodalW: vacNodalW, vacNodalBx: vacNodalBx, vacNodalBy: vacNodalBy,
 					airDensity: max(0.0, rho0), speedOfSound: max(50.0, c0), sides: max(1, sides), maxModes: maxModes
 				)
-				finalLambdas = res.lambdas; finalNodalW = res.nodalW; radSigmas = res.radSigmas
+				finalLambdas = res.lambdas; finalNodalW = res.nodalW
+				finalNodalBx = res.nodalBx; finalNodalBy = res.nodalBy; radSigmas = res.radSigmas
 			case .customModalMass(let matOrDiag, let rSig):
 				let res = Self.applyCustomFluidLoading(
-					nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW,
+					nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW, vacNodalBx: vacNodalBx, vacNodalBy: vacNodalBy,
 					matrixOrDiagonal: matOrDiag, radiationSigma: rSig, maxModes: maxModes
 				)
-				finalLambdas = res.lambdas; finalNodalW = res.nodalW; radSigmas = res.radSigmas
+				finalLambdas = res.lambdas; finalNodalW = res.nodalW
+				finalNodalBx = res.nodalBx; finalNodalBy = res.nodalBy; radSigmas = res.radSigmas
 			}
 
 			let lamCut = maxModalFreqHz.isFinite ? pow(2.0 * .pi * maxModalFreqHz, 2.0) : .infinity
@@ -325,15 +348,60 @@ extension FEM {
 			}
 			let vacFreqs = Array(vacLambdas.prefix(mCount)).map { $0.squareRoot() / (2.0 * .pi) }
 			let keptNodalW = Array(finalNodalW.prefix(nv * mCount))
+			let keptNodalBx = hasBending ? Array(finalNodalBx.prefix(nv * mCount)) : []
+			let keptNodalBy = hasBending ? Array(finalNodalBy.prefix(nv * mCount)) : []
+
+			var resolvedDirs = [SIMD2<Float64>](repeating: SIMD2(0, 1), count: pins.count)
+			for p in 0..<pins.count where p < pinDirections.count {
+				let d = pinDirections[p], len = simd.length(d)
+				resolvedDirs[p] = len > 1e-12 ? (d / len) : SIMD2(0, 1)
+			}
 
 			var pinMat = [Float64](repeating: 0.0, count: pins.count * mCount)
+			var slopeMat = [Float64](repeating: 0.0, count: pins.count * mCount)
 			for (p, pos) in pins.enumerated() {
 				guard let loc = mesh.locate(pos) else { continue }
 				let tri = mesh.triangles[loc.element], i0 = Int(tri.x), i1 = Int(tri.y), i2 = Int(tri.z)
-				for m in 0..<mCount {
-					let col = m * nv
-					pinMat[p * mCount + m] = loc.weights.x * keptNodalW[col + i0]
-						+ loc.weights.y * keptNodalW[col + i1] + loc.weights.z * keptNodalW[col + i2]
+				let v0 = mesh.vertices[i0], v1 = mesh.vertices[i1], v2 = mesh.vertices[i2]
+				let dir = resolvedDirs[p]
+				if hasBending {
+					let (hx, hy) = Self.buildDKTHMatrices(v0: v0, v1: v1, v2: v2)
+					let l0 = loc.weights.x, l1 = loc.weights.y, l2 = loc.weights.z
+					let nP2: [Float64] = [
+						l0 * (2.0 * l0 - 1.0), l1 * (2.0 * l1 - 1.0), l2 * (2.0 * l2 - 1.0),
+						4.0 * l0 * l1, 4.0 * l1 * l2, 4.0 * l2 * l0
+					]
+					var sWeights = [Float64](repeating: 0.0, count: 9)
+					for j in 0..<9 {
+						var bxj = 0.0, byj = 0.0
+						for A in 0..<6 {
+							bxj = Darwin.fma(nP2[A], hx[A * 9 + j], bxj)
+							byj = Darwin.fma(nP2[A], hy[A * 9 + j], byj)
+						}
+						sWeights[j] = dir.x * bxj + dir.y * byj
+					}
+					for m in 0..<mCount {
+						let col = m * nv
+						let w0 = keptNodalW[col + i0], w1 = keptNodalW[col + i1], w2 = keptNodalW[col + i2]
+						pinMat[p * mCount + m] = l0 * w0 + l1 * w1 + l2 * w2
+						slopeMat[p * mCount + m] =
+							sWeights[0] * w0 + sWeights[1] * keptNodalBx[col + i0] + sWeights[2] * keptNodalBy[col + i0]
+							+ sWeights[3] * w1 + sWeights[4] * keptNodalBx[col + i1] + sWeights[5] * keptNodalBy[col + i1]
+							+ sWeights[6] * w2 + sWeights[7] * keptNodalBx[col + i2] + sWeights[8] * keptNodalBy[col + i2]
+					}
+				} else {
+					let e1 = v1 - v0, e2 = v2 - v0, det2 = e1.x * e2.y - e1.y * e2.x
+					let invDet2 = abs(det2) > 1e-18 ? (1.0 / det2) : 0.0
+					let g0 = SIMD2<Float64>(v1.y - v2.y, v2.x - v1.x) * invDet2
+					let g1 = SIMD2<Float64>(v2.y - v0.y, v0.x - v2.x) * invDet2
+					let g2 = SIMD2<Float64>(v0.y - v1.y, v1.x - v0.x) * invDet2
+					let d0 = simd.dot(dir, g0), d1 = simd.dot(dir, g1), d2 = simd.dot(dir, g2)
+					for m in 0..<mCount {
+						let col = m * nv
+						let w0 = keptNodalW[col + i0], w1 = keptNodalW[col + i1], w2 = keptNodalW[col + i2]
+						pinMat[p * mCount + m] = loc.weights.x * w0 + loc.weights.y * w1 + loc.weights.z * w2
+						slopeMat[p * mCount + m] = d0 * w0 + d1 * w1 + d2 * w2
+					}
 				}
 			}
 
@@ -385,10 +453,12 @@ extension FEM {
 			self.modeCount = mCount; self.rigidBodyModeCount = rigidCount
 			self.solveStatus = eig.status; self.maxCertificateResidual = maxRes
 			self.eigenfrequenciesHz = freqs; self.vacuumEigenfrequenciesHz = vacFreqs
-			self.omega = omegas; self.sigma = sigmas; self.pins = pins; self.pinToMode = pinMat
+			self.omega = omegas; self.sigma = sigmas; self.pins = pins; self.pinDirections = resolvedDirs
+			self.pinToMode = pinMat; self.slopeToMode = slopeMat
 			self.modeToZoneArea = zoneProj; self.zoneCenters = zCenters; self.zoneCount = zCount
 			self.modalGradientNormSquared = gradNormSq; self.modalCurvatureProjection = curvProj
 			self.defaultBergerAlpha = alphaBerger; self.nodalModes = keptNodalW
+			self.nodalBetaX = keptNodalBx; self.nodalBetaY = keptNodalBy
 		}
 
 		public func evaluateMode(_ modeIndex: Int, at point: SIMD2<Float64>) -> Float64 {
@@ -410,12 +480,28 @@ extension FEM {
 		public func makeModalPortBank(
 			sampleRate: Float64 = 48_000.0,
 			pins overridePins: Array<SIMD2<Float64>>? = nil,
+			pinDirections overrideDirections: Array<SIMD2<Float64>>? = nil,
+			includeSlopePorts: Bool = false,
 			includeZoneOutputs: Bool = true
 		) -> ModalPortBank? {
 			guard sampleRate.isFinite, sampleRate > 0.0 else { return nil }
 			let activePins = overridePins ?? pins
 			guard !activePins.isEmpty else { return nil }
 			let activePinMat = resolvedPinMatrix(overridePins)
+			let activeSlopeMat: [Float64]
+			if !includeSlopePorts {
+				activeSlopeMat = []
+			} else if overridePins == nil && overrideDirections == nil {
+				activeSlopeMat = slopeToMode
+			} else {
+				var sm = [Float64](repeating: 0.0, count: activePins.count * modeCount)
+				let dirs = overrideDirections ?? pinDirections
+				for (p, pt) in activePins.enumerated() {
+					let dir = (p < dirs.count) ? dirs[p] : SIMD2(0, 1)
+					for m in 0..<modeCount { sm[p * modeCount + m] = evaluateModeSlope(m, at: pt, direction: dir) }
+				}
+				activeSlopeMat = sm
+			}
 			let dt = 1.0 / sampleRate
 			var valid: [(idx: Int, omd: Float64, sig: Float64)] = []
 			for m in 0..<modeCount {
@@ -425,14 +511,22 @@ extension FEM {
 				if omd > 0.0 && omd * dt < .pi * 0.995 { valid.append((m, omd, sigma[m])) }
 			}
 			let vCount = valid.count
+			let pOut = includeSlopePorts ? (2 * activePins.count) : activePins.count
 			guard let bank = ModalPortBank(
-				sampleRate: sampleRate, portCount: activePins.count, modeCount: vCount,
+				sampleRate: sampleRate, portCount: pOut, modeCount: vCount,
 				fosterPoleCount: 0, outputCount: includeZoneOutputs ? zoneCount : 0
 			) else { return nil }
 			if vCount > 0 {
-				var phiSub = [Float64](repeating: 0.0, count: activePins.count * vCount)
+				var phiSub = [Float64](repeating: 0.0, count: pOut * vCount)
 				for p in 0..<activePins.count {
-					for (k, vm) in valid.enumerated() { phiSub[p * vCount + k] = activePinMat[p * modeCount + vm.idx] }
+					for (k, vm) in valid.enumerated() {
+						if includeSlopePorts {
+							phiSub[(2 * p) * vCount + k] = activePinMat[p * modeCount + vm.idx]
+							phiSub[(2 * p + 1) * vCount + k] = activeSlopeMat[p * modeCount + vm.idx]
+						} else {
+							phiSub[p * vCount + k] = activePinMat[p * modeCount + vm.idx]
+						}
+					}
 				}
 				guard bank.setModes(omega: valid.map(\.omd), sigma: valid.map(\.sig), portToMode: phiSub) else { return nil }
 				if includeZoneOutputs {
@@ -482,25 +576,7 @@ extension FEM.Membrane2D {
 		v0: SIMD2<Float64>, v1: SIMD2<Float64>, v2: SIMD2<Float64>,
 		area: Float64, grad: Array<SIMD2<Float64>>, dMat: Array<Float64>
 	) -> Array<Float64> {
-		var hx = [Float64](repeating: 0.0, count: 54), hy = [Float64](repeating: 0.0, count: 54)
-		for a in 0..<3 { hx[a * 9 + (3 * a + 1)] = 1.0; hy[a * 9 + (3 * a + 2)] = 1.0 }
-		let edges: [(a: Int, b: Int, va: SIMD2<Float64>, vb: SIMD2<Float64>, midRow: Int)] = [
-			(0, 1, v0, v1, 3), (1, 2, v1, v2, 4), (2, 0, v2, v0, 5)
-		]
-		for ed in edges {
-			let d = ed.vb - ed.va, len = max(1e-15, simd.length(d))
-			let cx = d.x / len, sy = d.y / len, invL = 1.5 / len
-			let r = ed.midRow, ca = 3 * ed.a, cb = 3 * ed.b
-			hx[r * 9 + ca] = -invL * cx; hx[r * 9 + cb] = invL * cx
-			hy[r * 9 + ca] = -invL * sy; hy[r * 9 + cb] = invL * sy
-			let cxx = -0.25 * cx * cx + 0.5 * sy * sy
-			let cxy = -0.25 * cx * sy - 0.5 * sy * cx
-			let cyy = -0.25 * sy * sy + 0.5 * cx * cx
-			hx[r * 9 + ca + 1] = cxx; hx[r * 9 + ca + 2] = cxy
-			hx[r * 9 + cb + 1] = cxx; hx[r * 9 + cb + 2] = cxy
-			hy[r * 9 + ca + 1] = cxy; hy[r * 9 + ca + 2] = cyy
-			hy[r * 9 + cb + 1] = cxy; hy[r * 9 + cb + 2] = cyy
-		}
+		let (hx, hy) = buildDKTHMatrices(v0: v0, v1: v1, v2: v2)
 
 		let qPts: [(Float64, Float64, Float64)] = [(0.5, 0.5, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5)]
 		let wq = area / 3.0
@@ -556,10 +632,11 @@ extension FEM.Membrane2D {
 	private static func applyPotentialFlowFluidLoading(
 		mesh: Geometry2D.Triangulation, elemAreas: Array<Float64>, elemCentroids: Array<SIMD2<Float64>>,
 		vacLambdas: Array<Float64>, vacNodalW: Array<Float64>,
+		vacNodalBx: Array<Float64>, vacNodalBy: Array<Float64>,
 		airDensity rho0: Float64, speedOfSound c0: Float64, sides: Int, maxModes: Int
-	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>, radSigmas: Array<Float64>) {
+	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>, nodalBx: Array<Float64>, nodalBy: Array<Float64>, radSigmas: Array<Float64>) {
 		let mSub = vacLambdas.count, nv = mesh.vertexCount, nt = mesh.elementCount
-		guard rho0 > 0.0, mSub > 0 else { return (vacLambdas, vacNodalW, Array(repeating: 0.0, count: mSub)) }
+		guard rho0 > 0.0, mSub > 0 else { return (vacLambdas, vacNodalW, vacNodalBx, vacNodalBy, Array(repeating: 0.0, count: mSub)) }
 		let elemFlux = buildElementFlux(mesh: mesh, elemAreas: elemAreas, nodalW: vacNodalW, cols: mSub)
 		let sideScale = Float64(sides) * rho0 / (2.0 * .pi), selfFactor = 16.0 / (3.0 * .pi.squareRoot())
 		var ker = [Float64](repeating: 0.0, count: nt * nt)
@@ -578,9 +655,14 @@ extension FEM.Membrane2D {
 					1.0, elemFlux, __LAPACK_int(mSub), temp, __LAPACK_int(mSub), 0.0, &mTot, __LAPACK_int(mSub))
 		for a in 0..<mSub { mTot[a * mSub + a] += 1.0 }
 
-		let solved = solveSubspaceGeneralizedEigenproblem(nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW, massMatrixColMajor: mTot)
+		let solved = solveSubspaceGeneralizedEigenproblem(
+			nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW, vacNodalBx: vacNodalBx, vacNodalBy: vacNodalBy,
+			massMatrixColMajor: mTot
+		)
 		let keep = min(maxModes, solved.lambdas.count)
 		let outLambdas = Array(solved.lambdas.prefix(keep)), outNodalW = Array(solved.nodalW.prefix(nv * keep))
+		let outNodalBx = vacNodalBx.isEmpty ? [] : Array(solved.nodalBx.prefix(nv * keep))
+		let outNodalBy = vacNodalBy.isEmpty ? [] : Array(solved.nodalBy.prefix(nv * keep))
 		let newFlux = buildElementFlux(mesh: mesh, elemAreas: elemAreas, nodalW: outNodalW, cols: keep)
 		var outRadSig = [Float64](repeating: 0.0, count: keep)
 		for m in 0..<keep {
@@ -599,13 +681,14 @@ extension FEM.Membrane2D {
 			}
 			outRadSig[m] = max(0.0, (Float64(sides) * rho0 * om * om / (8.0 * .pi * c0)) * sRad2)
 		}
-		return (outLambdas, outNodalW, outRadSig)
+		return (outLambdas, outNodalW, outNodalBx, outNodalBy, outRadSig)
 	}
 
 	private static func applyCustomFluidLoading(
 		nv: Int, vacLambdas: Array<Float64>, vacNodalW: Array<Float64>,
+		vacNodalBx: Array<Float64>, vacNodalBy: Array<Float64>,
 		matrixOrDiagonal: Array<Float64>, radiationSigma: Array<Float64>, maxModes: Int
-	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>, radSigmas: Array<Float64>) {
+	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>, nodalBx: Array<Float64>, nodalBy: Array<Float64>, radSigmas: Array<Float64>) {
 		let mSub = vacLambdas.count
 		var mTot = [Float64](repeating: 0.0, count: mSub * mSub)
 		for a in 0..<mSub { mTot[a * mSub + a] = 1.0 }
@@ -616,16 +699,27 @@ extension FEM.Membrane2D {
 		} else {
 			for a in 0..<min(mSub, matrixOrDiagonal.count) { mTot[a * mSub + a] += max(0.0, matrixOrDiagonal[a]) }
 		}
-		let solved = solveSubspaceGeneralizedEigenproblem(nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW, massMatrixColMajor: mTot)
+		let solved = solveSubspaceGeneralizedEigenproblem(
+			nv: nv, vacLambdas: vacLambdas, vacNodalW: vacNodalW, vacNodalBx: vacNodalBx, vacNodalBy: vacNodalBy,
+			massMatrixColMajor: mTot
+		)
 		let keep = min(maxModes, solved.lambdas.count)
 		var rSig = [Float64](repeating: 0.0, count: keep)
 		for m in 0..<min(keep, radiationSigma.count) { rSig[m] = max(0.0, radiationSigma[m]) }
-		return (Array(solved.lambdas.prefix(keep)), Array(solved.nodalW.prefix(nv * keep)), rSig)
+		return (
+			Array(solved.lambdas.prefix(keep)),
+			Array(solved.nodalW.prefix(nv * keep)),
+			vacNodalBx.isEmpty ? [] : Array(solved.nodalBx.prefix(nv * keep)),
+			vacNodalBy.isEmpty ? [] : Array(solved.nodalBy.prefix(nv * keep)),
+			rSig
+		)
 	}
 
 	private static func solveSubspaceGeneralizedEigenproblem(
-		nv: Int, vacLambdas: Array<Float64>, vacNodalW: Array<Float64>, massMatrixColMajor: Array<Float64>
-	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>) {
+		nv: Int, vacLambdas: Array<Float64>, vacNodalW: Array<Float64>,
+		vacNodalBx: Array<Float64>, vacNodalBy: Array<Float64>,
+		massMatrixColMajor: Array<Float64>
+	) -> (lambdas: Array<Float64>, nodalW: Array<Float64>, nodalBx: Array<Float64>, nodalBy: Array<Float64>) {
 		let mSub = vacLambdas.count
 		var aMat = [Float64](repeating: 0.0, count: mSub * mSub)
 		for i in 0..<mSub { aMat[i * mSub + i] = vacLambdas[i] }
@@ -635,11 +729,20 @@ extension FEM.Membrane2D {
 		var work = [Float64](repeating: 0.0, count: Int(lwork)), iwork = [__LAPACK_int](repeating: 0, count: Int(liwork))
 		var jobz = CChar(UnicodeScalar("V").value), uplo = CChar(UnicodeScalar("L").value)
 		dsygvd_(&itype, &jobz, &uplo, &nLap, &aMat, &lda, &bMat, &ldb, &wOut, &work, &lwork, &iwork, &liwork, &info)
-		guard info == 0 else { return (vacLambdas, vacNodalW) }
+		guard info == 0 else { return (vacLambdas, vacNodalW, vacNodalBx, vacNodalBy) }
 		var newNodal = [Float64](repeating: 0.0, count: nv * mSub)
 		cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, __LAPACK_int(nv), __LAPACK_int(mSub), __LAPACK_int(mSub),
 					1.0, vacNodalW, __LAPACK_int(nv), aMat, __LAPACK_int(mSub), 0.0, &newNodal, __LAPACK_int(nv))
-		return (wOut.map { max(0.0, $0) }, newNodal)
+		var newBx: [Float64] = [], newBy: [Float64] = []
+		if vacNodalBx.count == nv * mSub && vacNodalBy.count == nv * mSub {
+			newBx = [Float64](repeating: 0.0, count: nv * mSub)
+			newBy = [Float64](repeating: 0.0, count: nv * mSub)
+			cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, __LAPACK_int(nv), __LAPACK_int(mSub), __LAPACK_int(mSub),
+						1.0, vacNodalBx, __LAPACK_int(nv), aMat, __LAPACK_int(mSub), 0.0, &newBx, __LAPACK_int(nv))
+			cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, __LAPACK_int(nv), __LAPACK_int(mSub), __LAPACK_int(mSub),
+						1.0, vacNodalBy, __LAPACK_int(nv), aMat, __LAPACK_int(mSub), 0.0, &newBy, __LAPACK_int(nv))
+		}
+		return (wOut.map { max(0.0, $0) }, newNodal, newBx, newBy)
 	}
 }
 
